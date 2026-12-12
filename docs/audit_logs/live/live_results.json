@@ -1,0 +1,325 @@
+{
+  "screenshots": {
+    "live_01_connected.png": {
+      "hydrated": "live",
+      "chip": "Antigravity: handoff only",
+      "run": "Idle",
+      "proj": "C:\\Users\\harsh\\AppData\\Local\\Temp\\orch_live_split_7rsnqj78",
+      "stage": []
+    },
+    "live_02_split_plan.png": {
+      "hydrated": "live",
+      "chip": "Antigravity: handoff only",
+      "run": "Planning",
+      "proj": "C:\\Users\\harsh\\AppData\\Local\\Temp\\orch_live_split_7rsnqj78",
+      "stage": []
+    },
+    "live_03_split_final.png": {
+      "hydrated": "live",
+      "chip": "Antigravity: handoff only",
+      "run": "Done",
+      "proj": "C:\\Users\\harsh\\AppData\\Local\\Temp\\orch_live_split_7rsnqj78",
+      "stage": []
+    },
+    "live_04_split_handoff.png": {
+      "hydrated": "live",
+      "chip": "Antigravity: handoff only",
+      "run": "Done",
+      "proj": "C:\\Users\\harsh\\AppData\\Local\\Temp\\orch_live_split_7rsnqj78",
+      "stage": []
+    },
+    "live_05_race_final.png": {
+      "hydrated": "live",
+      "chip": "Antigravity: handoff only",
+      "run": "Done",
+      "proj": "C:\\Users\\harsh\\AppData\\Local\\Temp\\orch_live_race_y2di6ml5",
+      "stage": []
+    },
+    "live_06_race_pick.png": {
+      "hydrated": "live",
+      "chip": "Antigravity: handoff only",
+      "run": "Done",
+      "proj": "C:\\Users\\harsh\\AppData\\Local\\Temp\\orch_live_race_y2di6ml5",
+      "stage": []
+    },
+    "live_07_unlinked_standalone.png": {
+      "hydrated": "live",
+      "chip": "Standalone",
+      "run": "Done",
+      "proj": "C:\\Users\\harsh\\AppData\\Local\\Temp\\orch_live_race_y2di6ml5",
+      "stage": []
+    },
+    "live_08_crash_recovered.png": {
+      "hydrated": "live",
+      "chip": "Antigravity: handoff only",
+      "run": "Idle",
+      "proj": "C:\\Users\\harsh\\AppData\\Local\\Temp\\orch_live_crash_knzonlb5",
+      "stage": []
+    }
+  },
+  "ls_address": "localhost:54442",
+  "has_csrf": true,
+  "split": {
+    "initial_unittest_rc": 1,
+    "initial_link": {
+      "available": true,
+      "mode": "handoff_only",
+      "handoff_only": true,
+      "fallback": false,
+      "mcp_seen": false,
+      "last_verified_ts": 1797086562.0830367,
+      "reason": "Antigravity: handoff only (Plan & Review use selected Brain model)"
+    },
+    "task_http": 202,
+    "plan_stage": "Plan",
+    "plan_engine": "",
+    "plan_row_count": 2,
+    "plan_verify_cmds": [
+      {
+        "cmd": "C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -m py_compile math_ops.py",
+        "needs_approval": false,
+        "has_metachars": null
+      },
+      {
+        "cmd": "C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -m unittest tests/test_math_ops.py",
+        "needs_approval": false,
+        "has_metachars": null
+      }
+    ],
+    "needed_approval_originally": [],
+    "approve_http": 202,
+    "approve_error": "",
+    "final_run_state": "Done",
+    "final_brain_stage": "Final",
+    "agents": [
+      {
+        "id": "agent-1",
+        "model_used": "google/gemini-3.5-flash-lite",
+        "status": "pass",
+        "files_changed": [
+          "math_ops.py"
+        ],
+        "verify_exit_code": 0,
+        "duration_sec": 12.98
+      },
+      {
+        "id": "agent-2",
+        "model_used": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+        "status": "pass",
+        "files_changed": [
+          "math_ops.py"
+        ],
+        "verify_exit_code": 0,
+        "duration_sec": 31.06
+      },
+      {
+        "id": "agent-3",
+        "model_used": "",
+        "status": "idle",
+        "files_changed": [],
+        "verify_exit_code": null,
+        "duration_sec": 0.0
+      }
+    ],
+    "comp_overall": "PASS",
+    "comp_summary": "All 2 agent(s) merged cleanly and passed verification.",
+    "review_engine": "",
+    "output_final_len": 452,
+    "output_final_preview": "The multiplication bug in `math_ops.py` has been successfully fixed. Both agents produced an identical, correct solution\u2014changing the `mul` function to return `a * b` instead of `a + b`\u2014and passed all unit tests.\n\n**Summary:**\n- **Status:** PASS\n- **Change:** Updated `math_ops.py` to correctly calculate the product in `mul(a, b)`.\n- **Verification:** `tests/test_math_ops.py` passed for both Agent ",
+    "handoff_http": 200,
+    "handoff_resp": {
+      "ok": true,
+      "conversation_id": "22de3ffa-897a-411d-95ec-e7a7442b242c",
+      "engine": "Antigravity",
+      "message": "Sent to Antigravity; the reply appears in the IDE, not here.",
+      "copyable_summary": "agent-orch workspace: C:\\Users\\harsh\\AppData\\Local\\Temp\\orch_live_split_7rsnqj78\nGoal: Fix mul(a, b) in math_ops.py so tests/test_math_ops.py passes, and run unittest.\nMode: split\nVerdict: All 2 agent(s) merged cleanly and passed verification.\ncomp_report:\n{\n  \"mode\": \"split\",\n  \"overall\": \"PASS\",\n  \"prompt\": \"Fix mul(a, b) in math_ops.py so tests/test_math_ops.py passes, and run unittest.\",\n  \"summary\": \"All 2 agent(s) merged cleanly and passed verification.\",\n  \"winner_id\": null,\n  \"selected_by_user\": false,\n  \"selected_candidate\": null,\n  \"candidates\": [\n    {\n      \"agent_id\": \"agent-1\",\n      \"name\": \"Agent 1\",\n      \"model\": \"google/gemini-3.5-flash-lite\",\n      \"verify_passed\": true,\n      \"lines\": \"+1/-2\",\n      \"files\": [\n        \"math_ops.py\"\n      ],\n      \"out_of_scope\": []\n    },\n    {\n      \"agent_id\": \"agent-2\",\n      \"name\": \"Agent 2\",\n      \"model\": \"nvidia/nvidia/nemotron-3.5-lightning-30b-a3b\",\n      \"verify_passed\": true,\n      \"lines\": \"+1/-2\",\n      \"files\": [\n        \"math_ops.py\"\n      ],\n      \"out_of_scope\": []\n    }\n  ],\n  \"conflicts\": [],\n  \"risks\": [],\n  \"diff_excerpt\": \"diff --git a/math_ops.py b/math_ops.py\\nindex cd192e9..600e6ae 100644\\n--- a/math_ops.py\\n+++ b/math_ops.py\\n@@ -2,5 +2,4 @@ def add(a: int, b: int) -> int:\\n     return a + b\\n \\n def mul(a: int, b: int) -> int:\\n-    # Intentional bug for live test: returns sum instead of product\\n-    return a + b\\n+    return a * b\\n\"\n}"
+    },
+    "apply_http": 200,
+    "apply_resp": {
+      "applied": [
+        "math_ops.py"
+      ],
+      "backup_dir": ".orch/backup/dae8d5db",
+      "output": {
+        "active_tab": "final",
+        "final_text": "The multiplication bug in `math_ops.py` has been successfully fixed. Both agents produced an identical, correct solution\u2014changing the `mul` function to return `a * b` instead of `a + b`\u2014and passed all unit tests.\n\n**Summary:**\n- **Status:** PASS\n- **Change:** Updated `math_ops.py` to correctly calculate the product in `mul(a, b)`.\n- **Verification:** `tests/test_math_ops.py` passed for both Agent 1 and Agent 2.\n- **Conflicts/Risks:** None detected.",
+        "verdict": "All 2 agent(s) merged cleanly and passed verification.",
+        "diff": "diff --git a/math_ops.py b/math_ops.py\nindex cd192e9..600e6ae 100644\n--- a/math_ops.py\n+++ b/math_ops.py\n@@ -2,5 +2,4 @@ def add(a: int, b: int) -> int:\n     return a + b\n \n def mul(a: int, b: int) -> int:\n-    # Intentional bug for live test: returns sum instead of product\n-    return a + b\n+    return a * b\n",
+        "verify_log": "[Agent 1] status=pass verify_cmd=C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -m py_compile math_ops.py exit=0\n\n[Agent 2] status=pass verify_cmd=C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -m unittest tests/test_math_ops.py exit=0\n\n[Integration Verify]\n$ C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -m py_compile math_ops.py (exit=0)\nOK\n\n$ C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -m unittest tests/test_math_ops.py (exit=0)\n$ C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -m unittest tests/test_math_ops.py (exit=0)\n..\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK",
+        "staged_files": [
+          {
+            "path": "math_ops.py",
+            "size": 99,
+            "deleted": false,
+            "verified": true
+          }
+        ],
+        "staged_unverified": false,
+        "apply_files": [
+          "math_ops.py"
+        ],
+        "applied": true,
+        "backup_dir": ".orch/backup/dae8d5db"
+      }
+    },
+    "conflict_resolution": null,
+    "post_apply_unittest_rc": 0,
+    "post_apply_unittest_out": "..\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK",
+    "repo_leftovers_while_running": {
+      "worktree_list": [
+        "C:/Users/harsh/AppData/Local/Temp/orch_live_split_7rsnqj78  38bb89f [main]"
+      ],
+      "orch_branches": [],
+      "orch_work_exists": false,
+      "orch_work_entries": [],
+      "pids_file_exists": false,
+      "pids_contents": "",
+      "server_lock_exists": true
+    }
+  },
+  "race": {
+    "plan_rows": 3,
+    "final_run_state": "Done",
+    "comp_overall": "PASS",
+    "candidates": [
+      {
+        "agent_id": "agent-1",
+        "model_used": "google/gemini-3.5-flash-lite",
+        "rank": 1,
+        "score": 111.7,
+        "verify_passed": true,
+        "duration_sec": 16.53,
+        "files": [
+          "math_ops.py"
+        ]
+      },
+      {
+        "agent_id": "agent-2",
+        "model_used": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+        "rank": 2,
+        "score": 111.2,
+        "verify_passed": true,
+        "duration_sec": 19.25,
+        "files": [
+          "math_ops.py"
+        ]
+      },
+      {
+        "agent_id": "agent-3",
+        "model_used": "opencode/deepseek-v4.1-flash-free",
+        "rank": 3,
+        "score": 110.1,
+        "verify_passed": true,
+        "duration_sec": 24.62,
+        "files": [
+          "math_ops.py"
+        ]
+      }
+    ],
+    "pick_http": 200,
+    "pick_winner_id": "agent-2",
+    "pick_selected_by_user": true,
+    "pick_review_engine": "",
+    "output_final_preview": "All three agents successfully resolved the issue with identical, correct code changes. You selected **Agent 2** (Nemotron-3.5-Lightning), which passed verification and correctly replaced the erroneous addition logic with multiplication. This choice is perfectly sound, as the solution is functionally identical to the top-ranked candidate.",
+    "apply_http": 200,
+    "apply_resp": {
+      "applied": [
+        "math_ops.py"
+      ],
+      "backup_dir": ".orch/backup/3c6c3697",
+      "output": {
+        "active_tab": "final",
+        "final_text": "All three agents successfully resolved the issue with identical, correct code changes. You selected **Agent 2** (Nemotron-3.5-Lightning), which passed verification and correctly replaced the erroneous addition logic with multiplication. This choice is perfectly sound, as the solution is functionally identical to the top-ranked candidate.",
+        "verdict": "User selected: Agent 2 (nvidia/nvidia/nemotron-3.5-lightning-30b-a3b, rank #2, score 111.2).",
+        "diff": "=== Agent 1 [google/gemini-3.5-flash-lite] ===\ndiff --git a/math_ops.py b/math_ops.py\nindex cd192e9..600e6ae 100644\n--- a/math_ops.py\n+++ b/math_ops.py\n@@ -2,5 +2,4 @@ def add(a: int, b: int) -> int:\n     return a + b\n \n def mul(a: int, b: int) -> int:\n-    # Intentional bug for live test: returns sum instead of product\n-    return a + b\n+    return a * b\n\n\n=== Agent 2 [nvidia/nvidia/nemotron-3.5-lightning-30b-a3b] ===\ndiff --git a/math_ops.py b/math_ops.py\nindex cd192e9..600e6ae 100644\n--- a/math_ops.py\n+++ b/math_ops.py\n@@ -2,5 +2,4 @@ def add(a: int, b: int) -> int:\n     return a + b\n \n def mul(a: int, b: int) -> int:\n-    # Intentional bug for live test: returns sum instead of product\n-    return a + b\n+    return a * b\n\n\n=== Agent 3 [opencode/deepseek-v4.1-flash-free] ===\ndiff --git a/math_ops.py b/math_ops.py\nindex cd192e9..600e6ae 100644\n--- a/math_ops.py\n+++ b/math_ops.py\n@@ -2,5 +2,4 @@ def add(a: int, b: int) -> int:\n     return a + b\n \n def mul(a: int, b: int) -> int:\n-    # Intentional bug for live test: returns sum instead of product\n-    return a + b\n+    return a * b\n",
+        "verify_log": "[Agent 1 | google/gemini-3.5-flash-lite] status=pass exit=0\nOK\n\n[Agent 2 | nvidia/nvidia/nemotron-3.5-lightning-30b-a3b] status=pass exit=0\nOK\n\n[Agent 3 | opencode/deepseek-v4.1-flash-free] status=pass exit=0\nOK",
+        "staged_files": [
+          {
+            "path": "math_ops.py",
+            "size": 104,
+            "deleted": false,
+            "verified": true
+          }
+        ],
+        "staged_unverified": false,
+        "apply_files": [
+          "math_ops.py"
+        ],
+        "applied": true,
+        "backup_dir": ".orch/backup/3c6c3697"
+      }
+    },
+    "post_apply_unittest_rc": 0
+  },
+  "unlinked_fallback": {
+    "link": {
+      "available": false,
+      "mode": "standalone",
+      "handoff_only": false,
+      "fallback": true,
+      "mcp_seen": false,
+      "last_verified_ts": 0.0,
+      "reason": "ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN not present in environment"
+    },
+    "handoff_http": 200,
+    "handoff_ok": false,
+    "handoff_error": "ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN not present in environment",
+    "has_copyable_summary": true
+  },
+  "crash_recovery": {
+    "mid_run_while_alive": {
+      "worktree_list": [
+        "C:/Users/harsh/AppData/Local/Temp/orch_live_crash_knzonlb5                              d6f4df0 [main]",
+        "C:/Users/harsh/AppData/Local/Temp/orch_live_crash_knzonlb5/.orch/work/3cbc9501/agent-1  850dc73 [orch/3cbc9501/agent-1]"
+      ],
+      "orch_branches": [
+        "+ orch/3cbc9501/agent-1"
+      ],
+      "orch_work_exists": true,
+      "orch_work_entries": [
+        "3cbc9501"
+      ],
+      "pids_file_exists": true,
+      "pids_contents": "[\n  {\n    \"pid\": 15216,\n    \"create_time\": 134415603541347184,\n    \"cmd_hash\": \"3bcb35d2f3b933e86f8b1c7b\",\n    \"exe\": \"opencode.cmd\",\n    \"task_id\": \"9316fee4\",\n    \"agent_id\": \"agent-1\",\n    \"run_id\": \"3cbc9501\",\n    \"ts\": 1797086754.1489184\n  }\n]",
+      "server_lock_exists": true,
+      "running_agents": [
+        "agent-1"
+      ]
+    },
+    "immediately_after_kill": {
+      "worktree_list": [
+        "C:/Users/harsh/AppData/Local/Temp/orch_live_crash_knzonlb5                              d6f4df0 [main]",
+        "C:/Users/harsh/AppData/Local/Temp/orch_live_crash_knzonlb5/.orch/work/3cbc9501/agent-1  850dc73 [orch/3cbc9501/agent-1]"
+      ],
+      "orch_branches": [
+        "+ orch/3cbc9501/agent-1"
+      ],
+      "orch_work_exists": true,
+      "orch_work_entries": [
+        "3cbc9501"
+      ],
+      "pids_file_exists": true,
+      "pids_contents": "[\n  {\n    \"pid\": 15216,\n    \"create_time\": 134415603541347184,\n    \"cmd_hash\": \"3bcb35d2f3b933e86f8b1c7b\",\n    \"exe\": \"opencode.cmd\",\n    \"task_id\": \"9316fee4\",\n    \"agent_id\": \"agent-1\",\n    \"run_id\": \"3cbc9501\",\n    \"ts\": 1797086754.1489184\n  }\n]",
+      "server_lock_exists": true
+    },
+    "new_opencode_after_kill": [],
+    "restarted_run_state": "Idle",
+    "restarted_agent_statuses": [
+      "stopped",
+      "stopped",
+      "idle"
+    ],
+    "after_restart_cleanup": {
+      "worktree_list": [
+        "C:/Users/harsh/AppData/Local/Temp/orch_live_crash_knzonlb5  d6f4df0 [main]"
+      ],
+      "orch_branches": [],
+      "orch_work_exists": false,
+      "orch_work_entries": [],
+      "pids_file_exists": false,
+      "pids_contents": "",
+      "server_lock_exists": true
+    },
+    "new_opencode_after_restart": []
+  }
+}

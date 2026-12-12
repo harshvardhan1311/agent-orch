@@ -278,10 +278,13 @@ class SessionStore:
                     # Recover gracefully if server restarted mid-run
                     if data.get("run_state") in ("Running", "Planning", "Comparing", "Clarifying"):
                         for a in data.get("agents") or []:
-                            if a.get("status") == "running":
+                            if a.get("status") in ("running", "pending"):
                                 a["status"] = "stopped"
                                 a["verify_error"] = "Interrupted by server restart"
                         data["run_state"] = "Idle"
+                        data["controller_tab_id"] = ""
+                        if "running" in str(data["brain"].get("review_status") or "").lower() or "review" in str(data["brain"].get("review_status") or "").lower():
+                            data["brain"]["review_status"] = "Interrupted by restart"
                     data["is_git_repo"] = fs_utils.validate_directory(str(self.cwd)).get("is_git_repo", False)
                     return data
             except (OSError, ValueError, TypeError):

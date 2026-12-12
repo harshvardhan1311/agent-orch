@@ -681,7 +681,7 @@
       const hasAgentFail = (st.agents || []).some((a) => ['fail', 'error', 'timeout', 'blocked'].includes(a.status));
       const hasConflict = Boolean((st.comp_result?.conflicts || []).some((c) => !c.resolution)) || st.comp_result?.overall === 'NEEDS ATTENTION';
       const revErr = String(st.brain?.review_error || '').trim();
-      const sysBannerErr = Boolean(st.banner_error && !st.banner_error.agent_id);
+      const sysBannerErr = Boolean(st.banner_error && !st.banner_error.agent_id && !hasConflict && !hasAgentFail);
       const sysError = Boolean(revErr || sysBannerErr || (st.run_state === 'Error' && !hasAgentFail && !hasConflict && !st.banner_error?.agent_id));
       let label = st.run_state || 'Idle';
       let kind = C.statusKind(label);

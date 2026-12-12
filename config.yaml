@@ -17,28 +17,25 @@ env_passthrough:
 - OLLAMA_HOST
 verify_allowlist: []
 tiers:
-  brain: nvidia/z-ai/glm-5.3-flash
-  fast: google/gemini-3.6-flash
+  brain: google/gemini-3-flash-preview
+  fast: google/gemini-3.5-flash-lite
   reasoning: nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
 model_presets:
   brain:
-  - google/gemini-3.6-flash
   - google/gemini-3-flash-preview
-  - google/gemini-3.1-pro-preview
   - nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
+  - google/gemini-3.6-flash
+  - google/gemini-3.1-pro-preview
   - nvidia/mistralai/mistral-large-4-1t-a52b
   - opencode/big-pickle
   fast:
-  - google/gemini-3.6-flash
-  - nvidia/nvidia/nemotron-3.5-lightning-30b-a3b
-  - google/gemini-3.8-flash
-  - google/gemini-3-flash-preview
   - google/gemini-3.5-flash-lite
-  - google/gemini-2.5-flash-lite
+  - nvidia/nvidia/nemotron-3.5-lightning-30b-a3b
+  - google/gemini-3-flash-preview
   - google/gemini-flash-latest
   - google/gemini-flash-lite-latest
-  - nvidia/z-ai/glm-5.3-flash
   - opencode/deepseek-v4.1-flash-free
+  - nvidia/z-ai/glm-5.3-flash
   - ollama/qwen3.5:9b
   reasoning:
   - nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning

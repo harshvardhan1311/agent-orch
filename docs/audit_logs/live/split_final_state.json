@@ -1,0 +1,567 @@
+{
+  "run_id": "dae8d5db",
+  "project_name": "orch_live_split_7rsnqj78",
+  "cwd": "C:\\Users\\harsh\\AppData\\Local\\Temp\\orch_live_split_7rsnqj78",
+  "is_git_repo": true,
+  "run_state": "Done",
+  "run_started_at": 1797086587.5023413,
+  "controller_tab_id": "",
+  "comp_mode": "split",
+  "auto_approve": false,
+  "auto_retry": false,
+  "max_retries": 2,
+  "limits": {
+    "max_total_run_sec": 1800,
+    "max_parallel_agents": 3,
+    "max_retries": 2,
+    "max_context_tokens": 12000
+  },
+  "retry_counts": {},
+  "approved_verify_cmds": [],
+  "run_base_commit": "98c25f3ccc15fcaf58c92f4d1f5669ee322b62e6",
+  "run_base_hashes": {
+    "math_ops.py": "429239f02450218223676a0efed11c423146f774c6671db18d4292d238ed739d",
+    "tests/test_math_ops.py": "d12711541fdc5cc188f1c2b3deb38889184b38758aa99b9e82fbaee528bc84ff",
+    "tests/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "brain": {
+    "adapter_pref": "auto",
+    "model": "google/gemini-3-flash-preview",
+    "stage": "Final",
+    "review_status": "Final ready",
+    "review_error": "",
+    "messages": [
+      {
+        "id": "94898644",
+        "sender": "user",
+        "text": "Fix mul(a, b) in math_ops.py so tests/test_math_ops.py passes, and run unittest.",
+        "kind": "text",
+        "engine": "",
+        "ts": "20:12:47"
+      },
+      {
+        "id": "0e42bcda",
+        "sender": "brain",
+        "text": "Planned 2 agent section(s).",
+        "kind": "text",
+        "engine": "Brain (model google/gemini-3-flash-preview)",
+        "ts": "20:13:04"
+      },
+      {
+        "id": "ad22266c",
+        "sender": "brain",
+        "text": "All 2 agent(s) merged cleanly and passed verification.",
+        "kind": "comp_report",
+        "engine": "",
+        "ts": "20:13:57",
+        "comp_report": {
+          "mode": "split",
+          "overall": "PASS",
+          "prompt": "Fix mul(a, b) in math_ops.py so tests/test_math_ops.py passes, and run unittest.",
+          "summary": "All 2 agent(s) merged cleanly and passed verification.",
+          "winner_id": null,
+          "selected_by_user": false,
+          "selected_candidate": null,
+          "candidates": [
+            {
+              "agent_id": "agent-1",
+              "name": "Agent 1",
+              "model": "google/gemini-3.5-flash-lite",
+              "verify_passed": true,
+              "lines": "+1/-2",
+              "files": [
+                "math_ops.py"
+              ],
+              "out_of_scope": []
+            },
+            {
+              "agent_id": "agent-2",
+              "name": "Agent 2",
+              "model": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+              "verify_passed": true,
+              "lines": "+1/-2",
+              "files": [
+                "math_ops.py"
+              ],
+              "out_of_scope": []
+            }
+          ],
+          "conflicts": [],
+          "risks": [],
+          "diff_excerpt": "diff --git a/math_ops.py b/math_ops.py\nindex cd192e9..600e6ae 100644\n--- a/math_ops.py\n+++ b/math_ops.py\n@@ -2,5 +2,4 @@ def add(a: int, b: int) -> int:\n     return a + b\n \n def mul(a: int, b: int) -> int:\n-    # Intentional bug for live test: returns sum instead of product\n-    return a + b\n+    return a * b\n"
+        }
+      },
+      {
+        "id": "0e3a3c7d",
+        "sender": "brain",
+        "text": "The multiplication bug in `math_ops.py` has been successfully fixed. Both agents produced an identical, correct solution\u2014changing the `mul` function to return `a * b` instead of `a + b`\u2014and passed all unit tests.",
+        "kind": "text",
+        "engine": "Brain (model google/gemini-3-flash-preview)",
+        "ts": "20:14:06"
+      }
+    ],
+    "choice_chips": [],
+    "context_files": [],
+    "context_stats": {
+      "count": 0,
+      "total_size": 0,
+      "total_tokens": 0,
+      "budget_tokens": 12000,
+      "over_budget": false
+    },
+    "plan": {
+      "rows": [
+        {
+          "id": "agent-1",
+          "title": "Fix Multiplication Logic",
+          "role": "developer",
+          "agent_id": "agent-1",
+          "model": "google/gemini-3.5-flash-lite",
+          "resolved_model": "google/gemini-3.5-flash-lite",
+          "subtask": "Correct the implementation of the mul(a, b) function in math_ops.py to ensure it correctly returns the product of its arguments.",
+          "target_files": [
+            "math_ops.py"
+          ],
+          "context_files": [],
+          "verify_cmd": "C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -m py_compile math_ops.py",
+          "depends_on": [],
+          "verify_needs_approval": false,
+          "verify_reason": ""
+        },
+        {
+          "id": "agent-2",
+          "title": "Verify Fix with Unit Tests",
+          "role": "tester",
+          "agent_id": "agent-2",
+          "model": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+          "resolved_model": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+          "subtask": "Run the test suite in tests/test_math_ops.py using the unittest module to verify that the mul function fix is correct and that all tests pass.",
+          "target_files": [
+            "tests/test_math_ops.py",
+            "math_ops.py"
+          ],
+          "context_files": [],
+          "verify_cmd": "C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -m unittest tests/test_math_ops.py",
+          "depends_on": [
+            "agent-1"
+          ],
+          "verify_needs_approval": false,
+          "verify_reason": ""
+        }
+      ],
+      "approved": true
+    },
+    "active_prompt": "Fix mul(a, b) in math_ops.py so tests/test_math_ops.py passes, and run unittest.",
+    "link": {
+      "available": true,
+      "mode": "handoff_only",
+      "handoff_only": true,
+      "fallback": false,
+      "mcp_seen": false,
+      "last_verified_ts": 1797086648.7683988,
+      "reason": "Antigravity: handoff only (Plan & Review use selected Brain model)"
+    }
+  },
+  "agents": [
+    {
+      "id": "agent-1",
+      "slot": 1,
+      "index": 1,
+      "name": "Agent 1",
+      "role": "developer",
+      "model": "google/gemini-3.5-flash-lite",
+      "model_used": "google/gemini-3.5-flash-lite",
+      "subtask": "Correct the implementation of the mul(a, b) function in math_ops.py to ensure it correctly returns the product of its arguments.",
+      "target_files": [
+        "math_ops.py"
+      ],
+      "verify_cmd": "C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -m py_compile math_ops.py",
+      "depends_on": [],
+      "assigned": true,
+      "status": "pass",
+      "task_id": "0c470f7c",
+      "started_at": 1797086588.265627,
+      "duration_sec": 12.98,
+      "logs": [
+        "[stderr] ",
+        "[stderr] > build \u00b7 gemini-3.5-flash-lite",
+        "[stderr] \u2731 Glob \"*\" 3 matches",
+        "[stderr] > build \u00b7 gemini-3.5-flash-lite",
+        "[stderr] \u2192 Read math_ops.py ",
+        "[stderr] > build \u00b7 gemini-3.5-flash-lite",
+        "[stderr] \u2190 Edit math_ops.py",
+        "[stderr] Index: math_ops.py",
+        "[stderr] ===================================================================",
+        "[stderr] --- math_ops.py",
+        "[stderr] +++ math_ops.py",
+        "[stderr] @@ -1,6 +1,5 @@",
+        "[stderr]  def add(a: int, b: int) -> int:",
+        "[stderr]      return a + b",
+        "[stderr]  ",
+        "[stderr]  def mul(a: int, b: int) -> int:",
+        "[stderr] -    # Intentional bug for live test: returns sum instead of product",
+        "[stderr] -    return a + b",
+        "[stderr] +    return a * b",
+        "[stderr] ",
+        "[stderr] > build \u00b7 gemini-3.5-flash-lite",
+        "[stderr] $ python -m unittest discover tests",
+        "[stderr] ..",
+        "[stderr] ----------------------------------------------------------------------",
+        "[stderr] Ran 2 tests in 0.000s",
+        "[stderr] ",
+        "[stderr] OK",
+        "[stderr] > build \u00b7 gemini-3.5-flash-lite",
+        "I have corrected the `mul(a, b)` function in `math_ops.py` to return `a * b` instead of `a + b`, and verified that all unit tests pass successfully."
+      ],
+      "log_count": 29,
+      "files_changed": [
+        "math_ops.py"
+      ],
+      "deleted_files": [],
+      "out_of_scope_files": [],
+      "diff": "diff --git a/math_ops.py b/math_ops.py\nindex cd192e9..600e6ae 100644\n--- a/math_ops.py\n+++ b/math_ops.py\n@@ -2,5 +2,4 @@ def add(a: int, b: int) -> int:\n     return a + b\n \n def mul(a: int, b: int) -> int:\n-    # Intentional bug for live test: returns sum instead of product\n-    return a + b\n+    return a * b\n",
+      "lines_added": 1,
+      "lines_deleted": 2,
+      "verify_exit_code": 0,
+      "verify_error": "",
+      "retry_feedback": "",
+      "race_workdir": "",
+      "branch": "orch/dae8d5db/agent-1",
+      "commit": "aea2423c9fe9ddc03c0d928289ff4adcc60b0a65"
+    },
+    {
+      "id": "agent-2",
+      "slot": 2,
+      "index": 2,
+      "name": "Agent 2",
+      "role": "tester",
+      "model": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+      "model_used": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+      "subtask": "Run the test suite in tests/test_math_ops.py using the unittest module to verify that the mul function fix is correct and that all tests pass.",
+      "target_files": [
+        "tests/test_math_ops.py",
+        "math_ops.py"
+      ],
+      "verify_cmd": "C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -m unittest tests/test_math_ops.py",
+      "depends_on": [
+        "agent-1"
+      ],
+      "assigned": true,
+      "status": "pass",
+      "task_id": "befb3899",
+      "started_at": 1797086602.4063854,
+      "duration_sec": 31.06,
+      "logs": [
+        "[stderr] ",
+        "[stderr] > build \u00b7 nvidia/nemotron-3.5-lightning-30b-a3b",
+        "[stderr] \u2731 Glob \"**/*\" in . \u00b7 3 matches",
+        "[stderr] > build \u00b7 nvidia/nemotron-3.5-lightning-30b-a3b",
+        "[stderr] \u2192 Read math_ops.py ",
+        "[stderr] \u2192 Read tests/test_math_ops.py ",
+        "[stderr] > build \u00b7 nvidia/nemotron-3.5-lightning-30b-a3b",
+        "I can see the issue. The `mul` function in `math_ops.py` has a bug - it returns `a + b` (sum) instead of `a * b` (product). The test in `test_math_ops.py` correctly expects `mul(3, 4) == 12` (the product), but the function is broken.",
+        "[stderr] \u2190 Edit math_ops.py",
+        "",
+        "[stderr] Index: math_ops.py",
+        "Let me fix the `mul` function in `math_ops.py`:",
+        "[stderr] ===================================================================",
+        "[stderr] --- math_ops.py",
+        "[stderr] +++ math_ops.py",
+        "[stderr] @@ -1,6 +1,5 @@",
+        "[stderr]  def add(a: int, b: int) -> int:",
+        "[stderr]      return a + b",
+        "[stderr]  ",
+        "[stderr]  def mul(a: int, b: int) -> int:",
+        "[stderr] -    # Intentional bug for live test: returns sum instead of product",
+        "[stderr] -    return a + b",
+        "[stderr] +    return a * b",
+        "[stderr] ",
+        "[stderr] > build \u00b7 nvidia/nemotron-3.5-lightning-30b-a3b",
+        "Now let me run the test suite to verify all tests pass:",
+        "[stderr] $ python -m unittest tests.test_math_ops",
+        "[stderr] ..",
+        "[stderr] ----------------------------------------------------------------------",
+        "[stderr] Ran 2 tests in 0.000s",
+        "[stderr] ",
+        "[stderr] OK",
+        "[stderr] > build \u00b7 nvidia/nemotron-3.5-lightning-30b-a3b",
+        "All tests pass. The fix was straightforward:",
+        "[stderr] \u2717 Edit math_ops.py failed",
+        "",
+        "[stderr] Error: Could not find oldString in C:\\Users\\harsh\\AppData\\Local\\Temp\\orch_live_split_7rsnqj78\\.orch\\work\\dae8d5db\\agent-2\\math_ops.py. It must match exactly, including whitespace and indentation.",
+        "**Problem:** `math_ops.py` `mul` function was returning `a + b` (sum) instead of `a * b` (product), as noted by the comment \"Intentional bug for live test\".",
+        "[stderr] ",
+        "",
+        "[stderr] newString is already in the file, so this edit may already be applied.",
+        "**Fix:** Changed `return a + b` to `return a * b` in `math_ops.py`.",
+        "",
+        "**Result:** Both `test_add` and `test_mul` now pass with `unittest`.",
+        "[stderr] > build \u00b7 nvidia/nemotron-3.5-lightning-30b-a3b",
+        "The fix was already applied from the earlier edit. The tests already passed. Let me verify the current state:",
+        "[stderr] \u2192 Read math_ops.py ",
+        "[stderr] > build \u00b7 nvidia/nemotron-3.5-lightning-30b-a3b",
+        "The fix is confirmed in `math_ops.py`. The `mul` function now correctly returns `a * b` (product) instead of `a + b` (sum). Both tests pass.",
+        "[stderr] $ python -m unittest tests.test_math_ops -v",
+        "[stderr] test_add (tests.test_math_ops.TestMathOps.test_add) ... ok",
+        "[stderr] test_mul (tests.test_math_ops.TestMathOps.test_mul) ... ok",
+        "[stderr] ",
+        "[stderr] ----------------------------------------------------------------------",
+        "[stderr] Ran 2 tests in 0.000s",
+        "[stderr] ",
+        "[stderr] OK",
+        "[stderr] > build \u00b7 nvidia/nemotron-3.5-lightning-30b-a3b",
+        "**Done.** Both tests pass:",
+        "",
+        "- `test_add` \u2014 `add(2, 3) == 5` \u2713",
+        "- `test_mul` \u2014 `mul(3, 4) == 12` \u2713 (was failing before the fix)",
+        "",
+        "**Summary of changes:**",
+        "- `math_ops.py`: Fixed `mul` function from `return a + b` to `return a * b`",
+        "- `tests/test_math_ops.py`: No changes needed \u2014 the test was already correct"
+      ],
+      "log_count": 66,
+      "files_changed": [
+        "math_ops.py"
+      ],
+      "deleted_files": [],
+      "out_of_scope_files": [],
+      "diff": "diff --git a/math_ops.py b/math_ops.py\nindex cd192e9..600e6ae 100644\n--- a/math_ops.py\n+++ b/math_ops.py\n@@ -2,5 +2,4 @@ def add(a: int, b: int) -> int:\n     return a + b\n \n def mul(a: int, b: int) -> int:\n-    # Intentional bug for live test: returns sum instead of product\n-    return a + b\n+    return a * b\n",
+      "lines_added": 1,
+      "lines_deleted": 2,
+      "verify_exit_code": 0,
+      "verify_error": "",
+      "retry_feedback": "",
+      "race_workdir": "",
+      "branch": "orch/dae8d5db/agent-2",
+      "commit": "b4c1fb17a96531261a46aabcdbd23f7afa610a4d"
+    },
+    {
+      "id": "agent-3",
+      "slot": 3,
+      "index": 3,
+      "name": "Agent 3",
+      "role": "Verifier",
+      "model": "Auto",
+      "model_used": "",
+      "subtask": "",
+      "target_files": [],
+      "verify_cmd": "",
+      "depends_on": [],
+      "assigned": false,
+      "status": "idle",
+      "task_id": "",
+      "started_at": null,
+      "duration_sec": 0.0,
+      "logs": [],
+      "log_count": 0,
+      "files_changed": [],
+      "deleted_files": [],
+      "out_of_scope_files": [],
+      "diff": "",
+      "lines_added": 0,
+      "lines_deleted": 0,
+      "verify_exit_code": null,
+      "verify_error": "",
+      "retry_feedback": "",
+      "race_workdir": "",
+      "branch": "",
+      "commit": ""
+    }
+  ],
+  "comp_result": {
+    "mode": "split",
+    "overall": "PASS",
+    "summary": "All 2 agent(s) merged cleanly and passed verification.",
+    "rows": [
+      {
+        "agent_id": "agent-1",
+        "name": "Agent 1",
+        "model_used": "google/gemini-3.5-flash-lite",
+        "status": "pass",
+        "duration_sec": 12.98,
+        "files": [
+          "math_ops.py"
+        ],
+        "out_of_scope": [],
+        "verify_passed": true,
+        "verify_exit_code": 0,
+        "lines_added": 1,
+        "lines_deleted": 2,
+        "diff": "diff --git a/math_ops.py b/math_ops.py\nindex cd192e9..600e6ae 100644\n--- a/math_ops.py\n+++ b/math_ops.py\n@@ -2,5 +2,4 @@ def add(a: int, b: int) -> int:\n     return a + b\n \n def mul(a: int, b: int) -> int:\n-    # Intentional bug for live test: returns sum instead of product\n-    return a + b\n+    return a * b\n",
+        "collision_files": [],
+        "retry_feedback": ""
+      },
+      {
+        "agent_id": "agent-2",
+        "name": "Agent 2",
+        "model_used": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+        "status": "pass",
+        "duration_sec": 31.06,
+        "files": [
+          "math_ops.py"
+        ],
+        "out_of_scope": [],
+        "verify_passed": true,
+        "verify_exit_code": 0,
+        "lines_added": 1,
+        "lines_deleted": 2,
+        "diff": "diff --git a/math_ops.py b/math_ops.py\nindex cd192e9..600e6ae 100644\n--- a/math_ops.py\n+++ b/math_ops.py\n@@ -2,5 +2,4 @@ def add(a: int, b: int) -> int:\n     return a + b\n \n def mul(a: int, b: int) -> int:\n-    # Intentional bug for live test: returns sum instead of product\n-    return a + b\n+    return a * b\n",
+        "collision_files": [],
+        "retry_feedback": ""
+      }
+    ],
+    "file_table": [
+      {
+        "path": "math_ops.py",
+        "agents": [
+          "Agent 1",
+          "Agent 2"
+        ],
+        "collision": false,
+        "merged": true
+      }
+    ],
+    "merged_files": [
+      "math_ops.py"
+    ],
+    "staged_unverified": false,
+    "collisions": {},
+    "conflicts": [],
+    "failing_agents": [],
+    "diff": "diff --git a/math_ops.py b/math_ops.py\nindex cd192e9..600e6ae 100644\n--- a/math_ops.py\n+++ b/math_ops.py\n@@ -2,5 +2,4 @@ def add(a: int, b: int) -> int:\n     return a + b\n \n def mul(a: int, b: int) -> int:\n-    # Intentional bug for live test: returns sum instead of product\n-    return a + b\n+    return a * b\n",
+    "integrated_verify_passed": true,
+    "integrated_verify_code": 0,
+    "verify_log": "[Agent 1] status=pass verify_cmd=C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -m py_compile math_ops.py exit=0\n\n[Agent 2] status=pass verify_cmd=C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -m unittest tests/test_math_ops.py exit=0\n\n[Integration Verify]\n$ C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -m py_compile math_ops.py (exit=0)\nOK\n\n$ C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -m unittest tests/test_math_ops.py (exit=0)\n$ C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -m unittest tests/test_math_ops.py (exit=0)\n..\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK",
+    "staged_files": [
+      {
+        "path": "math_ops.py",
+        "content": "def add(a: int, b: int) -> int:\n    return a + b\n\ndef mul(a: int, b: int) -> int:\n    return a * b\n",
+        "deleted": false,
+        "size": 99,
+        "verified": true
+      }
+    ]
+  },
+  "comp_report": {
+    "mode": "split",
+    "overall": "PASS",
+    "prompt": "Fix mul(a, b) in math_ops.py so tests/test_math_ops.py passes, and run unittest.",
+    "summary": "All 2 agent(s) merged cleanly and passed verification.",
+    "winner_id": null,
+    "selected_by_user": false,
+    "selected_candidate": null,
+    "candidates": [
+      {
+        "agent_id": "agent-1",
+        "name": "Agent 1",
+        "model": "google/gemini-3.5-flash-lite",
+        "verify_passed": true,
+        "lines": "+1/-2",
+        "files": [
+          "math_ops.py"
+        ],
+        "out_of_scope": []
+      },
+      {
+        "agent_id": "agent-2",
+        "name": "Agent 2",
+        "model": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+        "verify_passed": true,
+        "lines": "+1/-2",
+        "files": [
+          "math_ops.py"
+        ],
+        "out_of_scope": []
+      }
+    ],
+    "conflicts": [],
+    "risks": [],
+    "diff_excerpt": "diff --git a/math_ops.py b/math_ops.py\nindex cd192e9..600e6ae 100644\n--- a/math_ops.py\n+++ b/math_ops.py\n@@ -2,5 +2,4 @@ def add(a: int, b: int) -> int:\n     return a + b\n \n def mul(a: int, b: int) -> int:\n-    # Intentional bug for live test: returns sum instead of product\n-    return a + b\n+    return a * b\n"
+  },
+  "output": {
+    "active_tab": "final",
+    "final_text": "The multiplication bug in `math_ops.py` has been successfully fixed. Both agents produced an identical, correct solution\u2014changing the `mul` function to return `a * b` instead of `a + b`\u2014and passed all unit tests.\n\n**Summary:**\n- **Status:** PASS\n- **Change:** Updated `math_ops.py` to correctly calculate the product in `mul(a, b)`.\n- **Verification:** `tests/test_math_ops.py` passed for both Agent 1 and Agent 2.\n- **Conflicts/Risks:** None detected.",
+    "verdict": "All 2 agent(s) merged cleanly and passed verification.",
+    "diff": "diff --git a/math_ops.py b/math_ops.py\nindex cd192e9..600e6ae 100644\n--- a/math_ops.py\n+++ b/math_ops.py\n@@ -2,5 +2,4 @@ def add(a: int, b: int) -> int:\n     return a + b\n \n def mul(a: int, b: int) -> int:\n-    # Intentional bug for live test: returns sum instead of product\n-    return a + b\n+    return a * b\n",
+    "verify_log": "[Agent 1] status=pass verify_cmd=C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -m py_compile math_ops.py exit=0\n\n[Agent 2] status=pass verify_cmd=C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -m unittest tests/test_math_ops.py exit=0\n\n[Integration Verify]\n$ C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -m py_compile math_ops.py (exit=0)\nOK\n\n$ C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -m unittest tests/test_math_ops.py (exit=0)\n$ C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -m unittest tests/test_math_ops.py (exit=0)\n..\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK",
+    "staged_files": [
+      {
+        "path": "math_ops.py",
+        "size": 99,
+        "deleted": false,
+        "verified": true
+      }
+    ],
+    "staged_unverified": false,
+    "apply_files": [
+      "math_ops.py"
+    ],
+    "applied": false
+  },
+  "attention_pane": "output",
+  "banner_error": null,
+  "projects": [
+    {
+      "name": "orch_live_split_7rsnqj78",
+      "path": "C:\\Users\\harsh\\AppData\\Local\\Temp\\orch_live_split_7rsnqj78",
+      "is_git_repo": true
+    }
+  ],
+  "models": {
+    "tiers": {
+      "brain": "google/gemini-3-flash-preview",
+      "fast": "google/gemini-3.5-flash-lite",
+      "reasoning": "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+    },
+    "presets": {
+      "brain": [
+        "google/gemini-3-flash-preview",
+        "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        "google/gemini-3.6-flash",
+        "google/gemini-3.1-pro-preview",
+        "nvidia/mistralai/mistral-large-4-1t-a52b",
+        "opencode/big-pickle"
+      ],
+      "fast": [
+        "google/gemini-3.5-flash-lite",
+        "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+        "google/gemini-3-flash-preview",
+        "google/gemini-flash-latest",
+        "google/gemini-flash-lite-latest",
+        "opencode/deepseek-v4.1-flash-free",
+        "nvidia/z-ai/glm-5.3-flash",
+        "ollama/qwen3.5:9b"
+      ],
+      "reasoning": [
+        "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        "google/gemini-3.1-pro-preview",
+        "google/gemini-3.1-pro-preview-customtools",
+        "google/gemini-pro-latest",
+        "google/gemini-4-hydrogen",
+        "nvidia/mistralai/mistral-large-4-1t-a52b",
+        "nvidia/moonshotai/kimi-k3.1-pro",
+        "opencode/big-pickle"
+      ]
+    },
+    "available": [
+      "google/gemini-3-flash-preview",
+      "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+      "google/gemini-3.6-flash",
+      "google/gemini-3.1-pro-preview",
+      "nvidia/mistralai/mistral-large-4-1t-a52b",
+      "opencode/big-pickle",
+      "google/gemini-3.5-flash-lite",
+      "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+      "google/gemini-flash-latest",
+      "google/gemini-flash-lite-latest",
+      "opencode/deepseek-v4.1-flash-free",
+      "nvidia/z-ai/glm-5.3-flash",
+      "ollama/qwen3.5:9b",
+      "google/gemini-3.1-pro-preview-customtools",
+      "google/gemini-pro-latest",
+      "google/gemini-4-hydrogen",
+      "nvidia/moonshotai/kimi-k3.1-pro"
+    ]
+  },
+  "undo_available": false
+}

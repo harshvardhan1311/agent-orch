@@ -32,6 +32,23 @@ _GIT_EXCLUDES = [
 _FAKE_WRITE_RE = re.compile(r"\[FAKE_WRITE=([^:\]]+):([^\]]*)\]")
 _FAKE_OOS_RE = re.compile(r"\[FAKE_OOS=([^\]]+)\]")
 _FAKE_DELAY_RE = re.compile(r"\[FAKE_DELAY=([0-9.]+)\]")
+_FATAL_OUTPUT_RE = re.compile(
+    r"(rate limit exceeded|quota exceeded|resource_exhausted|is no longer available|please retry in \d+[hm])",
+    re.I,
+)
+
+
+def _build_opencode_cmd(binary: str, model: str, attach_url: str, auto: bool = False) -> list[str]:
+    """Build OpenCode CLI argv isolated from external shared daemon state unless attach_url is configured."""
+    cmd = [binary, "run", "-m", model]
+    if auto:
+        cmd.append("--auto")
+    cmd.append("--archived")
+    if attach_url:
+        cmd.extend(["--server", attach_url])
+    else:
+        cmd.append("--standalone")
+    return cmd
 
 
 def load_config() -> dict:
@@ -261,9 +278,8 @@ def run_prompt(prompt: str, cwd: str, model: str, timeout: int = 90) -> str:
     binary = shutil.which(cfg.get("opencode_bin", "opencode") or "opencode")
     if not binary or not model:
         raise RuntimeError(f"OpenCode CLI or model unavailable (bin={binary}, model={model})")
-    cmd = [binary, "run", "-m", model, "--archived"]
-    if attach_url := str(cfg.get("attach_url") or "").strip():
-        cmd.extend(["--server", attach_url])
+    attach_url = str(cfg.get("attach_url") or "").strip()
+    cmd = _build_opencode_cmd(binary, model, attach_url, auto=False)
     cwd_res = Path(cwd).resolve()
     proc = subprocess.Popen(
         cmd,
@@ -279,16 +295,50 @@ def run_prompt(prompt: str, cwd: str, model: str, timeout: int = 90) -> str:
     )
     safety.attach_to_job(proc)
     safety.register_pid(cwd_res, proc, task_id=f"prompt_{uuid.uuid4().hex[:6]}")
+    out_chunks: list[str] = []
+    err_chunks: list[str] = []
+    abort_reason: list[str] = []
+
+    def _pump(stream, buf: list[str], is_err: bool = False) -> None:
+        try:
+            for line in stream:
+                buf.append(line)
+                clean = strip_ansi(line).strip()
+                if is_err and clean and _FATAL_OUTPUT_RE.search(clean) and not abort_reason:
+                    abort_reason.append(redact.redact_secrets(clean))
+        except (OSError, ValueError):
+            pass
+
     try:
-        stdout, stderr = proc.communicate(input=prompt, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        safety.kill_proc_tree(proc)
-        raise RuntimeError(f"opencode run timed out after {timeout}s")
+        if proc.stdin:
+            proc.stdin.write(prompt)
+            proc.stdin.close()
+        threads = [
+            threading.Thread(target=_pump, args=(proc.stdout, out_chunks, False), daemon=True),
+            threading.Thread(target=_pump, args=(proc.stderr, err_chunks, True), daemon=True),
+        ]
+        for t in threads:
+            t.start()
+        deadline = time.monotonic() + timeout
+        while proc.poll() is None:
+            if abort_reason:
+                safety.kill_proc_tree(proc)
+                raise RuntimeError(f"Model error: {abort_reason[0]}")
+            if time.monotonic() >= deadline:
+                safety.kill_proc_tree(proc)
+                raise RuntimeError(f"opencode run timed out after {timeout}s")
+            time.sleep(0.1)
+        for t in threads:
+            t.join(timeout=2)
     finally:
         safety.unregister_pid(cwd_res, proc.pid)
-    if proc.returncode != 0 and not (stdout or "").strip():
+    if abort_reason:
+        raise RuntimeError(f"Model error: {abort_reason[0]}")
+    stdout = "".join(out_chunks)
+    stderr = "".join(err_chunks)
+    if proc.returncode != 0 and not stdout.strip():
         raise RuntimeError(redact.redact_secrets(_tail(strip_ansi(stderr or "opencode run failed"), 10)))
-    return stdout or ""
+    return stdout
 
 
 def _run_fake_worker(
@@ -428,20 +478,23 @@ def run_worker(
 
     baseline = snapshot_git_status(cwd_path)
     timeout = int(cfg.get("timeout_sec", 180))
+    fatal_err = ""
 
     if is_fake:
         status = _run_fake_worker(task_spec, cwd_path, model or "fake/model", target_files, log_path, log_callback, cancel_event, timeout)
     else:
-        cmd = [opencode_bin, "run", "-m", model, "--auto", "--archived"]
-        if attach_url := str(cfg.get("attach_url", "")).strip():
-            cmd.extend(["--server", attach_url])
+        attach_url = str(cfg.get("attach_url", "")).strip()
+        cmd = _build_opencode_cmd(opencode_bin, model, attach_url, auto=True)
 
         lock = threading.Lock()
+        abort_reason: list[str] = []
         with log_path.open("w", encoding="utf-8", buffering=1) as logf:
             def pump(stream, prefix=""):
                 try:
                     for line in stream:
                         clean = redact.redact_secrets(strip_ansi(prefix + line))
+                        if prefix and _FATAL_OUTPUT_RE.search(clean) and not abort_reason:
+                            abort_reason.append(clean.strip())
                         with lock:
                             logf.write(clean)
                             logf.flush()
@@ -479,11 +532,22 @@ def run_worker(
 
             deadline = time.monotonic() + timeout
             status = "fail"
+            fatal_err = ""
             try:
                 while True:
                     rc = proc.poll()
                     if rc is not None:
-                        status = "pass" if rc == 0 else "fail"
+                        status = "fail" if abort_reason else ("pass" if rc == 0 else "fail")
+                        break
+                    if abort_reason:
+                        status = "fail"
+                        fatal_err = abort_reason[0]
+                        _kill_proc(proc)
+                        with lock:
+                            logf.write(f"\nABORTED: {fatal_err}\n")
+                            logf.flush()
+                        if log_callback:
+                            log_callback(f"\nABORTED: {fatal_err}\n")
                         break
                     if cancel_event and cancel_event.is_set():
                         status = "stopped"
@@ -525,6 +589,8 @@ def run_worker(
         )
         if v_code != 0:
             status, v_err = "fail", _tail(strip_ansi(v_out), 40)
+    if fatal_err and not v_err:
+        v_err = redact.redact_secrets(fatal_err)
     return receipt(status, changed, oos, stat, diff, v_code, v_err, str(log_path))
 
 
