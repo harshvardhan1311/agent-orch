@@ -1,11 +1,12 @@
 """Model catalog discovery, disk caching, Auto selection, and tier persistence."""
 
 import json
+import os
+from pathlib import Path
 import shutil
 import subprocess
 import threading
 import time
-from pathlib import Path
 import yaml
 
 import runner
@@ -19,6 +20,16 @@ def _cache_file() -> Path:
     return Path(__file__).resolve().parent / ".agent-orch" / "models_cache.json"
 
 
+def _preset_models(cfg: dict) -> list[str]:
+    presets = cfg.get("model_presets") or {}
+    merged: list[str] = []
+    for group in ("brain", "fast", "reasoning"):
+        for m in presets.get(group) or []:
+            if m and m not in merged:
+                merged.append(m)
+    return merged
+
+
 def _load_disk_cache() -> list[str]:
     p = _cache_file()
     if not p.is_file():
@@ -29,7 +40,7 @@ def _load_disk_cache() -> list[str]:
         ts = float(data.get("ts") or 0)
         if isinstance(models, list) and models and (time.time() - ts) < _CACHE_TTL_SEC:
             return [str(m) for m in models if "/" in str(m)]
-    except Exception:
+    except (OSError, ValueError, TypeError):
         pass
     return []
 
@@ -39,7 +50,7 @@ def _save_disk_cache(models: list[str]) -> None:
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps({"ts": time.time(), "models": models}), encoding="utf-8")
-    except Exception:
+    except OSError:
         pass
 
 
@@ -55,6 +66,11 @@ def discover_models(refresh: bool = False) -> list[str]:
                 _CACHED_MODELS = disk
             return list(disk)
     cfg = runner.load_config()
+    if os.environ.get("ORCH_FAKE") == "1":
+        models = _preset_models(cfg)
+        with _LOCK:
+            _CACHED_MODELS = models
+        return list(models)
     opencode_bin = shutil.which(cfg.get("opencode_bin", "opencode"))
     if not opencode_bin:
         return list(_CACHED_MODELS)
@@ -73,7 +89,7 @@ def discover_models(refresh: bool = False) -> list[str]:
                 with _LOCK:
                     _CACHED_MODELS = models
                 _save_disk_cache(models)
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         pass
     return list(_CACHED_MODELS)
 
@@ -87,12 +103,7 @@ def list_models(refresh: bool = False) -> dict:
     else:
         available = list(_CACHED_MODELS) or _load_disk_cache()
     if not available:
-        merged: list[str] = []
-        for group in ("brain", "fast", "reasoning"):
-            for m in presets.get(group) or []:
-                if m and m not in merged:
-                    merged.append(m)
-        available = merged
+        available = _preset_models(cfg)
     return {
         "tiers": cfg.get("tiers") or {},
         "presets": {
@@ -139,6 +150,6 @@ def set_tiers(
         if reasoning is not None and reasoning.strip():
             tiers["reasoning"] = reasoning.strip()
         cfg["tiers"] = tiers
-        cfg_path = runner.Path(__file__).resolve().parent / "config.yaml"
+        cfg_path = Path(__file__).resolve().parent / "config.yaml"
         cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
     return {"tiers": tiers}

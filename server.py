@@ -68,7 +68,7 @@ def dispatch_worker(
     task_spec: str,
     cwd: str,
     tier: str = "fast",
-    target_files: list[str] = [],
+    target_files: list[str] | None = None,
     verify_cmd: str = "",
 ) -> dict:
     """Delegate a coding task to a local OpenCode worker and return a compact execution receipt."""
@@ -94,7 +94,7 @@ def inspect_task(cwd: str, task_id: str, tail_lines: int = 80) -> str:
 def dispatch_plan(
     vague_prompt: str,
     cwd: str,
-    nodes: list[dict] = [],
+    nodes: list[dict] | None = None,
     max_parallel: int = 3,
     wait: bool = True,
 ) -> dict:

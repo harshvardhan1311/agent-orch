@@ -1,5 +1,6 @@
-"""OpenCode CLI worker runner with streaming logs, cancellation, git scope, and verification."""
+"""OpenCode CLI worker runner with streaming logs, scoped git diff, fake mode, and verification."""
 
+import json
 import os
 import re
 import shutil
@@ -9,10 +10,25 @@ import time
 import uuid
 from pathlib import Path
 from typing import Callable
+
 import yaml
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\x1b\][^\x07]*\x07")
-SKIP_DIRS = (".agent-orch", ".venv", "__pycache__", "node_modules", ".pytest_cache")
+SKIP_DIRS = (".agent-orch", ".orch", ".venv", "__pycache__", "node_modules", ".pytest_cache", "dist")
+_GIT_EXCLUDES = [
+    ":(exclude).agent-orch",
+    ":(exclude).orch",
+    ":(exclude).venv",
+    ":(exclude)dist",
+    ":(exclude,glob)**/__pycache__/**",
+    ":(exclude,glob)**/*.pyc",
+    ":(exclude,glob)**/node_modules/**",
+    ":(exclude,glob)**/.pytest_cache/**",
+    ":(exclude,glob)**/*.egg-info/**",
+]
+_FAKE_WRITE_RE = re.compile(r"\[FAKE_WRITE=([^:\]]+):([^\]]*)\]")
+_FAKE_OOS_RE = re.compile(r"\[FAKE_OOS=([^\]]+)\]")
+_FAKE_DELAY_RE = re.compile(r"\[FAKE_DELAY=([0-9.]+)\]")
 
 
 def load_config() -> dict:
@@ -30,6 +46,33 @@ def _tail(text: str | bytes | None, n: int) -> str:
     return "\n".join(text.splitlines()[-n:]) if n > 0 else ""
 
 
+def repo_files(cwd: str | Path, limit: int = 35) -> list[str]:
+    """List non-hidden, non-ignored relative workspace file paths up to limit."""
+    root = Path(cwd).resolve()
+    if not root.is_dir():
+        return []
+    found: list[str] = []
+    queue: list[Path] = [Path()]
+    skip = set(SKIP_DIRS) | {".git"}
+    while queue and len(found) < limit:
+        rel = queue.pop(0)
+        try:
+            entries = sorted((root / rel).iterdir(), key=lambda x: x.name.lower())
+        except OSError:
+            continue
+        for p in entries:
+            if p.name.startswith(".") or p.name in skip or p.name.endswith(".egg-info"):
+                continue
+            child = rel / p.name
+            if p.is_dir():
+                queue.append(child)
+            elif p.is_file():
+                found.append(child.as_posix())
+                if len(found) >= limit:
+                    break
+    return found[:limit]
+
+
 def _build_prompt(task_spec: str, target_files: list[str] | None) -> str:
     scope = f"Modify ONLY: {', '.join(target_files)}." if target_files else "Modify only the minimal files needed."
     os_hint = "Windows (use Windows-compatible commands; never use grep, test -f, or /tmp)." if os.name == "nt" else "POSIX shell."
@@ -39,29 +82,72 @@ def _build_prompt(task_spec: str, target_files: list[str] | None) -> str:
     )
 
 
+def _is_path_allowed(rel_path: str, allowed_specs: set[str]) -> bool:
+    if not allowed_specs:
+        return True
+    norm = Path(rel_path).as_posix().removeprefix("./")
+    for spec in allowed_specs:
+        s = Path(spec).as_posix().removeprefix("./").rstrip("/")
+        if not s:
+            continue
+        if norm == s or norm.startswith(f"{s}/"):
+            return True
+    return False
+
+
+def _git_cmd(git_bin: str, args: list[str], cwd: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [git_bin, "-c", "core.longpaths=true", *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+
+
+def _safe_git_toplevel(git_bin: str, cwd: Path) -> Path | None:
+    cwd_res = cwd.resolve()
+    if (cwd_res / ".git").exists():
+        return cwd_res
+    p = _git_cmd(git_bin, ["rev-parse", "--show-toplevel"], cwd_res)
+    top_raw = p.stdout.strip()
+    if p.returncode != 0 or not top_raw:
+        return None
+    top_path = Path(top_raw).resolve()
+    if top_path != cwd_res:
+        import tempfile
+        home = Path.home().resolve()
+        tmp_root = Path(tempfile.gettempdir()).resolve()
+        if top_path == home or tmp_root.is_relative_to(top_path):
+            return None
+    return top_path
+
+
 def snapshot_git_status(cwd: Path) -> set[str]:
     """Capture currently dirty/untracked relative paths before launching a worker."""
     git_bin = shutil.which("git")
     if not git_bin or not cwd.is_dir():
         return set()
-    p = subprocess.run([git_bin, "rev-parse", "--show-toplevel"], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    top_raw = p.stdout.strip()
-    if not top_raw:
+    top_path = _safe_git_toplevel(git_bin, cwd)
+    if not top_path:
         return set()
-    top_path = Path(top_raw).resolve()
-    prefix = f"{cwd.relative_to(top_path).as_posix()}/" if cwd != top_path and cwd.is_relative_to(top_path) else ""
-    cmd = [git_bin, "-c", "core.quotepath=false", "status", "--porcelain", "-uall", "--", ".", *[f":(exclude){s}" for s in SKIP_DIRS]]
-    st = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    cwd_res = cwd.resolve()
+    prefix = f"{cwd_res.relative_to(top_path).as_posix()}/" if cwd_res != top_path and cwd_res.is_relative_to(top_path) else ""
+    cmd = ["-c", "core.quotepath=false", "status", "--porcelain", "-uall", "--", ".", *_GIT_EXCLUDES]
+    st = _git_cmd(git_bin, cmd, cwd_res)
     out: set[str] = set()
     for line in st.stdout.splitlines():
         if len(line) > 3:
             rel = Path(line[3:].split(" -> ")[-1].strip().strip('"')).as_posix().removeprefix(prefix)
-            if not any(rel == s or rel.startswith(f"{s}/") for s in SKIP_DIRS) and ".egg-info/" not in rel:
+            if not any(seg in SKIP_DIRS or seg.endswith(".egg-info") for seg in Path(rel).parts) and not rel.endswith(".pyc"):
                 out.add(rel)
     return out
 
 
 def _untracked_diff(cwd: Path, files: list[str], budget: int) -> str:
+    if budget <= 0:
+        return ""
     chunks: list[str] = []
     for rel in files:
         fp = cwd / rel
@@ -80,37 +166,49 @@ def _collect_git(cwd: Path, target_files: list[str] | None, max_diff: int, basel
     git_bin = shutil.which("git")
     if not git_bin:
         return [], [], "", ""
-    _git = lambda a: subprocess.run([git_bin, *a], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    top_raw = _git(["rev-parse", "--show-toplevel"]).stdout.strip()
-    if not top_raw:
+    cwd_res = cwd.resolve()
+    top_path = _safe_git_toplevel(git_bin, cwd_res)
+    if not top_path:
         return [], [], "", ""
-    top_path = Path(top_raw).resolve()
-    prefix = f"{cwd.relative_to(top_path).as_posix()}/" if cwd != top_path and cwd.is_relative_to(top_path) else ""
-    cmd = ["-c", "core.quotepath=false", "status", "--porcelain", "-uall", "--", ".", *[f":(exclude){s}" for s in SKIP_DIRS]]
+    prefix = f"{cwd_res.relative_to(top_path).as_posix()}/" if cwd_res != top_path and cwd_res.is_relative_to(top_path) else ""
+    cmd = ["-c", "core.quotepath=false", "status", "--porcelain", "-uall", "--", ".", *_GIT_EXCLUDES]
     untracked: list[str] = []
     changed: list[str] = []
-    for line in _git(cmd).stdout.splitlines():
+    for line in _git_cmd(git_bin, cmd, cwd_res).stdout.splitlines():
         if len(line) <= 3:
             continue
         rel = Path(line[3:].split(" -> ")[-1].strip().strip('"')).as_posix().removeprefix(prefix)
-        if any(rel == s or rel.startswith(f"{s}/") for s in SKIP_DIRS) or ".egg-info/" in rel:
+        if any(seg in SKIP_DIRS or seg.endswith(".egg-info") for seg in Path(rel).parts) or rel.endswith(".pyc"):
             continue
         changed.append(rel)
         if line.startswith("??"):
             untracked.append(rel)
-    if baseline:
-        delta = [f for f in changed if f not in baseline]
-        if delta:
-            changed = delta
+
+    if baseline is not None:
+        changed = [f for f in changed if f not in baseline]
+
     changed = changed[:200]
     allowed = {Path(p).as_posix() for p in (target_files or []) if p}
-    oos = [f for f in changed if allowed and f not in allowed]
-    stat = _git(["diff", "--stat", "--", "."]).stdout.strip()
-    diff = _git(["diff", "--", "."]).stdout[:max_diff]
-    if len(diff) < max_diff and untracked:
-        new_diff = _untracked_diff(cwd, [f for f in untracked if f in changed], max_diff - len(diff))
+    oos = [f for f in changed if allowed and not _is_path_allowed(f, allowed)]
+
+    if not changed:
+        return [], [], "", ""
+
+    untracked_set = set(untracked)
+    tracked_changed = [f for f in changed if f not in untracked_set]
+    stat = ""
+    diff = ""
+    if tracked_changed:
+        stat = _git_cmd(git_bin, ["diff", "--stat", "--", *tracked_changed], cwd_res).stdout.strip()
+        diff = _git_cmd(git_bin, ["diff", "--", *tracked_changed], cwd_res).stdout[:max_diff]
+
+    new_files = [f for f in changed if f in untracked_set]
+    if new_files and len(diff) < max_diff:
+        new_diff = _untracked_diff(cwd_res, new_files, max_diff - len(diff))
         if new_diff:
             diff = (diff + ("\n" if diff else "") + new_diff)[:max_diff]
+    if new_files and not stat:
+        stat = "\n".join(f" {f} | new file" for f in new_files[:20])
     return changed, oos, stat, diff
 
 
@@ -131,6 +229,124 @@ def _kill_proc(proc: subprocess.Popen) -> None:
             pass
 
 
+def run_prompt(prompt: str, cwd: str, model: str, timeout: int = 90) -> str:
+    """Single shared `opencode run` prompt call path (returns stdout or raises)."""
+    if os.environ.get("ORCH_FAKE") == "1":
+        if os.environ.get("ORCH_FAKE_PROMPT_FAIL") == "1":
+            raise RuntimeError("Fake OpenCode prompt failure")
+        return json.dumps([
+            {
+                "title": "Core Implementation",
+                "role": "Core",
+                "subtask": f"Implement primary changes for: {prompt}",
+                "target_files": ["app.py"],
+                "verify_cmd": "python -m compileall -q .",
+                "depends_on": [],
+            },
+            {
+                "title": "Verification & Tests",
+                "role": "Verifier",
+                "subtask": f"Verify changes for: {prompt}",
+                "target_files": ["tests/test_app.py"],
+                "verify_cmd": "python -m compileall -q .",
+                "depends_on": [0],
+            },
+        ])
+    cfg = load_config()
+    binary = shutil.which(cfg.get("opencode_bin", "opencode") or "opencode")
+    if not binary or not model:
+        raise RuntimeError(f"OpenCode CLI or model unavailable (bin={binary}, model={model})")
+    cmd = [binary, "run", "-m", model, "--archived"]
+    if attach_url := str(cfg.get("attach_url") or "").strip():
+        cmd.extend(["--server", attach_url])
+    proc = subprocess.run(
+        cmd,
+        cwd=str(Path(cwd).resolve()),
+        input=prompt,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+    if proc.returncode != 0 and not (proc.stdout or "").strip():
+        raise RuntimeError(_tail(strip_ansi(proc.stderr or "opencode run failed"), 10))
+    return proc.stdout or ""
+
+
+def _run_fake_worker(
+    task_spec: str,
+    cwd_path: Path,
+    model: str,
+    target_files: list[str] | None,
+    log_path: Path,
+    log_callback: Callable[[str], None] | None,
+    cancel_event: threading.Event | None,
+    timeout: int,
+) -> str:
+    delay_m = _FAKE_DELAY_RE.search(task_spec)
+    delay = float(delay_m.group(1)) if delay_m else float(os.environ.get("ORCH_FAKE_DELAY", "0.06"))
+    lines = [
+        f"[fake-opencode] model={model} cwd={cwd_path}",
+        f"[fake-opencode] task={task_spec.splitlines()[0][:120]}",
+    ]
+    with log_path.open("w", encoding="utf-8", buffering=1) as logf:
+        def emit(msg: str) -> None:
+            logf.write(msg)
+            logf.flush()
+            if log_callback:
+                try:
+                    log_callback(msg)
+                except Exception:
+                    pass
+
+        for ln in lines:
+            emit(ln + "\n")
+
+        start = time.monotonic()
+        while (time.monotonic() - start) < delay:
+            if cancel_event and cancel_event.is_set():
+                emit("\nSTOPPED BY USER\n")
+                return "stopped"
+            if (time.monotonic() - start) >= timeout:
+                emit("\nTIMEOUT\n")
+                return "timeout"
+            time.sleep(0.025)
+
+        if "[FAKE_FAIL]" in task_spec or os.environ.get("ORCH_FAKE_FAIL") == "1":
+            emit("[fake-opencode] simulated worker failure\n")
+            return "fail"
+
+        writes = _FAKE_WRITE_RE.findall(task_spec)
+        if writes:
+            for rel, content in writes:
+                fp = (cwd_path / rel.strip()).resolve()
+                if fp.is_relative_to(cwd_path.resolve()):
+                    fp.parent.mkdir(parents=True, exist_ok=True)
+                    fp.write_text(content.replace("\\n", "\n") + "\n", encoding="utf-8")
+                    emit(f"[fake-opencode] wrote {rel.strip()}\n")
+        else:
+            dest_rel = (target_files[0] if target_files else "fake_output.py").strip()
+            if dest_rel.endswith("/") or (cwd_path / dest_rel).is_dir():
+                dest_rel = dest_rel.rstrip("/") + "/worker_out.py"
+            fp = (cwd_path / dest_rel).resolve()
+            if fp.is_relative_to(cwd_path.resolve()):
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                marker = re.sub(r"[^a-zA-Z0-9_]", "_", model)[:24] or "worker"
+                fp.write_text(f"# generated by {marker}\nRESULT = '{marker}'\n", encoding="utf-8")
+                emit(f"[fake-opencode] wrote {dest_rel}\n")
+
+        for oos_m in _FAKE_OOS_RE.findall(task_spec):
+            fp = (cwd_path / oos_m.strip()).resolve()
+            if fp.is_relative_to(cwd_path.resolve()):
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_text("# out of scope write\n", encoding="utf-8")
+                emit(f"[fake-opencode] touched oos {oos_m.strip()}\n")
+
+        emit("[fake-opencode] done\n")
+    return "pass"
+
+
 def run_worker(
     task_spec: str,
     cwd: str,
@@ -142,8 +358,9 @@ def run_worker(
     log_callback: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
     skip_verify: bool = False,
+    log_root: str | Path | None = None,
 ) -> dict:
-    """Run an OpenCode CLI worker in cwd, capture git diff, and run verify_cmd."""
+    """Run an OpenCode CLI worker in cwd, capture scoped git diff, and run verify_cmd."""
     cfg = load_config()
     task_id = task_id or uuid.uuid4().hex[:8]
     cwd_path = Path(cwd).resolve()
@@ -157,17 +374,28 @@ def run_worker(
 
     def receipt(status: str, changed=None, oos=None, stat="", diff="", v_code=None, v_err="", log_file="") -> dict:
         return {
-            "task_id": task_id, "tier": tier, "model_used": model, "status": status,
-            "duration_sec": round(time.monotonic() - start, 2), "files_changed": changed or [],
-            "out_of_scope_files": oos or [], "diff_stat": stat, "diff_preview": diff,
-            "verify_exit_code": v_code, "verify_error_tail": v_err, "log_path": log_file,
+            "task_id": task_id,
+            "tier": tier,
+            "model_used": model,
+            "status": status,
+            "duration_sec": round(time.monotonic() - start, 2),
+            "files_changed": changed or [],
+            "out_of_scope_files": oos or [],
+            "diff_stat": stat,
+            "diff_preview": diff,
+            "verify_exit_code": v_code,
+            "verify_error_tail": v_err,
+            "log_path": log_file,
         }
 
     if not cwd_path.is_dir():
         return receipt("error", v_err=f"Directory not found: {cwd_path}")
-    log_path = cwd_path / ".agent-orch" / "logs" / f"{task_id}.log"
+    log_base = Path(log_root).resolve() if log_root else cwd_path
+    log_path = log_base / ".agent-orch" / "logs" / f"{task_id}.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    if not opencode_bin or not model:
+    is_fake = os.environ.get("ORCH_FAKE") == "1"
+
+    if not is_fake and (not opencode_bin or not model):
         msg = f"Invalid setup: bin={opencode_bin}, model={model}\n"
         log_path.write_text(msg, encoding="utf-8")
         if log_callback:
@@ -175,67 +403,71 @@ def run_worker(
         return receipt("error", v_err=msg.strip(), log_file=str(log_path))
 
     baseline = snapshot_git_status(cwd_path)
-    cmd = [opencode_bin, "run", "-m", model, "--auto", "--archived"]
-    if attach_url := str(cfg.get("attach_url", "")).strip():
-        cmd.extend(["--server", attach_url])
+    timeout = int(cfg.get("timeout_sec", 180))
 
-    lock = threading.Lock()
-    with log_path.open("w", encoding="utf-8", buffering=1) as logf:
-        def pump(stream, prefix=""):
-            try:
-                for line in stream:
-                    clean = strip_ansi(prefix + line)
+    if is_fake:
+        status = _run_fake_worker(task_spec, cwd_path, model or "fake/model", target_files, log_path, log_callback, cancel_event, timeout)
+    else:
+        cmd = [opencode_bin, "run", "-m", model, "--auto", "--archived"]
+        if attach_url := str(cfg.get("attach_url", "")).strip():
+            cmd.extend(["--server", attach_url])
+
+        lock = threading.Lock()
+        with log_path.open("w", encoding="utf-8", buffering=1) as logf:
+            def pump(stream, prefix=""):
+                try:
+                    for line in stream:
+                        clean = strip_ansi(prefix + line)
+                        with lock:
+                            logf.write(clean)
+                            logf.flush()
+                        if log_callback:
+                            try:
+                                log_callback(clean)
+                            except Exception:
+                                pass
+                except (OSError, ValueError):
+                    pass
+
+            proc = subprocess.Popen(cmd, cwd=cwd_path, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+            if proc.stdin:
+                proc.stdin.write(_build_prompt(task_spec, target_files))
+                proc.stdin.close()
+            threads = [
+                threading.Thread(target=pump, args=(proc.stdout, ""), daemon=True),
+                threading.Thread(target=pump, args=(proc.stderr, "[stderr] "), daemon=True),
+            ]
+            for t in threads:
+                t.start()
+
+            deadline = time.monotonic() + timeout
+            status = "fail"
+            while True:
+                rc = proc.poll()
+                if rc is not None:
+                    status = "pass" if rc == 0 else "fail"
+                    break
+                if cancel_event and cancel_event.is_set():
+                    status = "stopped"
+                    _kill_proc(proc)
                     with lock:
-                        logf.write(clean)
+                        logf.write("\nSTOPPED BY USER\n")
                         logf.flush()
                     if log_callback:
-                        try:
-                            log_callback(clean)
-                        except Exception:
-                            pass
-            except (OSError, ValueError):
-                pass
-
-        proc = subprocess.Popen(cmd, cwd=cwd_path, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
-        if proc.stdin:
-            proc.stdin.write(_build_prompt(task_spec, target_files))
-            proc.stdin.close()
-        threads = [
-            threading.Thread(target=pump, args=(proc.stdout, ""), daemon=True),
-            threading.Thread(target=pump, args=(proc.stderr, "[stderr] "), daemon=True),
-        ]
-        for t in threads:
-            t.start()
-
-        timeout = int(cfg.get("timeout_sec", 180))
-        deadline = time.monotonic() + timeout
-        status = "fail"
-        while True:
-            rc = proc.poll()
-            if rc is not None:
-                status = "pass" if rc == 0 else "fail"
-                break
-            if cancel_event and cancel_event.is_set():
-                status = "stopped"
-                _kill_proc(proc)
-                with lock:
-                    logf.write("\nSTOPPED BY USER\n")
-                    logf.flush()
-                if log_callback:
-                    log_callback("\nSTOPPED BY USER\n")
-                break
-            if time.monotonic() >= deadline:
-                status = "timeout"
-                _kill_proc(proc)
-                with lock:
-                    logf.write("\nTIMEOUT\n")
-                    logf.flush()
-                if log_callback:
-                    log_callback("\nTIMEOUT\n")
-                break
-            time.sleep(0.2)
-        for t in threads:
-            t.join(timeout=2)
+                        log_callback("\nSTOPPED BY USER\n")
+                    break
+                if time.monotonic() >= deadline:
+                    status = "timeout"
+                    _kill_proc(proc)
+                    with lock:
+                        logf.write("\nTIMEOUT\n")
+                        logf.flush()
+                    if log_callback:
+                        log_callback("\nTIMEOUT\n")
+                    break
+                time.sleep(0.2)
+            for t in threads:
+                t.join(timeout=2)
 
     changed, oos, stat, diff = _collect_git(cwd_path, target_files, int(cfg.get("max_diff_chars", 5000)), baseline=baseline)
     v_code, v_err = None, ""

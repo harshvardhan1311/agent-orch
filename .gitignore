@@ -1,8 +1,11 @@
 .venv/
 .agent-orch/
+.orch/
 __pycache__/
 .pytest_cache/
 agent_orch.egg-info/
 *.pyc
 _eval_sandbox/
 _smoke_test/
+node_modules/
+workflow-react/dist/

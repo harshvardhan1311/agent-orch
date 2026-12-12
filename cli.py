@@ -6,7 +6,6 @@ import typer
 
 import model_config
 import runner
-import ui_server
 
 app = typer.Typer(help="Local Master-Worker Agent Orchestrator CLI.")
 
@@ -76,6 +75,8 @@ def ui(
     no_open: bool = typer.Option(False, "--no-open", help="Do not launch browser/app window."),
 ) -> None:
     """Launch the local agent-orch web UI."""
+    import ui_server
+
     typer.echo(f"Launching agent-orch UI for {Path(cwd).resolve()}...")
     ui_server.launch_ui(cwd=cwd, port=port, open_window=not no_open)
 

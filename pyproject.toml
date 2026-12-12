@@ -11,10 +11,30 @@ dependencies = [
     "mcp",
     "typer",
     "pyyaml",
+    "starlette",
+    "uvicorn",
+    "sse-starlette",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
 ]
 
 [project.scripts]
 orch = "cli:app"
 
 [tool.setuptools]
-py-modules = ["brain_adapter", "cli", "comp_engine", "model_config", "plan_engine", "runner", "server", "session_store", "ui_server", "ui_store"]
+py-modules = [
+    "brain_adapter",
+    "cli",
+    "comp_engine",
+    "fs_utils",
+    "model_config",
+    "plan_engine",
+    "runner",
+    "sandbox",
+    "server",
+    "session_store",
+    "ui_server",
+]
