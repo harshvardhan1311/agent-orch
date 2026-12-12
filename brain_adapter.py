@@ -96,6 +96,7 @@ class StandaloneBrainAdapter(BrainAdapter):
         if not cleaned or cleaned in _TRIVIAL_WORDS or cleaned in {"how are you", "who are you", "what do you do"}:
             return {
                 "kind": "trivial",
+                "engine": "local fallback",
                 "message": (
                     "Ready. Describe a concrete change you want built or fixed in this workspace, "
                     "and I will break it into agent sections, run isolated workers, and review the result."
@@ -108,6 +109,7 @@ class StandaloneBrainAdapter(BrainAdapter):
             sample = files[0] if files else "main.py"
             return {
                 "kind": "clarify",
+                "engine": "local fallback",
                 "message": "Your request is brief. Choose a focused direction below or add detail:",
                 "chips": [
                     f"Inspect {sample} and fix bugs with verification tests",
@@ -155,16 +157,18 @@ class StandaloneBrainAdapter(BrainAdapter):
                     "verify_cmd": f'"{venv_py}" -m compileall -q .',
                     "depends_on": [],
                 })
-            return {"kind": "plan", "message": f"Prepared {len(rows)} isolated Race candidates.", "rows": rows, "context_stats": ctx_stats}
+            return {"kind": "plan", "engine": "local fallback", "message": f"Prepared {len(rows)} isolated Race candidates.", "rows": rows, "context_stats": ctx_stats}
 
         files = runner.repo_files(cwd_path, limit=25)
         cfg = runner.load_config()
         brain_model = (model or "").strip() or cfg.get("tiers", {}).get("brain") or cfg.get("tiers", {}).get("reasoning") or ""
         parsed_rows: list[dict] = []
         note = ""
+        used_llm = False
         is_fake = os.environ.get("ORCH_FAKE") == "1"
 
         if is_fake:
+            used_llm = True
             # Deterministic multi-section plan for E2E & local fake mode
             target_a = [ctx_paths[0]] if ctx_paths else [files[0] if files else "app.py"]
             target_b = [ctx_paths[1]] if len(ctx_paths) > 1 else (["tests/test_app.py"] if len(agents) > 1 else target_a)
@@ -233,6 +237,7 @@ class StandaloneBrainAdapter(BrainAdapter):
                             "verify_cmd": _windows_safe_verify(str(item.get("verify_cmd") or ""), venv_py),
                             "depends_on": deps,
                         })
+                    used_llm = bool(parsed_rows)
             except Exception as exc:
                 note = f" (local planner fallback after error: {redact_secrets(str(exc)[:100])})"
 
@@ -258,9 +263,10 @@ class StandaloneBrainAdapter(BrainAdapter):
                     "verify_cmd": f'"{venv_py}" -m compileall -q .' if idx == 1 else "",
                     "depends_on": [agents[0]["id"]] if idx == 1 else [],
                 })
-        return {"kind": "plan", "message": f"Planned {len(parsed_rows)} agent section(s){note}.", "rows": parsed_rows, "context_stats": ctx_stats}
+        engine = f"Brain (model {brain_model or 'fake'})" if used_llm else "local fallback"
+        return {"kind": "plan", "engine": engine, "message": f"Planned {len(parsed_rows)} agent section(s){note}.", "rows": parsed_rows, "context_stats": ctx_stats}
 
-    def _deterministic_review(self, comp_report: dict, prompt: str, agents: list[dict]) -> dict:
+    def _deterministic_review(self, comp_report: dict, prompt: str, agents: list[dict], model: str = "") -> dict:
         overall = comp_report.get("overall", "FAIL")
         mode = comp_report.get("mode", "split")
         summary = comp_report.get("summary") or ""
@@ -282,7 +288,8 @@ class StandaloneBrainAdapter(BrainAdapter):
             if mode == "race":
                 win_id = comp_report.get("winner_id")
                 w = next((c for c in cands if c.get("agent_id") == win_id), cands[0] if cands else {})
-                reaction = f"Brain review PASS: {w.get('name')} ({w.get('model')}) selected (#{w.get('rank')}, score {w.get('score')}). Ready to review diff or Apply to workspace."
+                prefix = "User selected via 'Use this one'" if comp_report.get("selected_by_user") else "Selected"
+                reaction = f"Brain review PASS: {prefix} — {w.get('name')} ({w.get('model')}) (#{w.get('rank')}, score {w.get('score')}). Ready to review diff or Apply to workspace."
             else:
                 reaction = f"Brain review PASS: {summary} Integrated diff is verified and ready to Apply."
         elif overall == "NEEDS ATTENTION":
@@ -304,7 +311,7 @@ class StandaloneBrainAdapter(BrainAdapter):
         ]
         for c in cands:
             files = ", ".join(c.get("files") or []) or "none"
-            tag = " [SELECTED]" if c.get("selected") else ""
+            tag = " [SELECTED BY USER]" if (comp_report.get("selected_by_user") and c.get("selected")) else (" [SELECTED]" if c.get("selected") else "")
             lines.append(
                 f"- {c.get('name')}{tag} [{c.get('model') or 'Auto'}]: "
                 f"{'PASS' if c.get('verify_passed') else 'FAIL'} ({c.get('lines')}) | files: {files}"
@@ -314,13 +321,16 @@ class StandaloneBrainAdapter(BrainAdapter):
         if risks:
             lines.extend(["", "Risks:"] + [f"- {r}" for r in risks])
 
+        engine = f"Brain (model {model or 'fake'})"
         return {
             "ok": True,
             "error": "",
+            "engine": engine,
             "reaction": redact_secrets(reaction),
             "final_text": redact_secrets("\n".join(lines)),
             "retry_agent_id": retry_agent_id,
             "retry_reason": redact_secrets(retry_reason),
+            "ignored_retry": None,
         }
 
     def review(
@@ -332,46 +342,68 @@ class StandaloneBrainAdapter(BrainAdapter):
         cwd: str = ".",
         context_items: list[dict] | None = None,
     ) -> dict:
+        cfg = runner.load_config()
+        brain_model = (model or "").strip() or cfg.get("tiers", {}).get("brain") or cfg.get("tiers", {}).get("reasoning") or ""
         if os.environ.get("ORCH_FAKE") == "1":
             if os.environ.get("ORCH_FAKE_BRAIN_FAIL") == "1" or "[FAKE_BRAIN_FAIL]" in prompt:
-                return {"ok": False, "error": "Fake Brain review failure (simulated)", "reaction": "", "final_text": "", "retry_agent_id": None, "retry_reason": ""}
+                return {"ok": False, "error": "Fake Brain review failure (simulated)", "engine": f"Brain (model {brain_model or 'fake'})", "reaction": "", "final_text": "", "retry_agent_id": None, "retry_reason": "", "ignored_retry": None}
             delay = float(os.environ.get("ORCH_FAKE_REVIEW_DELAY", "0.02"))
             if delay > 0:
                 time.sleep(delay)
-            return self._deterministic_review(comp_report, prompt, agents)
+            return self._deterministic_review(comp_report, prompt, agents, model=brain_model)
 
-        cfg = runner.load_config()
-        brain_model = (model or "").strip() or cfg.get("tiers", {}).get("brain") or cfg.get("tiers", {}).get("reasoning") or ""
         if not brain_model:
-            return self._deterministic_review(comp_report, prompt, agents)
+            return {"ok": False, "error": "No Brain model configured for Standalone review.", "engine": "local fallback", "reaction": "", "final_text": "", "retry_agent_id": None, "retry_reason": "", "ignored_retry": None}
 
+        sel_note = ""
+        if comp_report.get("selected_by_user") and comp_report.get("winner_id"):
+            sel_note = f"\nUser explicitly selected candidate `{comp_report.get('winner_id')}` via 'Use this one'. Evaluate that choice.\n"
         review_prompt = (
             "You are the Brain reviewer in agent-orch. Review this compact comp_report and produce a concise user-facing summary.\n"
-            f"comp_report:\n{json.dumps(comp_report, indent=2)}\n\n"
-            "If a specific agent should be retried, include one line `RETRY_AGENT: <agent_id> | <reason>` at the end."
+            + sel_note
+            + f"comp_report:\n{json.dumps(comp_report, indent=2)}\n\n"
+            + "If a specific agent should be retried, include one line `RETRY_AGENT: <agent_id> | <reason>` at the end using an exact agent_id from candidates."
         )
         try:
             reply = runner.run_prompt(review_prompt, cwd=cwd, model=brain_model, timeout=45).strip()
             if not reply:
-                return self._deterministic_review(comp_report, prompt, agents)
+                return {
+                    "ok": False,
+                    "error": f"Brain model {brain_model} returned an empty review reply.",
+                    "engine": f"Brain (model {brain_model})",
+                    "reaction": "",
+                    "final_text": "",
+                    "retry_agent_id": None,
+                    "retry_reason": "",
+                    "ignored_retry": None,
+                }
+            valid_ids = {str(a.get("id")) for a in (agents or []) if a.get("id")}
             retry_id = None
             retry_reason = ""
+            ignored_retry = None
             m = re.search(r"RETRY_AGENT:\s*([^\s|]+)\s*\|\s*(.+)", reply)
             if m:
-                retry_id = m.group(1).strip()
-                retry_reason = m.group(2).strip()
+                cand_id = m.group(1).strip()
+                cand_reason = m.group(2).strip()
+                if cand_id in valid_ids:
+                    retry_id = cand_id
+                    retry_reason = cand_reason
+                else:
+                    ignored_retry = {"agent_id": cand_id, "reason": redact_secrets(cand_reason)}
             first_line = next((ln.strip() for ln in reply.splitlines() if ln.strip() and not ln.startswith("#")), comp_report.get("summary") or "Review complete.")
             return {
                 "ok": True,
                 "error": "",
+                "engine": f"Brain (model {brain_model})",
                 "reaction": redact_secrets(first_line[:240]),
                 "final_text": redact_secrets(reply),
                 "retry_agent_id": retry_id,
                 "retry_reason": redact_secrets(retry_reason),
+                "ignored_retry": ignored_retry,
             }
         except Exception as exc:
             err = redact_secrets(str(exc) or "Brain review failed")
-            return {"ok": False, "error": err, "reaction": "", "final_text": "", "retry_agent_id": None, "retry_reason": ""}
+            return {"ok": False, "error": err, "engine": f"Brain (model {brain_model})", "reaction": "", "final_text": "", "retry_agent_id": None, "retry_reason": "", "ignored_retry": None}
 
     def resolve_conflict(self, conflict: dict, prompt: str, model: str, cwd: str = ".") -> str:
         ver_a = conflict.get("version_a") or ""
@@ -435,10 +467,11 @@ class AntigravityBrainAdapter(BrainAdapter):
         if allow_cached and self._last_verified_ts and (time.time() - self._last_verified_ts) < LINK_TTL_SEC:
             return {
                 "available": True,
-                "mode": "antigravity",
+                "mode": "handoff_only",
+                "handoff_only": True,
                 "fallback": False,
                 "last_verified_ts": self._last_verified_ts,
-                "reason": "Antigravity ConversationService handshake verified (recent)",
+                "reason": "Antigravity: handoff only (recent handshake; Plan & Review use selected Brain model)",
             }
 
         mcp_hb = Path(cwd).resolve() / ".agent-orch" / "mcp_heartbeat.json"
@@ -454,10 +487,18 @@ class AntigravityBrainAdapter(BrainAdapter):
             fake_link = os.environ.get("ORCH_FAKE_LINK", "")
             if fake_link == "ok":
                 self._last_verified_ts = time.time()
-                return {"available": True, "mode": "antigravity", "fallback": False, "mcp_seen": mcp_recent, "last_verified_ts": self._last_verified_ts, "reason": "Antigravity ConversationService handshake verified (fake)"}
+                return {
+                    "available": True,
+                    "mode": "handoff_only",
+                    "handoff_only": True,
+                    "fallback": False,
+                    "mcp_seen": mcp_recent,
+                    "last_verified_ts": self._last_verified_ts,
+                    "reason": "Antigravity: handoff only (fake)",
+                }
             if fake_link != "real":
                 self._last_verified_ts = 0.0
-                return {"available": False, "mode": "standalone", "fallback": True, "mcp_seen": mcp_recent, "last_verified_ts": 0.0, "reason": "Simulated Antigravity link unreachable" if fake_link == "fail" else "ORCH_FAKE standalone mode"}
+                return {"available": False, "mode": "standalone", "handoff_only": False, "fallback": True, "mcp_seen": mcp_recent, "last_verified_ts": 0.0, "reason": "Simulated Antigravity link unreachable" if fake_link == "fail" else "ORCH_FAKE standalone mode"}
 
         try:
             res = self._ls_call("ListConversations", {"pageSize": 1}, timeout=1.5)
@@ -466,17 +507,19 @@ class AntigravityBrainAdapter(BrainAdapter):
             self._last_verified_ts = time.time()
             return {
                 "available": True,
-                "mode": "antigravity",
+                "mode": "handoff_only",
+                "handoff_only": True,
                 "fallback": False,
                 "mcp_seen": mcp_recent,
                 "last_verified_ts": self._last_verified_ts,
-                "reason": "Antigravity ConversationService handshake verified",
+                "reason": "Antigravity: handoff only (Plan & Review use selected Brain model)",
             }
         except Exception as exc:
             self._last_verified_ts = 0.0
             return {
                 "available": False,
                 "mode": "standalone",
+                "handoff_only": False,
                 "fallback": True,
                 "mcp_seen": mcp_recent,
                 "last_verified_ts": 0.0,
@@ -503,7 +546,13 @@ class AntigravityBrainAdapter(BrainAdapter):
             if os.environ.get("ORCH_FAKE_HANDOFF") == "fail":
                 return {"ok": False, "error": "Simulated handoff failure", "copyable_summary": copyable}
             if os.environ.get("ORCH_FAKE_LINK") == "ok":
-                return {"ok": True, "conversation_id": "fake-conv-001", "copyable_summary": copyable}
+                return {
+                    "ok": True,
+                    "conversation_id": "fake-conv-001",
+                    "engine": "Antigravity",
+                    "message": "Sent to Antigravity; the reply appears in the IDE, not here.",
+                    "copyable_summary": copyable,
+                }
 
         payload = {"title": title[:80], "model": "flash", "tags": ["agent-orch"], "prompt": [{"text": copyable}]}
         if pid := os.environ.get("ANTIGRAVITY_PROJECT_ID", "").strip():
@@ -511,7 +560,13 @@ class AntigravityBrainAdapter(BrainAdapter):
         try:
             res = self._ls_call("CreateConversation", payload, timeout=3.0)
             cid = (res.get("conversation") or {}).get("id") or ""
-            return {"ok": True, "conversation_id": cid, "copyable_summary": copyable}
+            return {
+                "ok": True,
+                "conversation_id": cid,
+                "engine": "Antigravity",
+                "message": "Sent to Antigravity; the reply appears in the IDE, not here.",
+                "copyable_summary": copyable,
+            }
         except Exception as exc:
             return {"ok": False, "error": redact_secrets(str(exc)), "copyable_summary": copyable}
 
@@ -538,44 +593,8 @@ class AntigravityBrainAdapter(BrainAdapter):
         cwd: str = ".",
         context_items: list[dict] | None = None,
     ) -> dict:
+        # Phase 0 verified ConversationService does not return replies; keep link handoff-only and review via Standalone Brain model.
         link = self.check_link(cwd, allow_cached=True)
-        if link.get("available"):
-            if os.environ.get("ORCH_FAKE") == "1":
-                out = self._standalone.review(comp_report, prompt, agents, model, cwd=cwd, context_items=context_items)
-                if out.get("ok"):
-                    out["delivered_via"] = "antigravity"
-                    out["conversation_id"] = "fake-review-001"
-                out["link"] = link
-                return out
-            try:
-                payload = {
-                    "title": f"agent-orch review: {prompt[:40]}",
-                    "model": "flash",
-                    "tags": ["agent-orch", "comp-review"],
-                    "prompt": [{"text": f"Review comp_report:\n{json.dumps(comp_report, indent=2)}"}],
-                }
-                if pid := os.environ.get("ANTIGRAVITY_PROJECT_ID", "").strip():
-                    payload["projectId"] = pid
-                created = self._ls_call("CreateConversation", payload, timeout=3.0)
-                cid = (created.get("conversation") or {}).get("id") or ""
-                if cid:
-                    try:
-                        self._ls_call("GetConversation", {"conversationId": cid}, timeout=1.5)
-                    except Exception:
-                        pass
-                out = self._standalone._deterministic_review(comp_report, prompt, agents)
-                out["delivered_via"] = "antigravity"
-                out["conversation_id"] = cid
-                out["link"] = link
-                return out
-            except Exception as exc:
-                self._last_verified_ts = 0.0
-                link = self.check_link(cwd)
-                out = self._standalone.review(comp_report, prompt, agents, model, cwd=cwd, context_items=context_items)
-                out["link"] = link
-                out["link_warning"] = redact_secrets(str(exc))
-                return out
-
         out = self._standalone.review(comp_report, prompt, agents, model, cwd=cwd, context_items=context_items)
         out["link"] = link
         return out

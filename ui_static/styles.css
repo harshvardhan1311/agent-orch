@@ -1663,6 +1663,18 @@ textarea,
   gap: 5px;
 }
 
+.msg-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.msg-engine {
+  font-size: 10px;
+  padding: 1px 6px;
+}
+
 .handoff-pre {
   margin: 0 12px 10px;
   max-height: 220px;

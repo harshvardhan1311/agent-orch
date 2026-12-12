@@ -632,7 +632,7 @@
       linkChip.setAttribute('data-kind', kind);
       const oldIcon = linkChip.querySelector('svg');
       if (oldIcon) oldIcon.replaceWith(C.statusIcon(kind));
-      linkTxt.textContent = linked ? 'Antigravity linked' : 'Standalone';
+      linkTxt.textContent = linked ? 'Antigravity: handoff only' : 'Standalone';
       linkChip.title = link.reason || '';
     }
 
@@ -801,8 +801,15 @@
             return;
           }
           const card = C.make('div', `msg msg-${m.sender || 'brain'}`);
-          const who = m.sender === 'user' ? 'You' : (m.sender === 'system' ? 'Link notice' : 'Brain');
-          card.appendChild(C.make('div', 'msg-meta', `${who} · ${m.ts || ''}`));
+          const who = m.sender === 'user' ? 'You' : (m.sender === 'system' ? 'Notice' : 'Brain');
+          const metaRow = C.make('div', 'msg-meta');
+          metaRow.appendChild(C.make('span', '', `${who} · ${m.ts || ''}`));
+          if (m.engine) {
+            const eng = C.make('span', 'pill msg-engine', m.engine);
+            eng.title = `Engine: ${m.engine}`;
+            metaRow.appendChild(eng);
+          }
+          card.appendChild(metaRow);
           card.appendChild(C.make('div', '', m.text || ''));
           msgBox.appendChild(card);
         });
@@ -1955,7 +1962,7 @@
       try {
         const res = await postJson('/api/brain/config', { action: 'handoff' }, $('brain-handoff-btn'));
         if (res.ok) {
-          toast(`Handed off to Antigravity (${res.conversation_id})`);
+          toast(`Sent to Antigravity; the reply appears in the IDE, not here (${res.conversation_id})`);
         } else {
           openHandoffModal(
             'Handoff Failed — Copyable Summary',

@@ -737,7 +737,11 @@ def compare_race(cwd: str, agents: list[dict], winner_id: str | None = None) -> 
     any_pass = any(r["verify_passed"] for r in scored)
     overall = "PASS" if any_pass else "FAIL"
     summary = (
-        f"Winner: {winner['name']} ({winner['model_used']}) ranked #1 with score {winner['score']}."
+        (
+            f"User selected: {winner['name']} ({winner['model_used']}, rank #{winner['rank']}, score {winner['score']})."
+            if winner_id
+            else f"Winner: {winner['name']} ({winner['model_used']}) ranked #1 with score {winner['score']}."
+        )
         if winner
         else "No race candidates ran."
     )
@@ -747,6 +751,7 @@ def compare_race(cwd: str, agents: list[dict], winner_id: str | None = None) -> 
         "overall": overall,
         "summary": summary,
         "winner_id": winner["agent_id"] if winner else None,
+        "selected_by_user": bool(winner_id and winner),
         "candidates": [{k: v for k, v in c.items() if k != "snapshots"} for c in scored],
         "failing_agents": failing,
         "diff": "\n\n".join(diff_chunks),
@@ -799,12 +804,16 @@ def build_comp_report(comp_result: dict, agents: list[dict], prompt: str, max_ch
 
     summary = _redact(str(comp_result.get("summary") or ""))[:300]
     diff_excerpt = _redact(str(comp_result.get("diff") or ""))[: max(400, max_chars // 2)]
+    win_id = comp_result.get("winner_id")
+    sel_cand = next((c for c in candidates if c.get("agent_id") == win_id), None)
     report = {
         "mode": mode,
         "overall": overall,
         "prompt": _redact(prompt)[:300],
         "summary": summary,
-        "winner_id": comp_result.get("winner_id"),
+        "winner_id": win_id,
+        "selected_by_user": bool(comp_result.get("selected_by_user")),
+        "selected_candidate": sel_cand,
         "candidates": candidates[:8],
         "conflicts": conflicts[:12],
         "risks": [_redact(rk)[:160] for rk in risks[:8]],

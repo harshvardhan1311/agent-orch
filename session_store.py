@@ -439,12 +439,20 @@ class SessionStore:
             r["verify_needs_approval"] = bool(chk.get("needs_approval"))
             r["verify_reason"] = chk.get("reason") or ""
 
-    def _add_message(self, sender: str, text: str, kind: str = "text", extra: dict | None = None) -> dict:
+    def _add_message(
+        self,
+        sender: str,
+        text: str,
+        kind: str = "text",
+        extra: dict | None = None,
+        engine: str = "",
+    ) -> dict:
         msg = {
             "id": uuid.uuid4().hex[:8],
             "sender": sender,
             "text": brain_adapter.redact_secrets(text),
             "kind": kind,
+            "engine": engine,
             "ts": _now_iso(),
         }
         if extra:
@@ -596,7 +604,12 @@ class SessionStore:
             }
         res = self._antigravity.handoff_conversation(f"agent-orch: {prompt[:40]}", pkg)
         if res.get("ok"):
-            self._add_message("brain", f"Handed off to Antigravity conversation {res.get('conversation_id')}.", kind="info")
+            self._add_message(
+                "brain",
+                f"Sent to Antigravity; the reply appears in the IDE, not here (conversation {res.get('conversation_id')}).",
+                kind="info",
+                engine="Antigravity",
+            )
         else:
             with self._lock:
                 self._antigravity.force_unlink = True
@@ -1001,7 +1014,8 @@ class SessionStore:
                     msg_txt = res.get("message") or "Plan ready. Review sections or click Approve & run."
                     self._persist()
 
-            self._add_message("brain", msg_txt)
+            eng_label = str(res.get("engine") or "local fallback")
+            self._add_message("brain", msg_txt, engine=eng_label)
             if kind == "clarify":
                 self._emit("plan.proposed", {"plan": None, "choice_chips": chips_snap})
             elif kind not in ("trivial", "clarify"):
@@ -1017,15 +1031,6 @@ class SessionStore:
         with self._lock:
             if auto_approve is not None:
                 self._state["auto_approve"] = bool(auto_approve)
-            if rows:
-                plan_snap = json.loads(json.dumps(plan))
-                self._annotate_plan_rows(plan_snap["rows"], self._state.get("approved_verify_cmds"))
-                plan["rows"] = rows
-            else:
-                plan_snap = None
-            if plan_snap and self._state["brain"].get("plan"):
-                self._annotate_plan_rows(self._state["brain"]["plan"]["rows"], self._state.get("approved_verify_cmds"))
-                plan_snap = json.loads(json.dumps(self._state["brain"]["plan"]))
             plan = self._state["brain"].get("plan")
             if not plan or not plan.get("rows"):
                 raise ValueError("No proposed plan to approve")
@@ -1393,9 +1398,16 @@ class SessionStore:
 
         review_res = adapter.review(comp_report, prompt, agents_snap, brain_model, cwd=str(self.cwd), context_items=ctx_snap)
 
+        review_engine = str(review_res.get("engine") or f"Brain (model {brain_model or 'unknown'})")
         auto_retry_target: tuple[str, str] | None = None
         if not review_res.get("ok"):
             err = review_res.get("error") or "Brain review failed"
+            self._add_message(
+                "system",
+                f"Brain review failed: {err}. Use Resend to retry review.",
+                kind="banner",
+                engine=review_engine,
+            )
             with self._lock:
                 self._active_adapter(allow_cached=True)
                 self._state["brain"]["review_status"] = f"Review failed: {err}"
@@ -1403,9 +1415,18 @@ class SessionStore:
                 self._state["run_state"] = "Error"
                 self._state["attention_pane"] = "brain"
                 self._persist()
-            self._add_message("system", f"Brain review failed: {err}. Use Resend to retry review.", kind="banner")
             self._emit_run_state()
             return
+
+        if ign := review_res.get("ignored_retry"):
+            self._add_message(
+                "system",
+                f"Ignored unknown RETRY_AGENT '{ign.get('agent_id')}' ({ign.get('reason')}).",
+                kind="info",
+                engine=review_engine,
+            )
+        reaction_txt = review_res.get("reaction") or comp.get("summary") or "Final review ready."
+        self._add_message("brain", reaction_txt, engine=review_engine)
 
         with self._lock:
             self._active_adapter(allow_cached=True)
@@ -1416,7 +1437,10 @@ class SessionStore:
             self._state["output"]["final_text"] = review_res.get("final_text") or comp.get("summary") or ""
             self._state["output"]["active_tab"] = "final"
 
+            valid_ids = {a["id"] for a in self._state["agents"]}
             retry_aid = review_res.get("retry_agent_id")
+            if retry_aid and retry_aid not in valid_ids:
+                retry_aid = None
             retry_reason = review_res.get("retry_reason") or ""
             if overall == "PASS":
                 self._state["run_state"] = "Done"
@@ -1425,7 +1449,7 @@ class SessionStore:
             else:
                 failing = comp.get("failing_agents") or []
                 first = failing[0] if failing else {}
-                target_id = retry_aid or first.get("agent_id") or ""
+                target_id = retry_aid or (first.get("agent_id") if not review_res.get("ignored_retry") else "") or ""
                 target_ag = next((a for a in self._state["agents"] if a["id"] == target_id), None)
                 target_name = (target_ag or {}).get("name") or first.get("name") or "Agent"
                 reason_txt = retry_reason or first.get("reason") or comp.get("summary") or "Needs attention"
@@ -1448,7 +1472,6 @@ class SessionStore:
             run_state_snap = self._state["run_state"]
             banner_snap = json.loads(json.dumps(self._state["banner_error"]))
 
-        self._add_message("brain", review_res.get("reaction") or comp.get("summary") or "Final review ready.")
         self._emit("output.ready", {"output": out_snap, "run_state": run_state_snap, "brain_stage": "Final", "banner_error": banner_snap})
         self._emit_run_state()
 
