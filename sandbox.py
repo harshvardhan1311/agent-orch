@@ -1,0 +1,431 @@
+"""Unified workspace isolation Sandbox for Split and Race modes (git worktrees + copy fallback)."""
+
+import difflib
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import tempfile
+import time
+import uuid
+
+import runner
+
+SKIP_COPY = {".git", ".orch", ".agent-orch", ".venv", "__pycache__", "node_modules", ".pytest_cache", "dist", "agent_orch.egg-info"}
+_EXCLUDE_PATHSPECS = [
+    ":(exclude).orch",
+    ":(exclude).agent-orch",
+    ":(exclude).venv",
+    ":(exclude)dist",
+    ":(exclude,glob)**/__pycache__/**",
+    ":(exclude,glob)**/*.pyc",
+    ":(exclude,glob)**/*.pyo",
+    ":(exclude,glob)**/node_modules/**",
+    ":(exclude,glob)**/.pytest_cache/**",
+    ":(exclude,glob)**/*.egg-info/**",
+]
+
+
+def _rmtree_win(path: Path) -> None:
+    """Remove a directory tree safely on Windows even when git object files are read-only."""
+    if not path.exists():
+        return
+
+    def _on_err(func, target, _exc):
+        try:
+            os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+            func(target)
+        except OSError:
+            pass
+
+    for attempt in range(3):
+        try:
+            shutil.rmtree(path, onexc=_on_err)
+            return
+        except TypeError:
+            shutil.rmtree(path, onerror=_on_err)
+            return
+        except OSError:
+            time.sleep(0.08 * (attempt + 1))
+
+
+def _git(git_bin: str, args: list[str], cwd: Path, env: dict | None = None) -> subprocess.CompletedProcess:
+    merged_env = os.environ.copy()
+    if env:
+        merged_env.update(env)
+    return subprocess.run(
+        [git_bin, "-c", "core.longpaths=true", *args],
+        cwd=cwd,
+        env=merged_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+
+
+def git_repo_root(cwd: str | Path) -> Path | None:
+    """Return the resolved git repository root if cwd belongs to a project git repo, else None.
+
+    Ignores accidental ancestor .git directories on the user's home directory or temp root
+    when cwd is a separate directory (prevents snapshotting %USERPROFILE%).
+    """
+    p = Path(cwd).resolve()
+    if not p.is_dir():
+        return None
+    if (p / ".git").exists():
+        return p
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return None
+    res = _git(git_bin, ["rev-parse", "--show-toplevel"], p)
+    top = res.stdout.strip()
+    if res.returncode != 0 or not top:
+        return None
+    top_path = Path(top).resolve()
+    if top_path != p:
+        home = Path.home().resolve()
+        tmp_root = Path(tempfile.gettempdir()).resolve()
+        if top_path == home or tmp_root.is_relative_to(top_path):
+            return None
+    return top_path
+
+
+def _has_head(git_bin: str, repo_root: Path) -> bool:
+    res = _git(git_bin, ["rev-parse", "--verify", "HEAD"], repo_root)
+    return res.returncode == 0
+
+
+def snapshot_dirty_tree(cwd: str | Path, run_id: str) -> tuple[str, Path] | None:
+    """Snapshot the current workspace (HEAD + staged + unstaged + untracked non-ignored files)
+    using a temporary GIT_INDEX_FILE without touching the user's .git/index, HEAD, or working tree.
+
+    Returns (base_commit_sha, repo_root) for git repos, or None for non-git workspaces.
+    """
+    repo_root = git_repo_root(cwd)
+    git_bin = shutil.which("git")
+    if not repo_root or not git_bin:
+        return None
+
+    tmp_dir = repo_root / ".orch" / "tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    idx_file = tmp_dir / f"snap_{run_id}_{uuid.uuid4().hex[:6]}.idx"
+    if idx_file.exists():
+        idx_file.unlink()
+    env = {"GIT_INDEX_FILE": str(idx_file)}
+    try:
+        has_head = _has_head(git_bin, repo_root)
+        if has_head:
+            _git(git_bin, ["read-tree", "HEAD"], repo_root, env=env)
+        add_res = _git(git_bin, ["add", "-A", "--", ".", *_EXCLUDE_PATHSPECS], repo_root, env=env)
+        if add_res.returncode != 0:
+            _git(git_bin, ["add", "-A"], repo_root, env=env)
+        tree_res = _git(git_bin, ["write-tree"], repo_root, env=env)
+        tree_sha = tree_res.stdout.strip()
+        if tree_res.returncode != 0 or not tree_sha:
+            raise RuntimeError(f"git write-tree failed: {tree_res.stderr.strip()}")
+        commit_args = ["commit-tree", tree_sha]
+        if has_head:
+            commit_args.extend(["-p", "HEAD"])
+        commit_args.extend(["-m", f"orch-snapshot-{run_id}"])
+        commit_res = _git(git_bin, commit_args, repo_root)
+        commit_sha = commit_res.stdout.strip()
+        if commit_res.returncode != 0 or not commit_sha:
+            raise RuntimeError(f"git commit-tree failed: {commit_res.stderr.strip()}")
+        return commit_sha, repo_root
+    finally:
+        try:
+            if idx_file.exists():
+                idx_file.unlink()
+        except OSError:
+            pass
+
+
+def _copy_workspace_files(src: Path, dst: Path) -> dict[str, bytes]:
+    """Copy non-ignored files from src to dst and return a baseline {rel_posix: bytes} manifest."""
+    manifest: dict[str, bytes] = {}
+    src_res = src.resolve()
+    for root, dirs, files in os.walk(src_res):
+        rel_dir = Path(root).relative_to(src_res)
+        dirs[:] = [d for d in dirs if d not in SKIP_COPY and not d.endswith(".egg-info")]
+        for fn in files:
+            if fn.endswith(".pyc"):
+                continue
+            sp = Path(root) / fn
+            rel = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
+            dp = dst / rel
+            dp.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(sp, dp)
+            try:
+                if sp.stat().st_size <= 524288:
+                    manifest[rel] = sp.read_bytes()
+            except OSError:
+                pass
+    return manifest
+
+
+def _scan_dir_files(root_dir: Path) -> dict[str, bytes]:
+    out: dict[str, bytes] = {}
+    root_res = root_dir.resolve()
+    for root, dirs, files in os.walk(root_res):
+        rel_dir = Path(root).relative_to(root_res)
+        dirs[:] = [d for d in dirs if d not in SKIP_COPY and not d.endswith(".egg-info")]
+        for fn in files:
+            if fn.endswith(".pyc"):
+                continue
+            fp = Path(root) / fn
+            rel = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
+            try:
+                if fp.stat().st_size <= 524288:
+                    out[rel] = fp.read_bytes()
+            except OSError:
+                pass
+    return out
+
+
+class Sandbox:
+    """Isolated execution sandbox backed by a git worktree or temp-dir copy fallback."""
+
+    def __init__(
+        self,
+        workspace_cwd: Path,
+        run_id: str,
+        agent_id: str,
+        kind: str,
+        worktree_root: Path,
+        agent_cwd: Path,
+        branch: str = "",
+        base_commit: str = "",
+        repo_root: Path | None = None,
+        base_manifest: dict[str, bytes] | None = None,
+    ) -> None:
+        self.workspace_cwd = workspace_cwd
+        self.run_id = run_id
+        self.agent_id = agent_id
+        self.kind = kind  # "git" | "copy"
+        self.worktree_root = worktree_root
+        self.agent_cwd = agent_cwd
+        self.branch = branch
+        self.base_commit = base_commit
+        self.repo_root = repo_root
+        self.base_manifest = base_manifest or {}
+        self.head_commit = base_commit
+
+    @classmethod
+    def create(
+        cls,
+        workspace_cwd: str | Path,
+        run_id: str,
+        agent_id: str,
+        base_commit: str = "",
+        repo_root: Path | None = None,
+    ) -> "Sandbox":
+        ws = Path(workspace_cwd).resolve()
+        git_bin = shutil.which("git")
+        if repo_root is None and git_bin:
+            snap = snapshot_dirty_tree(ws, run_id)
+            if snap:
+                base_commit, repo_root = snap
+
+        if repo_root and base_commit and git_bin:
+            wt_root = (repo_root / ".orch" / "work" / run_id / agent_id).resolve()
+            if wt_root.exists():
+                _git(git_bin, ["worktree", "remove", "--force", str(wt_root)], repo_root)
+                _rmtree_win(wt_root)
+            wt_root.parent.mkdir(parents=True, exist_ok=True)
+            branch = f"orch/{run_id}/{agent_id}"
+            res = _git(git_bin, ["worktree", "add", "-B", branch, str(wt_root), base_commit], repo_root)
+            if res.returncode != 0:
+                _git(git_bin, ["worktree", "prune"], repo_root)
+                res = _git(git_bin, ["worktree", "add", "-B", branch, str(wt_root), base_commit], repo_root)
+            if res.returncode == 0:
+                rel_sub = ws.relative_to(repo_root) if ws != repo_root and ws.is_relative_to(repo_root) else Path()
+                ag_cwd = (wt_root / rel_sub).resolve()
+                return cls(ws, run_id, agent_id, "git", wt_root, ag_cwd, branch=branch, base_commit=base_commit, repo_root=repo_root)
+
+        tmp_root = Path(tempfile.mkdtemp(prefix=f"orch_{run_id}_{agent_id}_")).resolve()
+        manifest = _copy_workspace_files(ws, tmp_root)
+        return cls(ws, run_id, agent_id, "copy", tmp_root, tmp_root, base_manifest=manifest)
+
+    def finalize(self, target_files: list[str] | None = None, max_diff: int = 5000) -> dict:
+        """Commit/capture sandbox modifications relative to baseline and return change metrics."""
+        allowed = {Path(p).as_posix() for p in (target_files or []) if p}
+        if self.kind == "git" and self.repo_root:
+            git_bin = shutil.which("git")
+            if git_bin and self.worktree_root.exists():
+                _git(git_bin, ["add", "-A", "--", ".", *_EXCLUDE_PATHSPECS], self.worktree_root)
+                st = _git(git_bin, ["status", "--porcelain", "-uall", "--", ".", *_EXCLUDE_PATHSPECS], self.worktree_root)
+                if st.stdout.strip():
+                    _git(
+                        git_bin,
+                        ["-c", "user.name=agent-orch", "-c", "user.email=orch@local", "commit", "-m", f"orch-{self.agent_id}", "--allow-empty"],
+                        self.worktree_root,
+                    )
+                head_res = _git(git_bin, ["rev-parse", "HEAD"], self.worktree_root)
+                self.head_commit = head_res.stdout.strip() or self.base_commit
+
+                rel_sub = self.agent_cwd.relative_to(self.worktree_root) if self.agent_cwd != self.worktree_root else Path()
+                prefix = f"{rel_sub.as_posix()}/" if str(rel_sub) != "." else ""
+
+                names_res = _git(git_bin, ["diff", "--name-status", self.base_commit, self.head_commit], self.worktree_root)
+                changed: list[str] = []
+                deleted: list[str] = []
+                for line in names_res.stdout.splitlines():
+                    parts = line.split("\t")
+                    if len(parts) < 2:
+                        continue
+                    code, raw_p = parts[0], parts[-1]
+                    rel = Path(raw_p).as_posix().removeprefix(prefix)
+                    if any(rel == s or rel.startswith(f"{s}/") for s in SKIP_COPY) or ".egg-info/" in rel:
+                        continue
+                    changed.append(rel)
+                    if code.startswith("D"):
+                        deleted.append(rel)
+
+                oos = [f for f in changed if allowed and not runner._is_path_allowed(f, allowed)]
+                diff_args = ["diff", self.base_commit, self.head_commit]
+                if changed:
+                    diff_args.extend(["--", *changed])
+                diff_full = _git(git_bin, diff_args, self.agent_cwd).stdout if changed else ""
+                stat_txt = _git(git_bin, ["diff", "--stat", self.base_commit, self.head_commit, "--", *changed], self.agent_cwd).stdout.strip() if changed else ""
+                added_lines, removed_lines = count_diff_lines(diff_full)
+                snapshots = self._snapshot_files(changed, deleted)
+                return {
+                    "files_changed": changed,
+                    "deleted_files": deleted,
+                    "out_of_scope_files": oos,
+                    "diff_stat": stat_txt,
+                    "diff_preview": diff_full[:max_diff],
+                    "lines_added": added_lines,
+                    "lines_deleted": removed_lines,
+                    "branch": self.branch,
+                    "commit": self.head_commit,
+                    "snapshots": snapshots,
+                }
+
+        # Copy-sandbox diffing
+        after = _scan_dir_files(self.agent_cwd)
+        all_paths = sorted(set(self.base_manifest.keys()) | set(after.keys()))
+        changed = []
+        deleted = []
+        diff_chunks: list[str] = []
+        snapshots: dict[str, str | None] = {}
+        for rel in all_paths:
+            old_b = self.base_manifest.get(rel)
+            new_b = after.get(rel)
+            if old_b == new_b:
+                continue
+            changed.append(rel)
+            if new_b is None:
+                deleted.append(rel)
+                snapshots[rel] = None
+            else:
+                snapshots[rel] = new_b.decode("utf-8", errors="replace")
+            old_lines = (old_b.decode("utf-8", errors="replace").splitlines(keepends=True)) if old_b is not None else []
+            new_lines = (new_b.decode("utf-8", errors="replace").splitlines(keepends=True)) if new_b is not None else []
+            udiff = "".join(difflib.unified_diff(old_lines, new_lines, fromfile=f"a/{rel}", tofile=f"b/{rel}"))
+            if udiff:
+                diff_chunks.append(udiff)
+        diff_full = "\n".join(diff_chunks)
+        added_lines, removed_lines = count_diff_lines(diff_full)
+        oos = [f for f in changed if allowed and not runner._is_path_allowed(f, allowed)]
+        return {
+            "files_changed": changed,
+            "deleted_files": deleted,
+            "out_of_scope_files": oos,
+            "diff_stat": "\n".join(f" {f}" for f in changed[:20]),
+            "diff_preview": diff_full[:max_diff],
+            "lines_added": added_lines,
+            "lines_deleted": removed_lines,
+            "branch": "",
+            "commit": "",
+            "snapshots": snapshots,
+        }
+
+    def _snapshot_files(self, changed: list[str], deleted: list[str]) -> dict[str, str | None]:
+        out: dict[str, str | None] = {}
+        del_set = set(deleted)
+        for rel in changed:
+            if rel in del_set:
+                out[rel] = None
+                continue
+            fp = (self.agent_cwd / rel).resolve()
+            if fp.is_relative_to(self.agent_cwd.resolve()) and fp.is_file() and fp.stat().st_size <= 262144:
+                try:
+                    out[rel] = fp.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    pass
+        return out
+
+    def cleanup(self, delete_branch: bool = False) -> None:
+        """Remove this sandbox worktree/temp dir safely on Windows."""
+        if self.kind == "git" and self.repo_root:
+            git_bin = shutil.which("git")
+            if git_bin:
+                if self.worktree_root.exists():
+                    _git(git_bin, ["worktree", "remove", "--force", str(self.worktree_root)], self.repo_root)
+                _rmtree_win(self.worktree_root)
+                _git(git_bin, ["worktree", "prune"], self.repo_root)
+                if delete_branch and self.branch:
+                    _git(git_bin, ["branch", "-D", self.branch], self.repo_root)
+                return
+        _rmtree_win(self.worktree_root)
+
+
+def count_diff_lines(diff_text: str) -> tuple[int, int]:
+    """Return (added_lines, removed_lines) from a unified git diff."""
+    added = 0
+    removed = 0
+    for line in (diff_text or "").splitlines():
+        if line.startswith(("+++", "---", "diff ", "@@")):
+            continue
+        if line.startswith("+"):
+            added += 1
+        elif line.startswith("-"):
+            removed += 1
+    return added, removed
+
+
+def cleanup_run(cwd: str | Path, run_id: str) -> None:
+    """Remove all remaining worktrees and orch/<run_id>/* branches for a run."""
+    repo_root = git_repo_root(cwd)
+    git_bin = shutil.which("git")
+    if repo_root and git_bin:
+        run_dir = repo_root / ".orch" / "work" / run_id
+        if run_dir.exists():
+            for child in list(run_dir.iterdir()):
+                _git(git_bin, ["worktree", "remove", "--force", str(child)], repo_root)
+                _rmtree_win(child)
+            _rmtree_win(run_dir)
+        _git(git_bin, ["worktree", "prune"], repo_root)
+        br_res = _git(git_bin, ["for-each-ref", "--format=%(refname:short)", f"refs/heads/orch/{run_id}/"], repo_root)
+        for br in br_res.stdout.splitlines():
+            b = br.strip()
+            if b:
+                _git(git_bin, ["branch", "-D", b], repo_root)
+        work_root = repo_root / ".orch" / "work"
+        if work_root.is_dir() and not any(work_root.iterdir()):
+            _rmtree_win(work_root)
+
+
+def cleanup_orphaned_worktrees(cwd: str | Path) -> None:
+    """Clean stale .orch/work worktrees and branches left behind by an unexpected crash."""
+    repo_root = git_repo_root(cwd)
+    git_bin = shutil.which("git")
+    if not repo_root or not git_bin:
+        return
+    work_root = repo_root / ".orch" / "work"
+    if work_root.is_dir():
+        for run_dir in list(work_root.iterdir()):
+            if run_dir.is_dir():
+                cleanup_run(repo_root, run_dir.name)
+        if work_root.is_dir() and not any(work_root.iterdir()):
+            _rmtree_win(work_root)
+    else:
+        _git(git_bin, ["worktree", "prune"], repo_root)
+    br_res = _git(git_bin, ["for-each-ref", "--format=%(refname:short)", "refs/heads/orch/"], repo_root)
+    for br in br_res.stdout.splitlines():
+        b = br.strip()
+        if b:
+            _git(git_bin, ["branch", "-D", b], repo_root)

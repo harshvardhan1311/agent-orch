@@ -1,40 +1,544 @@
-"""Comparator & summarizer (`comp`) supporting Split and Race modes."""
+"""Comparator, Split branch integrator, conflict resolver, Race ranker, and comp_report builder."""
 
-import os
+import difflib
+from pathlib import Path
+import re
 import shutil
 import subprocess
-from pathlib import Path
 
 import runner
+import sandbox
 
-SKIP_COPY = {".git", ".venv", "__pycache__", ".agent-orch", "node_modules", ".pytest_cache", "agent_orch.egg-info"}
+_SECRET_RE = re.compile(r"(AIza[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z_-]{16,}|nvapi-[0-9A-Za-z_-]{16,}|Bearer\s+[0-9A-Za-z._-]+)")
+
+
+def _redact(text: str) -> str:
+    return _SECRET_RE.sub("[REDACTED]", text or "")
+
+
+def _paths_overlap(a: str, b: str) -> bool:
+    pa = Path(a).as_posix().removeprefix("./").rstrip("/")
+    pb = Path(b).as_posix().removeprefix("./").rstrip("/")
+    if not pa or not pb:
+        return False
+    return pa == pb or pa.startswith(f"{pb}/") or pb.startswith(f"{pa}/")
+
+
+def find_scope_overlaps(rows: list[dict]) -> list[dict]:
+    """Detect overlapping target_files among plan rows that are not ordered by depends_on."""
+    by_id = {r.get("agent_id") or r.get("id"): r for r in rows if r.get("agent_id") or r.get("id")}
+
+    def _ancestors(aid: str, seen: set[str] | None = None) -> set[str]:
+        acc = set(seen or ())
+        row = by_id.get(aid) or {}
+        for dep in row.get("depends_on") or []:
+            if dep not in acc:
+                acc.add(dep)
+                acc |= _ancestors(dep, acc)
+        return acc
+
+    overlaps: list[dict] = []
+    for i in range(len(rows)):
+        ra = rows[i]
+        aid = ra.get("agent_id") or ra.get("id") or ""
+        fa = [f for f in (ra.get("target_files") or []) if f]
+        if not aid or not fa:
+            continue
+        anc_a = _ancestors(aid)
+        for j in range(i + 1, len(rows)):
+            rb = rows[j]
+            bid = rb.get("agent_id") or rb.get("id") or ""
+            fb = [f for f in (rb.get("target_files") or []) if f]
+            if not bid or not fb:
+                continue
+            if bid in anc_a or aid in _ancestors(bid):
+                continue
+            shared = sorted({a for a in fa for b in fb if _paths_overlap(a, b)})
+            if shared:
+                overlaps.append({
+                    "agent_a": aid,
+                    "agent_a_title": ra.get("title") or aid,
+                    "agent_b": bid,
+                    "agent_b_title": rb.get("title") or bid,
+                    "files": shared,
+                })
+    return overlaps
+
+
+def _merge_3way_text(base_txt: str, a_txt: str, b_txt: str, label_a: str, label_b: str) -> tuple[bool, str]:
+    """Simple line-level 3-way text merge fallback for non-git copy sandboxes."""
+    if a_txt == b_txt:
+        return True, a_txt
+    if a_txt == base_txt:
+        return True, b_txt
+    if b_txt == base_txt:
+        return True, a_txt
+
+    base_lines = base_txt.splitlines(keepends=True)
+    a_lines = a_txt.splitlines(keepends=True)
+    b_lines = b_txt.splitlines(keepends=True)
+
+    sm_a = difflib.SequenceMatcher(None, base_lines, a_lines)
+    sm_b = difflib.SequenceMatcher(None, base_lines, b_lines)
+
+    ops_a = [op for op in sm_a.get_opcodes() if op[0] != "equal"]
+    ops_b = [op for op in sm_b.get_opcodes() if op[0] != "equal"]
+
+    # Check if edit ranges in base overlap
+    overlap = False
+    for _, a1, a2, _, _ in ops_a:
+        for _, b1, b2, _, _ in ops_b:
+            if max(a1, b1) < min(a2, b2) or (a1 == a2 and b1 == b2 and a1 == b1):
+                overlap = True
+                break
+        if overlap:
+            break
+
+    if overlap:
+        marked = (
+            f"<<<<<<< {label_a}\n{a_txt}"
+            + ("" if a_txt.endswith("\n") or not a_txt else "\n")
+            + "=======\n"
+            + b_txt
+            + ("" if b_txt.endswith("\n") or not b_txt else "\n")
+            + f">>>>>>> {label_b}\n"
+        )
+        return False, marked
+
+    # Non-overlapping hunks: apply sequentially from end to start on base_lines
+    combined = list(base_lines)
+    all_ops = [(a1, a2, a_lines[j1:j2]) for _, a1, a2, j1, j2 in ops_a] + [
+        (b1, b2, b_lines[j1:j2]) for _, b1, b2, j1, j2 in ops_b
+    ]
+    for i1, i2, repl in sorted(all_ops, key=lambda x: (x[0], x[1]), reverse=True):
+        combined[i1:i2] = repl
+    return True, "".join(combined)
+
+
+def apply_files(cwd: Path, staged: list[dict]) -> list[str]:
+    """Write confirmed staged file contents (and deletions) into target workspace cwd safely."""
+    root = cwd.resolve()
+    applied: list[str] = []
+    for item in staged:
+        rel = Path(str(item.get("path") or "")).as_posix().lstrip("/")
+        if not rel or rel.startswith(".."):
+            continue
+        dest = (root / rel).resolve()
+        if not dest.is_relative_to(root):
+            continue
+        if item.get("deleted"):
+            if dest.is_file():
+                dest.unlink()
+            applied.append(rel)
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(str(item.get("content") or ""), encoding="utf-8")
+        applied.append(rel)
+    return applied
+
+
+def _agent_feedback(agent: dict, conflicts_for_agent: list[str] | None = None) -> str:
+    reasons: list[str] = []
+    status = agent.get("status")
+    v_code = agent.get("verify_exit_code")
+    v_err = (agent.get("verify_error") or "").strip()
+    oos = agent.get("out_of_scope_files") or []
+    if status in ("fail", "error", "timeout", "stopped", "blocked"):
+        if v_code not in (None, 0):
+            reasons.append(f"Verify exited {v_code}: {v_err.splitlines()[-1] if v_err else 'check verify log'}")
+        elif v_err:
+            reasons.append(v_err.splitlines()[-1])
+        else:
+            reasons.append(f"Worker ended with status={status}")
+    if oos:
+        reasons.append(f"Touched out-of-scope files: {', '.join(oos[:5])}")
+    if conflicts_for_agent:
+        reasons.append(f"Merge conflict on {', '.join(conflicts_for_agent[:4])}")
+    return " | ".join(reasons)
+
+
+def _run_verify_commands(work_dir: Path, verify_cmds: list[str]) -> tuple[bool, int, str]:
+    cmds = [c.strip() for c in verify_cmds if c and c.strip()]
+    seen: list[str] = []
+    for c in cmds:
+        if c not in seen:
+            seen.append(c)
+    if not seen:
+        return True, 0, "No verify command configured."
+    logs: list[str] = []
+    for cmd in seen:
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=work_dir,
+                shell=True,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+            )
+            out = runner.strip_ansi(f"{proc.stdout}\n{proc.stderr}".strip())
+            logs.append(f"$ {cmd} (exit={proc.returncode})\n{out or 'OK'}")
+            if proc.returncode != 0:
+                return False, proc.returncode, "\n\n".join(logs)
+        except subprocess.TimeoutExpired:
+            logs.append(f"$ {cmd} (timeout 60s)")
+            return False, -1, "\n\n".join(logs)
+    return True, 0, "\n\n".join(logs)
+
+
+def integrate_split(
+    cwd: str,
+    run_id: str,
+    agents: list[dict],
+    base_commit: str = "",
+    repo_root: Path | None = None,
+    base_manifest: dict[str, bytes] | None = None,
+) -> dict:
+    """Merge passing Split-mode agent branches/patches into one integration sandbox and verify."""
+    ws = Path(cwd).resolve()
+    active = [a for a in agents if a.get("assigned") or a.get("status") not in ("idle", None)]
+    passing = [a for a in active if a.get("status") == "pass"]
+
+    conflicts: list[dict] = []
+    staged: list[dict] = []
+    integrated_diff = ""
+    verify_logs: list[str] = []
+    int_verify_ok = True
+    int_verify_code: int | None = 0
+
+    for a in active:
+        v_head = f"[{a['name']}] status={a.get('status')} verify_cmd={a.get('verify_cmd') or 'none'} exit={a.get('verify_exit_code')}"
+        verify_logs.append(f"{v_head}\n{a.get('verify_error') or 'OK'}" if a.get("verify_error") else v_head)
+
+    if passing:
+        int_sb = sandbox.Sandbox.create(ws, run_id, "int", base_commit=base_commit, repo_root=repo_root)
+        try:
+            git_bin = shutil.which("git")
+            file_owner: dict[str, tuple[str, str]] = {}
+
+            if int_sb.kind == "git" and int_sb.repo_root and git_bin:
+                for a in passing:
+                    br = a.get("branch") or ""
+                    if not br or not (a.get("files_changed") or []):
+                        continue
+                    mres = sandbox._git(git_bin, ["merge", "--no-commit", "--no-ff", br], int_sb.worktree_root)
+                    if mres.returncode == 0:
+                        st = sandbox._git(git_bin, ["status", "--porcelain"], int_sb.worktree_root)
+                        if st.stdout.strip():
+                            sandbox._git(
+                                git_bin,
+                                ["-c", "user.name=agent-orch", "-c", "user.email=orch@local", "commit", "-m", f"merge-{a['id']}", "--no-edit"],
+                                int_sb.worktree_root,
+                            )
+                        for f in a.get("files_changed") or []:
+                            file_owner[f] = (a["id"], a["name"])
+                    else:
+                        unmerged = sandbox._git(git_bin, ["diff", "--name-only", "--diff-filter=U"], int_sb.worktree_root).stdout.splitlines()
+                        rel_sub = int_sb.agent_cwd.relative_to(int_sb.worktree_root) if int_sb.agent_cwd != int_sb.worktree_root else Path()
+                        prefix = f"{rel_sub.as_posix()}/" if str(rel_sub) != "." else ""
+                        for raw_p in unmerged:
+                            raw_p = raw_p.strip()
+                            if not raw_p:
+                                continue
+                            rel = Path(raw_p).as_posix().removeprefix(prefix)
+                            base_txt = sandbox._git(git_bin, ["show", f":1:{raw_p}"], int_sb.worktree_root).stdout
+                            ours_txt = sandbox._git(git_bin, ["show", f":2:{raw_p}"], int_sb.worktree_root).stdout
+                            theirs_txt = sandbox._git(git_bin, ["show", f":3:{raw_p}"], int_sb.worktree_root).stdout
+                            fp = int_sb.worktree_root / raw_p
+                            marked_txt = fp.read_text(encoding="utf-8", errors="replace") if fp.is_file() else ""
+                            prev_id, prev_name = file_owner.get(rel, ("previous", "Previous Agent"))
+                            conflicts.append({
+                                "path": rel,
+                                "agent_a": prev_id,
+                                "agent_a_name": prev_name,
+                                "agent_b": a["id"],
+                                "agent_b_name": a["name"],
+                                "base": base_txt,
+                                "version_a": ours_txt,
+                                "version_b": theirs_txt,
+                                "conflict_marked": marked_txt,
+                                "resolution": None,
+                                "resolved_content": None,
+                            })
+                            sandbox._git(git_bin, ["checkout", "--ours", "--", raw_p], int_sb.worktree_root)
+                            sandbox._git(git_bin, ["add", "--", raw_p], int_sb.worktree_root)
+                        sandbox._git(
+                            git_bin,
+                            ["-c", "user.name=agent-orch", "-c", "user.email=orch@local", "commit", "--allow-empty", "-m", f"merge-conflict-{a['id']}"],
+                            int_sb.worktree_root,
+                        )
+                # Finalize integration diff + staged files
+                int_sb.finalize(max_diff=24000)
+                names_res = sandbox._git(git_bin, ["diff", "--name-status", int_sb.base_commit, int_sb.head_commit], int_sb.worktree_root)
+                rel_sub = int_sb.agent_cwd.relative_to(int_sb.worktree_root) if int_sb.agent_cwd != int_sb.worktree_root else Path()
+                prefix = f"{rel_sub.as_posix()}/" if str(rel_sub) != "." else ""
+                changed_int: list[str] = []
+                for line in names_res.stdout.splitlines():
+                    parts = line.split("\t")
+                    if len(parts) < 2:
+                        continue
+                    code, raw_p = parts[0], parts[-1]
+                    rel = Path(raw_p).as_posix().removeprefix(prefix)
+                    if any(rel == s or rel.startswith(f"{s}/") for s in sandbox.SKIP_COPY) or ".egg-info/" in rel:
+                        continue
+                    changed_int.append(rel)
+                    fp = (int_sb.agent_cwd / rel).resolve()
+                    if code.startswith("D"):
+                        staged.append({"path": rel, "content": "", "deleted": True, "size": 0})
+                    elif fp.is_file() and fp.stat().st_size <= 262144:
+                        txt = fp.read_text(encoding="utf-8", errors="replace")
+                        staged.append({"path": rel, "content": txt, "deleted": False, "size": len(txt.encode("utf-8"))})
+                if changed_int:
+                    integrated_diff = sandbox._git(git_bin, ["diff", int_sb.base_commit, int_sb.head_commit, "--", *changed_int], int_sb.agent_cwd).stdout[:24000]
+            else:
+                # Non-git fallback integration merge
+                base_map = {k: v.decode("utf-8", errors="replace") for k, v in (base_manifest or int_sb.base_manifest).items()}
+                current_map = dict(base_map)
+                for a in passing:
+                    snaps = a.get("snapshots") or {}
+                    for rel, new_txt in snaps.items():
+                        base_txt = base_map.get(rel, "")
+                        cur_txt = current_map.get(rel, "")
+                        if new_txt is None:
+                            current_map.pop(rel, None)
+                            fp = (int_sb.agent_cwd / rel).resolve()
+                            if fp.is_file():
+                                fp.unlink()
+                            file_owner[rel] = (a["id"], a["name"])
+                            continue
+                        if rel not in file_owner:
+                            current_map[rel] = new_txt
+                            fp = (int_sb.agent_cwd / rel).resolve()
+                            fp.parent.mkdir(parents=True, exist_ok=True)
+                            fp.write_text(new_txt, encoding="utf-8")
+                            file_owner[rel] = (a["id"], a["name"])
+                        else:
+                            prev_id, prev_name = file_owner[rel]
+                            ok, merged_txt = _merge_3way_text(base_txt, cur_txt, new_txt, prev_name, a["name"])
+                            if ok:
+                                current_map[rel] = merged_txt
+                                fp = (int_sb.agent_cwd / rel).resolve()
+                                fp.parent.mkdir(parents=True, exist_ok=True)
+                                fp.write_text(merged_txt, encoding="utf-8")
+                            else:
+                                conflicts.append({
+                                    "path": rel,
+                                    "agent_a": prev_id,
+                                    "agent_a_name": prev_name,
+                                    "agent_b": a["id"],
+                                    "agent_b_name": a["name"],
+                                    "base": base_txt,
+                                    "version_a": cur_txt,
+                                    "version_b": new_txt,
+                                    "conflict_marked": merged_txt,
+                                    "resolution": None,
+                                    "resolved_content": None,
+                                })
+                metrics = int_sb.finalize(max_diff=24000)
+                integrated_diff = metrics.get("diff_preview") or ""
+                for rel, val in (metrics.get("snapshots") or {}).items():
+                    if val is None:
+                        staged.append({"path": rel, "content": "", "deleted": True, "size": 0})
+                    else:
+                        staged.append({"path": rel, "content": val, "deleted": False, "size": len(val.encode("utf-8"))})
+
+            if conflicts:
+                int_verify_ok = False
+                int_verify_code = None
+                verify_logs.append(f"[Integration Verify] Skipped until {len(conflicts)} merge conflict(s) are resolved.")
+            else:
+                v_cmds = [a.get("verify_cmd") or "" for a in passing]
+                int_verify_ok, int_verify_code, int_vlog = _run_verify_commands(int_sb.agent_cwd, v_cmds)
+                verify_logs.append(f"[Integration Verify]\n{int_vlog}")
+        finally:
+            int_sb.cleanup(delete_branch=True)
+
+    sandbox.cleanup_run(ws, run_id)
+    return _build_split_result(active, conflicts, staged, integrated_diff, verify_logs, int_verify_ok, int_verify_code)
+
+
+def _build_split_result(
+    active: list[dict],
+    conflicts: list[dict],
+    staged: list[dict],
+    integrated_diff: str,
+    verify_logs: list[str],
+    int_verify_ok: bool,
+    int_verify_code: int | None,
+) -> dict:
+    conflict_by_agent: dict[str, list[str]] = {}
+    for c in conflicts:
+        if c.get("resolution") is None:
+            conflict_by_agent.setdefault(c["agent_a"], []).append(c["path"])
+            conflict_by_agent.setdefault(c["agent_b"], []).append(c["path"])
+
+    rows: list[dict] = []
+    failing: list[dict] = []
+    all_files: dict[str, dict] = {}
+    diff_chunks: list[str] = []
+
+    for a in active:
+        st = a.get("status") or "idle"
+        v_code = a.get("verify_exit_code")
+        v_ok = st == "pass" and (v_code in (None, 0))
+        ag_conflicts = conflict_by_agent.get(a["id"], [])
+        fb = _agent_feedback(a, ag_conflicts)
+        if not v_ok:
+            failing.append({"agent_id": a["id"], "name": a["name"], "reason": fb or f"status {st}"})
+        added = a.get("lines_added")
+        removed = a.get("lines_deleted")
+        if added is None or removed is None:
+            added, removed = sandbox.count_diff_lines(a.get("diff") or "")
+        rows.append({
+            "agent_id": a["id"],
+            "name": a["name"],
+            "model_used": a.get("model_used") or a.get("model") or "",
+            "status": st,
+            "duration_sec": a.get("duration_sec") or 0.0,
+            "files": a.get("files_changed") or [],
+            "out_of_scope": a.get("out_of_scope_files") or [],
+            "verify_passed": v_ok,
+            "verify_exit_code": v_code,
+            "lines_added": added,
+            "lines_deleted": removed,
+            "diff": a.get("diff") or "",
+            "collision_files": ag_conflicts,
+            "retry_feedback": fb,
+        })
+        for f in a.get("files_changed") or []:
+            entry = all_files.setdefault(f, {"path": f, "agents": [], "collision": False})
+            entry["agents"].append(a["name"])
+            entry["collision"] = f in conflict_by_agent.get(a["id"], [])
+        if a.get("diff"):
+            diff_chunks.append(f"=== {a['name']} ({a.get('model_used') or a.get('model')}) ===\n{a['diff']}")
+
+    unresolved = [c for c in conflicts if c.get("resolution") is None]
+    any_oos = any(r["out_of_scope"] for r in rows)
+    if not active or failing or (not unresolved and not int_verify_ok):
+        overall = "FAIL"
+    elif unresolved or any_oos:
+        overall = "NEEDS ATTENTION"
+    else:
+        overall = "PASS"
+
+    if overall == "PASS":
+        summary = f"All {len(rows)} agent(s) merged cleanly and passed verification."
+    elif unresolved:
+        summary = f"{len(unresolved)} merge conflict(s) require resolution before applying."
+    elif not int_verify_ok:
+        summary = f"Integrated verification failed (exit {int_verify_code})."
+    else:
+        summary = f"{len(failing)} failing agent(s); inspect verdict or retry."
+
+    combined_diff = integrated_diff or "\n\n".join(diff_chunks)
+    collisions_map = {c["path"]: [c["agent_a_name"], c["agent_b_name"]] for c in unresolved}
+    return {
+        "mode": "split",
+        "overall": overall,
+        "summary": summary,
+        "rows": rows,
+        "file_table": sorted(all_files.values(), key=lambda x: x["path"]),
+        "collisions": collisions_map,
+        "conflicts": conflicts,
+        "failing_agents": failing,
+        "diff": combined_diff,
+        "integrated_verify_passed": int_verify_ok,
+        "integrated_verify_code": int_verify_code,
+        "verify_log": "\n\n".join(verify_logs),
+        "staged_files": staged,
+    }
+
+
+def resolve_and_reverify_split(
+    cwd: str,
+    run_id: str,
+    comp_result: dict,
+    agents: list[dict],
+    conflict_path: str,
+    choice: str,
+    resolved_content: str,
+    base_commit: str = "",
+    repo_root: Path | None = None,
+) -> dict:
+    """Apply a conflict resolution to staged integration files and re-run integrated verify once all resolve."""
+    conflicts = [dict(c) for c in (comp_result.get("conflicts") or [])]
+    target = next((c for c in conflicts if c.get("path") == conflict_path), None)
+    if not target:
+        raise ValueError(f"Conflict not found for {conflict_path}")
+    target["resolution"] = choice
+    target["resolved_content"] = resolved_content
+
+    staged = [dict(s) for s in (comp_result.get("staged_files") or [])]
+    found_staged = next((s for s in staged if s.get("path") == conflict_path), None)
+    if found_staged:
+        found_staged["content"] = resolved_content
+        found_staged["deleted"] = False
+        found_staged["size"] = len(resolved_content.encode("utf-8"))
+    else:
+        staged.append({"path": conflict_path, "content": resolved_content, "deleted": False, "size": len(resolved_content.encode("utf-8"))})
+
+    unresolved = [c for c in conflicts if c.get("resolution") is None]
+    active = [a for a in agents if a.get("assigned") or a.get("status") not in ("idle", None)]
+    verify_logs = [f"[{a['name']}] status={a.get('status')} exit={a.get('verify_exit_code')}" for a in active]
+
+    int_verify_ok = False
+    int_verify_code: int | None = None
+    integrated_diff = comp_result.get("diff") or ""
+
+    if not unresolved:
+        ws = Path(cwd).resolve()
+        sb = sandbox.Sandbox.create(ws, run_id, "verify_res", base_commit=base_commit, repo_root=repo_root)
+        try:
+            apply_files(sb.agent_cwd, staged)
+            metrics = sb.finalize(max_diff=24000)
+            integrated_diff = metrics.get("diff_preview") or integrated_diff
+            v_cmds = [a.get("verify_cmd") or "" for a in active if a.get("status") == "pass"]
+            int_verify_ok, int_verify_code, int_vlog = _run_verify_commands(sb.agent_cwd, v_cmds)
+            verify_logs.append(f"[Integration Verify after resolution]\n{int_vlog}")
+        finally:
+            sb.cleanup(delete_branch=True)
+            sandbox.cleanup_run(ws, run_id)
+    else:
+        verify_logs.append(f"[Integration Verify] Waiting on {len(unresolved)} remaining conflict(s).")
+
+    return _build_split_result(active, conflicts, staged, integrated_diff, verify_logs, int_verify_ok, int_verify_code)
+
+
+def compare_split(cwd: str, agents: list[dict]) -> dict:
+    """Lightweight comparison helper (used for demo fixtures and unit tests without running worktree merge)."""
+    active = [a for a in agents if a.get("assigned") or a.get("status") not in ("idle", None)]
+    file_owners: dict[str, list[str]] = {}
+    for a in active:
+        for f in a.get("files_changed") or []:
+            file_owners.setdefault(f, []).append(a["id"])
+    collisions = {f: owners for f, owners in file_owners.items() if len(owners) > 1}
+    staged: list[dict] = []
+    seen_paths: set[str] = set()
+    for a in active:
+        for rel, val in (a.get("snapshots") or {}).items():
+            if rel in seen_paths or rel in collisions:
+                continue
+            seen_paths.add(rel)
+            if val is None:
+                staged.append({"path": rel, "content": "", "deleted": True, "size": 0})
+            else:
+                staged.append({"path": rel, "content": val, "deleted": False, "size": len(val.encode("utf-8"))})
+    v_logs = [f"[{a['name']}] status={a.get('status')} exit={a.get('verify_exit_code')}" for a in active]
+    int_ok = all(a.get("status") == "pass" and a.get("verify_exit_code") in (None, 0) for a in active) and not collisions
+    res = _build_split_result(active, [], staged, "", v_logs, int_ok, 0 if int_ok else 1)
+    if collisions:
+        res["collisions"] = collisions
+        res["overall"] = "FAIL"
+        res["summary"] = f"{len(res['failing_agents'])} failing agent(s), {len(collisions)} file collision(s)."
+    return res
 
 
 def prepare_race_workdir(cwd: Path, run_id: str, agent_id: str) -> Path:
-    """Create an isolated workspace copy with baseline git commit for Race mode."""
-    target = cwd / ".agent-orch" / "race" / run_id / agent_id
-    if target.exists():
-        shutil.rmtree(target, ignore_errors=True)
-    target.mkdir(parents=True, exist_ok=True)
-    for item in cwd.iterdir():
-        if item.name in SKIP_COPY or item.name.endswith(".egg-info"):
-            continue
-        dest = target / item.name
-        if item.is_dir():
-            shutil.copytree(item, dest, ignore=shutil.ignore_patterns(*SKIP_COPY, "*.pyc"))
-        elif item.is_file():
-            shutil.copy2(item, dest)
-    git_bin = shutil.which("git")
-    if git_bin:
-        for args in (
-            ["init"],
-            ["config", "user.email", "race@agent-orch"],
-            ["config", "user.name", "agent-orch"],
-            ["add", "-A"],
-            ["commit", "-m", "race-base", "--allow-empty"],
-        ):
-            subprocess.run([git_bin, *args], cwd=target, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    return target
+    """Create an isolated sandbox workspace for Race mode (delegates to unified Sandbox)."""
+    sb = sandbox.Sandbox.create(cwd, run_id, agent_id)
+    return sb.agent_cwd
 
 
 def collect_staged_files(workdir: Path, rel_paths: list[str]) -> list[dict]:
@@ -49,114 +553,10 @@ def collect_staged_files(workdir: Path, rel_paths: list[str]) -> list[dict]:
         if not fp.is_relative_to(root) or not fp.is_file() or fp.stat().st_size > 262144:
             continue
         try:
-            staged.append({"path": clean_rel, "content": fp.read_text(encoding="utf-8", errors="replace"), "size": fp.stat().st_size})
+            staged.append({"path": clean_rel, "content": fp.read_text(encoding="utf-8", errors="replace"), "deleted": False, "size": fp.stat().st_size})
         except OSError:
             continue
     return staged
-
-
-def apply_files(cwd: Path, staged: list[dict]) -> list[str]:
-    """Write confirmed staged file contents into target workspace cwd safely."""
-    root = cwd.resolve()
-    applied: list[str] = []
-    for item in staged:
-        rel = Path(str(item.get("path") or "")).as_posix().lstrip("/")
-        if not rel or rel.startswith(".."):
-            continue
-        dest = (root / rel).resolve()
-        if not dest.is_relative_to(root):
-            continue
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(str(item.get("content") or ""), encoding="utf-8")
-        applied.append(rel)
-    return applied
-
-
-def _agent_feedback(agent: dict, collisions: set[str]) -> str:
-    reasons: list[str] = []
-    status = agent.get("status")
-    v_code = agent.get("verify_exit_code")
-    v_err = (agent.get("verify_error") or "").strip()
-    oos = agent.get("out_of_scope_files") or []
-    files = agent.get("files_changed") or []
-    hit = [f for f in files if f in collisions]
-    if status in ("fail", "error", "timeout", "stopped"):
-        if v_code not in (None, 0):
-            reasons.append(f"Verify command exited {v_code}: {v_err.splitlines()[-1] if v_err else 'check verify log'}")
-        elif v_err:
-            reasons.append(v_err.splitlines()[-1])
-        else:
-            reasons.append(f"Worker ended with status={status}")
-    if oos:
-        reasons.append(f"Touched out-of-scope files: {', '.join(oos[:5])}")
-    if hit:
-        reasons.append(f"File collision on {', '.join(hit[:4])}; coordinate boundaries")
-    return " | ".join(reasons)
-
-
-def compare_split(cwd: str, agents: list[dict]) -> dict:
-    """Compare all active Split-mode agents, flag collisions, and generate verdict + retry hints."""
-    active = [a for a in agents if a.get("assigned") or a.get("status") not in ("idle", None)]
-    file_owners: dict[str, list[str]] = {}
-    for a in active:
-        for f in a.get("files_changed") or []:
-            file_owners.setdefault(f, []).append(a["id"])
-    collisions = {f: owners for f, owners in file_owners.items() if len(owners) > 1}
-    collision_set = set(collisions.keys())
-
-    rows: list[dict] = []
-    diff_chunks: list[str] = []
-    verify_chunks: list[str] = []
-    all_files: dict[str, dict] = {}
-    failing: list[dict] = []
-
-    for a in active:
-        st = a.get("status") or "idle"
-        v_code = a.get("verify_exit_code")
-        v_ok = st == "pass" and (v_code in (None, 0))
-        fb = _agent_feedback(a, collision_set)
-        if not v_ok:
-            failing.append({"agent_id": a["id"], "name": a["name"], "reason": fb or f"status {st}"})
-        rows.append({
-            "agent_id": a["id"],
-            "name": a["name"],
-            "model_used": a.get("model_used") or a.get("model") or "",
-            "status": st,
-            "duration_sec": a.get("duration_sec") or 0.0,
-            "files": a.get("files_changed") or [],
-            "out_of_scope": a.get("out_of_scope_files") or [],
-            "verify_passed": v_ok,
-            "verify_exit_code": v_code,
-            "collision_files": [f for f in (a.get("files_changed") or []) if f in collision_set],
-            "retry_feedback": fb,
-        })
-        for f in a.get("files_changed") or []:
-            entry = all_files.setdefault(f, {"path": f, "agents": [], "collision": False})
-            entry["agents"].append(a["name"])
-            entry["collision"] = len(entry["agents"]) > 1
-        if a.get("diff"):
-            diff_chunks.append(f"=== {a['name']} ({a.get('model_used') or a.get('model')}) ===\n{a['diff']}")
-        v_head = f"[{a['name']}] status={st} verify_cmd={a.get('verify_cmd') or 'none'} exit={v_code}"
-        verify_chunks.append(f"{v_head}\n{a.get('verify_error') or 'OK'}" if a.get("verify_error") else v_head)
-
-    overall = "PASS" if active and not failing and not collisions else "FAIL"
-    summary = (
-        f"All {len(rows)} agent(s) passed verification with zero file collisions."
-        if overall == "PASS"
-        else f"{len(failing)} failing agent(s), {len(collisions)} file collision(s)."
-    )
-    return {
-        "mode": "split",
-        "overall": overall,
-        "summary": summary,
-        "rows": rows,
-        "file_table": sorted(all_files.values(), key=lambda x: x["path"]),
-        "collisions": collisions,
-        "failing_agents": failing,
-        "diff": "\n\n".join(diff_chunks),
-        "verify_log": "\n\n".join(verify_chunks),
-        "staged_files": [],
-    }
 
 
 def compare_race(cwd: str, agents: list[dict], winner_id: str | None = None) -> dict:
@@ -173,12 +573,14 @@ def compare_race(cwd: str, agents: list[dict], winner_id: str | None = None) -> 
         files = a.get("files_changed") or []
         oos = a.get("out_of_scope_files") or []
         diff_txt = a.get("diff") or ""
-        diff_lines = len(diff_txt.splitlines())
+        added, removed = sandbox.count_diff_lines(diff_txt)
+        diff_lines = added + removed or len(diff_txt.splitlines())
         dur = float(a.get("duration_sec") or 0.0)
         score = (100.0 if v_ok else 0.0) - (15.0 * len(oos)) + (5.0 if files else -10.0) + max(0.0, 10.0 - dur / 5.0)
-        notes = []
-        notes.append("verify pass" if v_ok else f"fail (exit={v_code})")
-        notes.append(f"{len(files)} file(s), {diff_lines} diff lines")
+        notes = [
+            "verify pass" if v_ok else f"fail (exit={v_code})",
+            f"{len(files)} file(s), +{added}/-{removed} lines",
+        ]
         if oos:
             notes.append(f"{len(oos)} out-of-scope")
         scored.append({
@@ -190,11 +592,15 @@ def compare_race(cwd: str, agents: list[dict], winner_id: str | None = None) -> 
             "verify_passed": v_ok,
             "verify_exit_code": v_code,
             "files": files,
+            "lines_added": added,
+            "lines_deleted": removed,
             "diff_lines": diff_lines,
+            "diff": diff_txt,
             "score": round(score, 1),
             "notes": "; ".join(notes),
-            "retry_feedback": _agent_feedback(a, set()),
+            "retry_feedback": _agent_feedback(a),
             "race_workdir": a.get("race_workdir") or "",
+            "snapshots": a.get("snapshots") or {},
         })
         if diff_txt:
             diff_chunks.append(f"=== {a['name']} [{a.get('model_used') or ''}] ===\n{diff_txt}")
@@ -207,8 +613,16 @@ def compare_race(cwd: str, agents: list[dict], winner_id: str | None = None) -> 
     chosen_id = winner_id or (scored[0]["agent_id"] if scored else None)
     winner = next((r for r in scored if r["agent_id"] == chosen_id), scored[0] if scored else None)
     staged: list[dict] = []
-    if winner and winner.get("race_workdir"):
-        staged = collect_staged_files(Path(winner["race_workdir"]), winner.get("files") or [])
+    if winner:
+        snaps = winner.get("snapshots") or {}
+        if snaps:
+            for rel, val in snaps.items():
+                if val is None:
+                    staged.append({"path": rel, "content": "", "deleted": True, "size": 0})
+                else:
+                    staged.append({"path": rel, "content": val, "deleted": False, "size": len(val.encode("utf-8"))})
+        elif winner.get("race_workdir") and Path(winner["race_workdir"]).is_dir():
+            staged = collect_staged_files(Path(winner["race_workdir"]), winner.get("files") or [])
 
     any_pass = any(r["verify_passed"] for r in scored)
     overall = "PASS" if any_pass else "FAIL"
@@ -223,9 +637,68 @@ def compare_race(cwd: str, agents: list[dict], winner_id: str | None = None) -> 
         "overall": overall,
         "summary": summary,
         "winner_id": winner["agent_id"] if winner else None,
-        "candidates": scored,
+        "candidates": [{k: v for k, v in c.items() if k != "snapshots"} for c in scored],
         "failing_agents": failing,
         "diff": "\n\n".join(diff_chunks),
         "verify_log": "\n\n".join(verify_chunks),
         "staged_files": staged,
     }
+
+
+def build_comp_report(comp_result: dict, agents: list[dict], prompt: str, max_chars: int = 3200) -> dict:
+    """Build a compact, size-capped, secret-redacted comp_report for Brain review."""
+    mode = comp_result.get("mode", "split")
+    overall = comp_result.get("overall", "FAIL")
+    risks: list[str] = []
+    conflicts = [
+        {"path": c.get("path"), "agents": [c.get("agent_a_name"), c.get("agent_b_name")], "resolved": c.get("resolution") is not None}
+        for c in (comp_result.get("conflicts") or [])
+    ]
+    unresolved_count = sum(1 for c in conflicts if not c["resolved"])
+    if unresolved_count:
+        risks.append(f"{unresolved_count} unresolved merge conflict(s)")
+
+    candidates = []
+    if mode == "race":
+        for c in comp_result.get("candidates") or []:
+            candidates.append({
+                "agent_id": c.get("agent_id"),
+                "name": c.get("name"),
+                "rank": c.get("rank"),
+                "selected": c.get("agent_id") == comp_result.get("winner_id"),
+                "model": c.get("model_used"),
+                "verify_passed": c.get("verify_passed"),
+                "score": c.get("score"),
+                "lines": f"+{c.get('lines_added', 0)}/-{c.get('lines_deleted', 0)}",
+                "files": (c.get("files") or [])[:8],
+            })
+    else:
+        for r in comp_result.get("rows") or []:
+            if r.get("out_of_scope"):
+                risks.append(f"{r['name']} touched out-of-scope: {', '.join(r['out_of_scope'][:3])}")
+            if not r.get("verify_passed"):
+                risks.append(f"{r['name']} failed verification")
+            candidates.append({
+                "agent_id": r.get("agent_id"),
+                "name": r.get("name"),
+                "model": r.get("model_used"),
+                "verify_passed": r.get("verify_passed"),
+                "lines": f"+{r.get('lines_added', 0)}/-{r.get('lines_deleted', 0)}",
+                "files": (r.get("files") or [])[:8],
+                "out_of_scope": (r.get("out_of_scope") or [])[:4],
+            })
+
+    summary = _redact(str(comp_result.get("summary") or ""))[:300]
+    diff_excerpt = _redact(str(comp_result.get("diff") or ""))[: max(400, max_chars // 2)]
+    report = {
+        "mode": mode,
+        "overall": overall,
+        "prompt": _redact(prompt)[:300],
+        "summary": summary,
+        "winner_id": comp_result.get("winner_id"),
+        "candidates": candidates[:8],
+        "conflicts": conflicts[:12],
+        "risks": [_redact(rk)[:160] for rk in risks[:8]],
+        "diff_excerpt": diff_excerpt,
+    }
+    return report
