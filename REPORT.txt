@@ -1,431 +1,348 @@
-agent-orch Engineering Upgrade & Full Audit Report
-Date/Time: 2026-12-12T17:17:46+05:30
-Code Commit Hash (prior to this report commit): 49da2fb0b0807479c0f5a08867bf3b8768b4ab16
-Note: The final commit on main adds REPORT.txt, docs/audit_logs/, and docs/screenshots/ on top
-of 49da2fb.
+agent-orch Engineering Hardening, Live Verification & Final Audit Report
+Date/Time: 2026-12-12T20:25:36+05:30
+Code Commit Prior to Report Commit: ba00b0bbf8c4b6ecfa84a6709f23b4ad1886b634
+Note: Final Phase 7 commit adds tests/test_phase3_correctness.py (zero-dep _asgi fix),
+docs/audit_logs/final_*.txt, refreshed docs/screenshots/ui_*.png, and this REPORT.txt.
 
-git log --oneline (prior to final docs/report commit):
+git log --oneline (prior to final Phase 7 commit):
+  ba00b0b phase 6: Live OpenCode/Antigravity verification fixes and audit logs
+  a45b0fd phase 5: Condition waits, Windows cleanup/lock hardening, CDP click tests, 0/5 E2E flake
+  47420c6 phase 4: Global toast stack, collapsed approved plan, Needs attention panel, 1100px drawer, and demo final states
+  2fd91c7 phase 3: Split conflict isolation, Race disk outputs, SSE resync, limits, tab lock, and git lock
+  a9fe704 phase 2: honest handoff-only Brain link, non-fake model review, engine labels, strict RETRY_AGENT
+  c6243ed phase 1: safety hardening (redaction, verify allowlist, safe apply, pids/lock, env)
+  bd29270 phase 0: probe real Antigravity ConversationService host response shapes
+  328726e docs: save audit logs, viewport screenshots, and final REPORT.txt
   49da2fb test: add unit tests, ORCH_FAKE E2E suite, and extended UI layout checks
-  9b06cff feat(ui): upgrade Mission Control UI for Parts A-F
-  addf74d feat(brain,agents,fs): add Brain handoff, agent removal/undo, and FS/Context APIs
-  a06ae24 feat(isolation): add unified git-worktree Sandbox, Split merge, and comp UI
-  895c357 chore(hygiene): fix packaging, remove ui_store, and unify DAG/runner
-  6a5fdd0 Initial commit: agent-orch orchestrator, UI, and tests
 
 ====================================================================================================
 1. SUMMARY
 ====================================================================================================
 agent-orch is a local Master-Worker orchestrator for OpenCode CLI workers featuring a FastMCP
 stdio server, a Typer CLI (`orch`), and a localhost-only Starlette + SSE Mission Control web UI.
-Its core workflow runs Input -> Brain -> Agents -> comp -> Brain -> Output in a fixed 5-pane
-workbench (`a2 a1 brain / a3 out brain`).
+The workflow runs Input -> Brain -> Agents -> comp -> Brain -> Output inside a fixed 5-pane desktop
+workbench (`a2 a1 brain / a3 out brain`), shifting to a slide-over Brain drawer below 1100px.
 
-This upgrade advances agent-orch from a 7.5/10 prototype to a verified 9.0/10 engineering release
-across Parts A-G:
-- Part E: Fixed packaging in pyproject.toml, removed dead ui_store.py, unified DAG execution
-  and `opencode run` invocation, fixed unlocked state reads, and eliminated mutable defaults.
-- Part C: Added unified git-worktree + copy-fallback Sandbox isolation for Split and Race,
-  branch integration merge, conflict resolution, scoped `_collect_git` diffs, and cleaner UI.
-- Part D: Added structured `comp_report` generation, Brain review handoff (`Review -> Final`),
-  Resend/Auto-retry controls, link handshake TTL, and recoverable Antigravity Handoff.
-- Parts A & B: Added running/idle agent removal with 8s Undo, inline rename, ghost slots,
-  directory browser with `git init`, Context tray (`+ Add`, `@` mention, drag-drop), per-agent
-  Scope chips, and strict localhost/Origin/Host/symlink/secret-file enforcement.
-- Part G & H: Added 15 new unit/E2E tests under `ORCH_FAKE=1`, extended headless Chrome checks
-  across 12 viewport/state combinations, and verified fresh-venv installation and execution.
-
-====================================================================================================
-2. WHAT WAS DONE (PARTS A-G)
-====================================================================================================
-PART A - REMOVE AGENTS, SLOTS, RENAME, UNDO
-- What changed: Added header "Remove agent" SVG icon buttons (`aria-label`, tooltip; disabled on
-  the last remaining agent), in-page confirm dialog for running agents ("Stop and remove ...?"),
-  8-second Undo toast for idle/finished removal, `DELETE /api/agents/{id}`, `POST
-  /api/agents/{id}/restore`, `POST /api/agent/{id}/rename`, stable internal agent IDs, slot
-  mapping (1..3 visible + overflow in "More agents"), and dashed "Add agent" ghost slots.
-- Why: Prevent accidental loss of active runs or grid collapse when removing/adding agents, and
-  preserve DAG wiring by re-pointing dependents and marking removed plan rows "Unassigned".
-- Files touched: session_store.py, ui_server.py, ui_static/index.html, ui_static/styles.css,
-  ui_static/comp.js, ui_static/app.js.
-- How to use: Click any agent header name to rename inline (Enter saves). Click the trash icon
-  in an agent header to remove it (confirm if running; click "Undo" within 8s if accidental).
-  Click "+ Add agent" on any dashed empty slot to fill it, or "+ Agent" in the top bar.
-
-PART B - DIRECTORIES, CONTEXT FILES, PER-AGENT SCOPE, FS SECURITY
-- What changed: Added `fs_utils.py` and `/api/fs/*`, `/api/context/*`, `/api/project/*`, and
-  `/api/agent/{id}/scope` endpoints. Added "Add directory..." dialog (Windows path/drive input,
-  breadcrumbs, folder browser, git status + "Initialize git", Recent list with non-destructive
-  "Remove from list"), Context tray above composer (`+ Add` tree picker with search/checkboxes,
-  `@` autocomplete in composer, drag-drop upload to `.orch/attachments/<session>/`, token
-  budget warning), and per-agent editable Scope chips.
-- Why: Give Brain and workers explicit file context and enforceable write boundaries without
-  exposing secrets (`.env`, `*.pem`, `id_rsa`, etc.) or allowing path/symlink escapes.
-- Files touched: fs_utils.py, brain_adapter.py, session_store.py, ui_server.py,
-  ui_static/index.html, ui_static/styles.css, ui_static/app.js.
-- How to use: Choose "Add directory..." from the top-bar workspace dropdown to browse or
-  initialize git. Use "+ Add", type `@`, or drag files onto the Brain pane to attach context.
-  Click "+ Scope" on any agent card to restrict allowed files; out-of-scope edits are flagged.
-
-PART C - SPLIT ISOLATION, MERGE, OVERLAP PREVENTION, DIFF FIX, VERDICT UI
-- What changed: Created unified `Sandbox` (`sandbox.py`) used by both Split and Race. Snapshot
-  dirty git workspaces via a temporary `GIT_INDEX_FILE` (`git write-tree` + `git commit-tree`)
-  without altering `HEAD` or user index; run each agent in `.orch/work/<run>/<agent>` on branch
-  `orch/<run>/<agent>` (or temp copy fallback for non-git folders). Implemented `integrate_split`
-  and `resolve_and_reverify_split` in `comp_engine.py`, overlap warnings with "Run B after A" /
-  "Merge into one agent" fixes in the plan card, scoped `_collect_git` in `runner.py`, and
-  progressive-disclosure Split Verdict UI (`comp.js`).
-- Why: Replace post-facto collision blame with true per-agent sandbox isolation, real 3-way
-  merging, integrated verification before applying, and clean non-cluttered Verdict output.
-- Files touched: sandbox.py, comp_engine.py, runner.py, session_store.py, ui_server.py,
-  ui_static/comp.js, ui_static/app.js, ui_static/styles.css.
-- How to use: Run Split mode normally. If two parallel plan rows overlap, click "Run B after A"
-  or "Merge into one agent" before approving. After workers pass, inspect Verdict; if textual
-  conflicts arise, click "Inspect", "Keep A", "Keep B", or "Ask Brain", then "Apply to
-  workspace" and confirm in the modal.
-
-PART D - COMP -> BRAIN HANDOFF (RACE AND SPLIT)
-- What changed: Implemented the 7-step handoff pipeline in `SessionStore._finish_pipeline` and
-  `_run_brain_review_sequence`: build size-capped/redacted `comp_report` -> emit `comp.result`
-  -> post `kind="comp_report"` collapsed card in Brain thread -> move stepper to `Review` and
-  call `BrainAdapter.review(comp_report)` -> move stepper to `Final` -> populate `Output >
-  Final` -> surface retry banner + optional bounded `Auto-retry` (`max_retries=2`). Added
-  Brain status bar (`Idle`, `Planning...`, `Sending verdict to Brain...`, `Brain reviewing...`,
-  `Final ready`, `Review failed` + `Resend`), Race "Use this one" -> Brain review without early
-  apply, 60s handshake TTL (`LINK_TTL_SEC`), and copyable Handoff failure fallback modal.
-- Why: Ensure `comp` never silently terminates without Brain review, errors are actionable via
-  Resend/Copy, and Race picks remain safe until explicit Apply confirmation.
-- Files touched: comp_engine.py, brain_adapter.py, session_store.py, ui_server.py,
-  ui_static/index.html, ui_static/app.js, ui_static/styles.css.
-- How to use: Monitor the Brain status bar above the thread; toggle "Auto-retry" if desired;
-  click "Resend" on review failure; click "Handoff" to export to Antigravity (or copy fallback
-  summary if unlinked).
-
-PART E - ENGINEERING HYGIENE
-- What changed: Added `starlette`, `uvicorn`, `sse-starlette` and `[project.optional-dependencies]
-  dev = ["pytest"]` to `pyproject.toml`; deleted unused `ui_store.py`; lazy-imported `ui_server`
-  inside `cli.ui()`; unified DAG scheduling into `plan_engine.execute_dag` (with cycle detection)
-  and single `runner.run_prompt`; wrapped all `self._state` reads/SSE emits inside `self._lock`;
-  replaced mutable `[]` defaults in `server.py`; added `.orch/` to `.gitignore`; wrote `README.md`.
-- Why: Make clean-venv installation work, eliminate duplicate schedulers and race conditions,
-  and keep `orch workers` independent of web dependencies.
-- Files touched: pyproject.toml, .gitignore, cli.py, server.py, runner.py, plan_engine.py,
-  model_config.py, session_store.py, README.md, deleted ui_store.py.
-
-PART F - UX POLISH
-- What changed: Reused existing CSS design tokens, added `aria-label` / `role` attributes,
-  button disabled/loading states in `apiJson`, plain-language error toasts with next actions,
-  empty states (`No project selected`, `No context attached`, dashed empty agent slots), and
-  responsive compact breakpoints at <=1380px and <=1180px so all 4 desktop sizes pass CDP.
-- Files touched: ui_static/index.html, ui_static/styles.css, ui_static/app.js, ui_static/comp.js.
-
-PART G - TESTS
-- What changed: Added deterministic `ORCH_FAKE=1` fake worker + fake Brain (`runner.py`,
-  `brain_adapter.py`, `model_config.py`), added 9 E2E tests in `tests/test_e2e_orch.py`, 6 unit
-  tests in `tests/test_unit_core.py`, updated `tests/test_app_contracts.py`, and extended
-  `tests/ui_layout_check.py` + `get_demo_state()` for undo toast, Context chips, Split conflict,
-  Race 3-candidate cards, and "Brain reviewing...".
-- Files touched: tests/test_e2e_orch.py, tests/test_unit_core.py, tests/test_app_contracts.py,
-  tests/ui_layout_check.py.
+Across Phases 0-7 this pass addressed all structural, safety, Brain-link, concurrency, UI, and live
+verification gaps surfaced in STRUCTURE_QA.txt:
+- Phase 0 probed the live Antigravity ConversationService host, proving replies stay IDE-only.
+- Phase 1 unified secret redaction across every sink, eliminated shell=True on verify_cmd via an
+  explicit allow-list and approval gate, guarded apply_output with backups/line endings/overwrites,
+  added Win32 Job Object + pids.json tracking, added single-instance server.lock, and restricted
+  worker environment variables.
+- Phase 2 replaced dead template review paths with real Standalone model review, marked the IDE
+  link honestly as "Antigravity: handoff only", added engine labels, and validated RETRY_AGENT IDs.
+- Phase 3 removed silent `--ours` conflict suppression, marked failed verification outputs
+  unverified, persisted Race artifacts to disk beyond RAM caps, handled SSE queue overflows with
+  `resync`, added config limits + second-tab lock, fixed UTF-8 chunked drops, and cleaned stale dirs.
+- Phase 4 globalized stacked 8s Undo toasts, collapsed approved plans, replaced split Verdict banners
+  with one "Needs attention (N)" panel, fixed the Needs-attention Run chip & <1100px drawer, added
+  Race task/Why #1 summaries, and synchronized ?demo=final states across Split and Race.
+- Phases 5-7 eliminated condition-wait sleeps, fixed parallel git/Windows races, added 11-flow CDP
+  click tests, verified live OpenCode + Antigravity runs (catching/fixing --standalone & rate-limit
+  hangs), and verified a clean-venv install + 39/39 pytest + 21/21 CDP layout audit.
 
 ====================================================================================================
-3. ARCHITECTURE
+2. CORRECTIONS TO PRIOR FALSE OR INCOMPLETE CLAIMS
+====================================================================================================
+The previous REPORT.txt (commit 328726e) contained five overstatements or inaccurate claims found
+during STRUCTURE_QA.txt and Phases 0-7. Each is explicitly corrected here:
+
+1. Secret redaction coverage (prior claim: secrets redacted at sinks):
+   - Reality before Phase 1: `brain_adapter.py` and `comp_engine.py` held separate incomplete regexes
+     missing `nvapi-`, `ghp_`/`github_pat_`, AWS `AKIA`/`ASIA` keys, generic `KEY=/TOKEN=/SECRET=/
+     PASSWORD=` assignments, PEM blocks, and CSRF tokens, while worker logs, SSE events, error
+     toasts, and verify outputs were unevenly covered.
+   - Correction: Consolidated into `redact.py` (`redact_secrets`, `redact_obj`) and applied across
+     every sink (`runner.py`, `session_store.py`, `comp_engine.py`, `safety.py`, `brain_adapter.py`,
+     `ui_server.py`), verified across all secret classes in `tests/test_phase1_safety.py::test_1a`.
+
+2. Linked Antigravity review (prior claim: BrainAdapter reviewed via Antigravity ConversationService):
+   - Reality before Phase 2: Phase 0 live probing (`docs/audit_logs/probe/probe_result.json`) proved
+     `GetConversation` returns only `{id, metadata, annotations, state: {summary, runState, ...}}`
+     with no assistant reply field; `AntigravityBrainAdapter.review()` ignored the IDE completely and
+     always returned a local deterministic template (`_deterministic_review`).
+   - Correction: Link is now honestly labeled `"Antigravity: handoff only"`, non-fake Plan/Review
+     always invoke the selected Brain model via `runner.run_prompt()`, `_deterministic_review` is
+     restricted strictly to `ORCH_FAKE=1`, and Handoff explicitly states the reply stays in the IDE.
+
+3. Toast placement and stacking (prior claim: Part F UX polish cleanly placed toasts):
+   - Reality before Phase 4: `#toast` lived inside pane `a3`, covering worker controls/logs, could
+     only display one message at a time, and had no hover pause.
+   - Correction: Moved `#toast-container` outside `.workspace` fixed bottom-center above all panes,
+     with stacked toasts, 8s timer, hover pause, and `body.has-toast` bottom spacing reserve.
+
+4. Responsive Brain drawer breakpoint (prior claim: 12/12 views covered desktop responsiveness):
+   - Reality before Phase 4: No CDP click test had exercised the Brain slide-over drawer at <1100px,
+     and styles used `<1000px` rather than `<1100px`.
+   - Correction: Standardized `@media (max-width: 1099px)` and JS `window.innerWidth < 1100`
+     slide-over drawer (`Ctrl+B` / header toggle + unread badge) and added `drawer` CDP checks +
+     `ui_1024x768_demo_drawer.png` inspection.
+
+5. Test coverage scope (prior claim: "20/20 tests" justified 9/10 across architecture/security/UI):
+   - Reality before Phase 5: Prior suite lacked modal/keyboard/drag-drop/drawer browser click tests,
+     lacked tests for `verify_cmd` command injection, Apply overwrite/line-ending safety, PID/lock
+     cleanup, SSE overflow, or any real `ORCH_FAKE` unset OpenCode run; moreover `test_unit_core.py`
+     lacked `import unittest.mock` when run alone, and `test_phase3_correctness.py` imported `httpx`
+     outside `pyproject.toml`.
+   - Correction: Expanded to 39 pytest cases across 7 test files (all zero-external-dep beyond
+     `pyproject.toml`), added CDP interactive click suite (`test_ui_clicks.py`), added condition-wait
+     sync (`wait_for`), measured 5x E2E flakiness, and ran full live OpenCode + Antigravity checks.
+
+====================================================================================================
+3. WHAT WAS DONE BY PHASE (PHASES 0-7)
+====================================================================================================
+PHASE 0 - REAL ANTIGRAVITY HOST PROBE (`bd29270`)
+- Added `tests/probe_antigravity.py` (standalone, never imported by app) calling `ListConversations`,
+  `CreateConversation`, and `GetConversation` against `localhost:54442` with CSRF header.
+- Verified HTTP 200 JSON responses saved redacted in `docs/audit_logs/probe/probe_result.json` &
+  `summary.txt`. Confirmed no assistant reply is returned over HTTP (`runState` moved `RUNNING ->
+  IDLE` while `state.summary` retained the prompt text).
+
+PHASE 1 - SAFETY (`c6243ed`, updated in `a45b0fd`)
+- 1a (`redact.py`): Unified regexes + `register_runtime_secret()` covering AIza, sk-, nvapi-,
+  Bearer, ghp_/github_pat_, AWS AKIA/ASIA, KEY/TOKEN/PASSWORD/SECRET assignments, PEM blocks, CSRF.
+- 1b (`safety.py`, `runner.py`, `session_store.py`, `app.js`): Replaced `shell=True` with `shell=False`
+  argv execution (`split_verify_args`, default allow-list + `config.yaml` `verify_allowlist`),
+  metacharacter rejection, and explicit per-command approval (`POST /api/plan/approve-verify`).
+- 1c (`comp_engine.py`, `session_store.py`, `app.js`): Gated `apply_output` when `overall != PASS`
+  unless `force_failed=True`; diffed target paths vs run snapshot (`detect_apply_conflicts`) requiring
+  per-file overwrite confirmation; backed up overwritten/deleted targets to `.orch/backup/<run_id>/`;
+  preserved CRLF/LF line endings via raw bytes.
+- 1d (`safety.py`, `runner.py`): Persisted worker PID + creation time + cmd hash in `.orch/pids.json`;
+  attached child processes to a Win32 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object (`_JOB_LOCK`).
+- 1e (`safety.py`, `ui_server.py`, `session_store.py`, `sandbox.py`): Single-instance lock in
+  `.agent-orch/server.lock`; second `orch ui` refuses cleanly; orphan worktree cleanup requires lock.
+- 1f (`safety.py`, `config.yaml`): `restricted_opencode_env` limits OpenCode env to essential OS vars,
+  `OPENCODE_*`, and `config.yaml` `env_passthrough` keys.
+
+PHASE 2 - BRAIN CONNECTION (`a9fe704`)
+- Marked active Antigravity link honestly as `"Antigravity: handoff only"` (60s TTL); Standalone
+  model runs Plan and Review outside `ORCH_FAKE=1`; removed non-fake `_deterministic_review` fallback.
+- Rendered engine badge pills (`Brain (model X)`, `Antigravity`, `local fallback`) on Brain cards.
+- Strictly parsed `RETRY_AGENT: <id> | <reason>` ignoring unknown IDs visibly in the Brain thread.
+- Included `"selected_by_user"` and `"selected_candidate"` when Race `"Use this one"` triggers review.
+
+PHASE 3 - CORRECTNESS (`2fd91c7`)
+- 3a: Removed silent `git checkout --ours` on Split conflicts; excluded unresolved files from staged
+  outputs; added `"manual"` resolution + 3-agent conflict tests.
+- 3b: Tagged unverified integrated files (`staged_unverified`) and surfaced `Apply (unverified)` in UI.
+- 3c: Persisted Race outputs to `.orch/outputs/<run_id>/<agent_id>/` (2 MB cap) instead of 256 KB RAM.
+- 3d: Replaced silent SSE drops with full-queue flush + explicit `resync` event handling in `app.js`.
+- 3e: Enforced `max_total_run_sec` (1800), `max_parallel_agents` (3), `max_retries` (2, across manual
+  retry and MCP `retry_node`), and `max_context_tokens` (12000), displaying `elapsed / limit` chip.
+- 3f: Added per-tab `X-Orch-Tab` controller lock (`409` on second-tab writes while running) + UI banner.
+- 3g: Fixed chunked UTF-8-safe `FileReader`/`ArrayBuffer` base64 uploader + 512 KB client cap.
+- 3h: Passed attached context paths & bounded snippets into live OpenCode worker prompts (`safety.worker_context`).
+- 3i: Cleaned `.orch/tmp`, removed stale `.agent-orch/race`, deleted `compare_split`, added Clear btn.
+
+PHASE 4 - UI POLISH (`47420c6`)
+- Global bottom-center `#toast-container` above all panes with stacking, 8s timeout, hover pause.
+- Collapsed approved plan summary with `Edit plan` (`POST /api/plan/edit`) while idle; Settings
+  popover holding Auto-approve & Auto-retry `<button role="switch">`.
+- Agent card single scroll region (log only), 3-line clamped subtask + Show more, <=2 Scope chips +N,
+  truncated model labels with full-name tooltips.
+- Unified `"Needs attention (N)"` panel replacing duplicate banners/badges and removing `"ATTN"`.
+- Shared Race task header + `"Why #1"` summary line; `<1100px` Brain slide-over drawer + badge;
+  verify approval pills; `?demo=final` and `?demo=final_race` consistent state.
+
+PHASE 5 - DETERMINISTIC TESTS & FLAKE ELIMINATION (`a45b0fd`)
+- Replaced fixed sleeps with Condition-backed `SessionStore.wait_for()` (`_state_cv`); fixed per-repo
+  `_repo_lock` in `Sandbox.finalize`, Job Object init locking, atomic file replace retries, and worker
+  error isolation so interrupted/parallel Race runs do not stall.
+- Added standalone imports (`sys.path`, `import unittest.mock`), `%TEMP%/orch_*` leak assertions in
+  every suite, and `tests/test_ui_clicks.py` (11-flow headless Chrome CDP click verification).
+- Ran `tests/test_e2e_orch.py` 5 times consecutively at commit `a45b0fd` (`docs/audit_logs/e2e_5x.log`):
+  after fixing a 1/5 flake (`320.784s` Race `Running/Dispatch` timeout before `_repo_lock` on finalize
+  and atomic replace retries), all 5 consecutive runs passed (`FLAKES=0 / 5`, 68.55s-69.39s each).
+
+PHASE 6 - LIVE RUN & REAL-WORLD FIXES (`ba00b0b`)
+- Ran `.venv/Scripts/orch.exe ui` with `ORCH_FAKE` unset from this Antigravity-integrated terminal
+  (`ANTIGRAVITY_LS_ADDRESS=localhost:54442`) against throwaway git repos containing a failing unittest.
+- Initial live runs surfaced four real bugs that were fixed immediately and re-verified:
+  1. Stale `.venv` editable wheel lacked new modules (`redact.py`/`safety.py`) until `pip install -e .[dev]` refreshed editable metadata.
+  2. Default `tiers.brain` (`nvidia/z-ai/glm-5.3-flash`) timed out at 25s and `google/gemini-3.6-flash`
+     hit daily Free Tier rate limits causing 45s/180s OpenCode retry stalls; added `--standalone`
+     when `attach_url` is unset and fast quota/rate-limit abort (`_FATAL_OUTPUT_RE`) in `runner.py`,
+     and updated `config.yaml` defaults (`google/gemini-3-flash-preview` / `google/gemini-3.5-flash-lite`).
+  3. First Split run hit a comment conflict (`overall=NEEDS ATTENTION`), exposing a frontend bug where
+     empty `banner_error.agent_id` rendered the red `Error` chip instead of amber `Needs attention`
+     (`ui_static/app.js:684` fixed).
+  4. Mid-run server crash recovery left unstarted `"pending"` agents in `"PENDING"` state and stale
+     `"Workers running..."` status (`session_store.py:279-287` fixed).
+
+PHASE 7 - FRESH AUDIT & CLEAN VENV VERIFICATION (FINAL)
+- Fresh venv pytest initially failed collection on `tests/test_phase3_correctness.py` due to an
+  undeclared `import httpx` dependency not listed in `pyproject.toml`; replaced `_asgi()` in that test
+  file with the zero-dependency ASGI call used across all sibling tests.
+- Re-ran the full fresh venv audit (`pip install -e .[dev]`, lazy import check, `orch workers`,
+  `orch models`, `orch mcp-config`, `ORCH_FAKE=1 orch run`, MCP stdio check, `orch ui --no-open`,
+  all 39 `pytest -v` cases, and all 21 `ui_layout_check.py` CDP checks) AFTER all code/test edits.
+
+====================================================================================================
+4. ARCHITECTURE
 ====================================================================================================
 DATA FLOW:
   Input (#brain-input / @ / drop / + Add)
-    -> Brain (POST /api/task -> BrainAdapter.plan_prompt)
-    -> Editable Plan Card (overlap warnings + Unassigned handling -> POST /api/plan/approve)
+    -> Brain (POST /api/task -> BrainAdapter.plan_prompt -> JSON plan w/ verify check)
+    -> Editable Plan Card (overlap warnings + Unassigned/deps -> POST /api/plan/approve)
     -> Agents (plan_engine.execute_dag -> Sandbox.create -> runner.run_worker -> Sandbox.finalize)
     -> comp (comp_engine.integrate_split or compare_race -> comp_engine.build_comp_report)
-    -> Brain (BrainAdapter.review(comp_report) -> Review -> Final; optional Resend / Auto-retry)
-    -> Output (Final / Verdict / Diff / Verify log -> confirmed POST /api/output/apply)
+    -> Brain (StandaloneBrainAdapter / AntigravityBrainAdapter.review -> Review -> Final)
+    -> Output (Final / Verdict / Diff / Verify log -> gated POST /api/output/apply w/ backup)
 
-MODULE RESPONSIBILITIES:
-- cli.py: Typer CLI (`workers`, `models`, `run`, `ui` [lazy], `mcp-config`).
-- server.py: FastMCP stdio server exposing `list_workers`, `dispatch_worker`, `inspect_task`,
-  `dispatch_plan`, `inspect_plan`.
-- runner.py: Unified OpenCode CLI worker/prompt execution (`run_worker`, `run_prompt`), ANSI
-  stripping, `ORCH_FAKE=1` worker simulation, scoped `_collect_git`, Windows process-tree kill.
-- sandbox.py: `Sandbox` abstraction (`snapshot_dirty_tree`, git worktrees under `.orch/work/`,
-  temp-dir copy fallback, Windows read-only-safe cleanup, crash-orphan pruning).
-- plan_engine.py: Prompt decomposition + unified `execute_dag` wave/cycle scheduler + plan JSON.
-- comp_engine.py: Plan overlap detection, Split branch integration merge, conflict resolution +
-  re-verification, Race candidate scoring, confirmed `apply_files`, `build_comp_report`.
-- fs_utils.py: Local workspace validation, folder browser, lazy file tree, `.env`/`*.pem`/
-  `id_rsa` exclusion, symlink/junction escape guard, drag-drop uploads to `.orch/attachments/`.
-- brain_adapter.py: `StandaloneBrainAdapter` and `AntigravityBrainAdapter` (`ConversationService`
-  HTTP+JSON with 60s handshake TTL, `review`, `resolve_conflict`, `handoff_conversation`).
-- model_config.py: `opencode models` discovery, 600s cache, `Auto` tier routing, YAML save.
-- session_store.py: Thread-safe `RLock` state store, `.agent-orch/session.json` persistence, SSE
-  broadcaster, undo stack, and full pipeline lifecycle orchestration.
-- ui_server.py: `127.0.0.1` Starlette + SSE server with `Origin` + `Host` checks on all `/api/*`
-  routes and static/SPA file serving.
-
-HTTP ENDPOINTS & SSE EVENTS:
-- GET: `/`, `/favicon.ico`, `/static/{name}`, `/api/state`, `/api/events`, `/api/models`,
-  `/api/agent/{id}/log`, `/api/fs/browse`, `/api/fs/validate`, `/api/fs/tree`, `/api/fs/read`.
-- POST: `/api/models`, `/api/task`, `/api/plan/approve`, `/api/plan/fix-overlap`,
-  `/api/agent/add`, `/api/agents/restore`, `/api/agents/{id}/restore`, `/api/agent/{id}/rename`,
-  `/api/agent/{id}/scope`, `/api/agent/{id}/retry`, `/api/agent/{id}/model`,
-  `/api/agent/{id}/subtask`, `/api/comp/mode`, `/api/comp/resolve`, `/api/output/apply`,
-  `/api/output/save`, `/api/stop`, `/api/brain/config`, `/api/brain/resend`, `/api/project`,
-  `/api/project/init-git`, `/api/project/remove-recent`, `/api/context/attach`,
-  `/api/context/detach`, `/api/context/upload`.
-- DELETE: `/api/agents/{id}`.
-- SSE Events: `run.state`, `brain.message`, `plan.proposed`, `plan.updated`, `context.updated`,
-  `agent.update`, `agent.removed`, `agent.log`, `comp.result`, `output.ready`, `error`, `ping`.
-
-SPLIT VS RACE ISOLATION & BRAIN LINK:
-- Split creates one base snapshot commit via temp `GIT_INDEX_FILE`, launches agents in isolated
-  `.orch/work/<run>/<agent>` worktrees on `orch/<run>/<agent>`, removes agent worktrees right
-  after branch commit, merges passing branches into a temporary `int` worktree, runs verify on
-  the merged result, captures staged files/conflicts, and prunes all worktrees/branches. Non-git
-  directories copy files into OS temp dirs and run a Python line-level 3-way merge.
-- Race runs up to 3 candidates in parallel isolated sandboxes, scores verify pass / out-of-scope
-  files / changed files / speed, sends `comp_report` to Brain, and applies only on confirm.
-- Brain Link connects to `http://$ANTIGRAVITY_LS_ADDRESS/product.v1.ConversationService/*` with
-  `x-antigravity-csrf-token` (`ListConversations`, `CreateConversation`, `GetConversation`).
-  Linked status expires after 60s (`LINK_TTL_SEC`) without a passing handshake, falling back
-  cleanly to `StandaloneBrainAdapter`.
+MODULES:
+- cli.py          Typer CLI (`workers`, `models`, `run`, `ui` [lazy ui_server], `mcp-config`).
+- server.py       FastMCP stdio server (`list_workers`, `dispatch_worker`, `inspect_task`, `dispatch_plan`, `inspect_plan`).
+- redact.py       Unified secret regexes + runtime CSRF masking (`redact_secrets`, `redact_obj`).
+- safety.py       Verify allow-list (`shell=False`), Win32 Job Object + pids.json, server.lock, restricted env.
+- runner.py       OpenCode CLI (`--standalone` unless `attach_url`) + fast rate-limit abort + scoped diff + FAKE mode.
+- sandbox.py      Unified git worktree (`.orch/work/`) + copy fallback Sandbox w/ `_repo_lock` & Win32 cleanup.
+- plan_engine.py  DAG decomposition + unified `execute_dag` wave/cycle/timeout scheduler.
+- comp_engine.py  Overlap analysis, Split 3-way integration (no `--ours`), Race scoring/disk artifacts, safe apply.
+- fs_utils.py     Localhost FS browser, lazy file tree, `.env`/`pem`/`id_rsa` exclusion, symlink/traversal guard.
+- brain_adapter.py Standalone model planner/reviewer (`run_prompt`), strict `RETRY_AGENT`, handoff-only link.
+- model_config.py `opencode models` discovery/cache (600s) and Auto tier selection.
+- session_store.py Thread-safe RLock/Condition state store, SSE broadcaster (`resync` on full), undo, tab lock.
+- ui_server.py    `127.0.0.1` Starlette + SSE server with Host + Origin checks on every `/api/*` endpoint.
 
 ====================================================================================================
-4. FILES
+5. LIVE CHECK RESULTS (PHASE 6, ORCH_FAKE UNSET)
 ====================================================================================================
-ADDED:
-- sandbox.py                          Unified git-worktree and copy-fallback Sandbox manager
-- fs_utils.py                         Safe project browser, tree/search, uploads, secret filter
-- README.md                           Install, CLI/UI usage, config, modes, safety, test docs
-- tests/test_unit_core.py             Unit tests for runner, plan_engine, model_config, sandbox, MCP
-- tests/test_e2e_orch.py              9 deterministic ORCH_FAKE=1 E2E tests (Parts A-G)
-- docs/audit_logs/                    Raw logs from fresh venv, CLI/MCP/UI smoke, CDP, AST audit
-- docs/screenshots/                   12 viewport PNG screenshots across empty, demo, demo_race
-- REPORT.txt                          This final engineering audit and traceability report
+Evidence files: `docs/audit_logs/live/{live_results.json,split_final_state.json,race_final_state.json,
+server_*.log,live_01..live_08_*.png}`, executed via installed `.venv/Scripts/orch.exe ui`.
 
-CHANGED:
-- .gitignore                          Added .orch/ ignore rule
-- pyproject.toml                      Added starlette/uvicorn/sse-starlette, [dev] pytest, modules
-- cli.py                              Lazy-imported ui_server inside ui() command
-- server.py                           Replaced mutable [] defaults with None in MCP tool params
-- model_config.py                     Added ORCH_FAKE preset mode and narrowed exception types
-- runner.py                           Added run_prompt, repo_files, ORCH_FAKE, scoped _collect_git
-- plan_engine.py                      Unified execute_dag scheduler with cycle detection
-- comp_engine.py                      Added Split branch merge, conflict resolve, comp_report, overlap
-- brain_adapter.py                    Added review(), resolve_conflict(), link TTL, context snippets
-- session_store.py                    Added Sandbox lifecycle, remove/undo, Part D handoff, lock fixes
-- ui_server.py                        Added Parts A-D routes, Host/Origin checks on all /api/* routes
-- ui_static/index.html                Added Brain status bar, Context tray, @ box, Undo toast, modals
-- ui_static/styles.css                Added tokens/layouts for new controls and 1024-1380px polish
-- ui_static/comp.js                   Added progressive Split Verdict, conflict actions, inline diff
-- ui_static/app.js                    Added modals, @ autocomplete, drag-drop, rename, undo, SSE sync
-- tests/test_app_contracts.py         Updated split contract test for isolated worktree + ORCH_FAKE
-- tests/ui_layout_check.py            Auto-starts clean-workspace server; checks 12 viewport/states
+1. Live Split Run (`orch_live_split_7rsnqj78`):
+   - Link handshake: `"Antigravity: handoff only"` (HTTP 200 to `localhost:54442`, `csrf=True`).
+   - Plan generation: Brain (`google/gemini-3-flash-preview`) returned valid JSON (2 rows: Agent 1
+     `google/gemini-3.5-flash-lite` on `math_ops.py`; Agent 2 `nvidia/nvidia/nemotron-3.5-lightning-30b-a3b`
+     on tests). Both generated verify commands (`py_compile math_ops.py` & `unittest tests/test_math_ops.py`)
+     passed the default allow-list automatically (`needs_approval: false`).
+   - Execution & comp: Agent 1 passed in 12.98s (`exit=0`), Agent 2 passed in 31.06s (`exit=0`).
+     `integrate_split` merged cleanly (`overall: PASS`), `Output > Final` populated (`452` chars,
+     engine label `Brain (model google/gemini-3-flash-preview)`).
+   - Handoff & Apply: Real Antigravity Handoff returned HTTP 200 (`conversation_id: 22de3ffa-897a-411d-95ec-e7a7442b242c`).
+     Confirmed Apply returned HTTP 200, backed up original file to `.orch/backup/dae8d5db`, and
+     subsequent `python -m unittest discover -s tests` exited `0` (prior to fix: exited `1`).
+   - Note from initial live Split run (`task-1529` before Agent 2 happened not to collide on comments):
+     When Agents 1 & 2 collided on `math_ops.py` comments, `comp.overall` was `NEEDS ATTENTION` and
+     `POST /api/output/apply` refused cleanly with HTTP 400 (`"Resolve all merge conflicts before applying changes"`).
 
-REMOVED:
-- ui_store.py                         Deleted obsolete TaskStore module (superseded by SessionStore)
+2. Live Race Run (`orch_live_race_y2di6ml5`):
+   - 3 candidates ran in parallel: `google/gemini-3.5-flash-lite` (16.53s, rank #1, score 111.7),
+     `nvidia/nvidia/nemotron-3.5-lightning-30b-a3b` (19.25s, rank #2, score 111.2), and
+     `opencode/deepseek-v4.1-flash-free` (24.62s, rank #3, score 110.1); all passed verification.
+   - `"Use this one"` selected `agent-2` -> Brain review incorporated user pick (`selected_by_user: true`),
+     confirmed Apply wrote `math_ops.py` w/ backup `.orch/backup/3c6c3697`, `unittest` exited `0`.
 
-NOTE (pre-existing untracked workspace files left untouched, not staged in git):
-- ui_static/{first_line.js,first_line_zws.js,flow_part1.js,flow_test.js,test.js}
-- workflow-react/, workflow_explorer.html, workflow_flow.jsx
+3. Antigravity Link Dropped Fallback (`live_07_unlinked_standalone.png`):
+   - Relaunching without `ANTIGRAVITY_LS_ADDRESS`/`ANTIGRAVITY_CSRF_TOKEN` switched top-bar chip to
+     `"Standalone"`, rendered yellow `"Standalone fallback"` banner, and Handoff failed recoverably
+     (`handoff_ok: false`, `has_copyable_summary: true`).
 
-====================================================================================================
-5. BUGS FOUND AND FIXED
-====================================================================================================
-1. Layout clipping & overlap across 1024x768 and 1280x720 viewports (Parts C & F):
-   - Symptom: `ui_layout_check.py` caught header `pane-head-left` clipping at 1280/1024, Split
-     conflict buttons pushed behind Output footer at 1280x720, Race buttons clipping horizontally
-     at 1024x768, and "Retry" truncated to "Retr..." in `comp-table`.
-   - Root cause: Insufficient `<=1380px`/`<=1180px` compact widths, `.pane-out .btn-row {
-     flex-wrap: nowrap }` overriding `.race-card .btn-row`, and wide table columns.
-   - Fix: Scoped footer nowrap to `.pane-out .pane-foot .btn-row`, set `flex: 0 0 auto` on
-     `.race-card .btn-xs`, tightened `.conflicts-box`, shortened header badge `NEEDS ATTENTION`
-     to `ATTN`, and adjusted `comp-table` column ratios.
-
-2. `_collect_git` pre-existing dirty diff leak (Part C):
-   - Symptom: Running `git diff -- .` leaked unrelated dirty workspace changes into worker diffs,
-     and `if baseline:` skipped filtering when `delta` was empty (`baseline={"dirty.py"}`).
-   - Root cause: `runner._collect_git` passed `.` instead of `tracked_changed` and gated delta
-     subtraction on truthiness of `delta`.
-   - Fix: Always subtract `baseline` when `baseline is not None`, return empty diff/stat when no
-     delta exists, and scope `git diff` / `git diff --stat` strictly to `tracked_changed`.
-
-3. Unlocked `self._state` reads and stale `check_link(".")` (Parts D & E):
-   - Symptom: `session_store.py` read `self._state` outside `self._lock` before SSE emits, and
-     `AntigravityBrainAdapter.react_to_verdict` checked `"."` instead of project `cwd`.
-   - Root cause: Missing lock snapshots and hardcoded `"."` argument.
-   - Fix: Snapshot all SSE payloads inside `with self._lock:`, wrap `_active_adapter` in `RLock`,
-     and pass `str(self.cwd)` into `check_link` / `review`.
-
-4. Mutable default list arguments in MCP tools (Part E):
-   - Symptom: `server.py` `dispatch_worker` and `dispatch_plan` used `= []` default arguments.
-   - Root cause: Mutable Python defaults in FastMCP tool signatures.
-   - Fix: Replaced with `list[...] | None = None` and verified MCP schemas via `list_tools()`.
-
-5. Python `.lstrip("./")` stripped leading dots on `.env` (discovered in E2E test_06):
-   - Symptom: `/api/context/attach` returned `404` instead of `403` for `.env`.
-   - Root cause: `".env".lstrip("./")` strips characters in `{'.', '/'}`, turning `.env` -> `env`.
-   - Fix: Replaced all `.lstrip("./")` calls across `fs_utils.py`, `comp_engine.py`, `runner.py`,
-     and `session_store.py` with `.removeprefix("./")` / `while s.startswith("./")`.
-
-6. Ancestor `%USERPROFILE%\.git` hijacked non-git temp workspaces (discovered during testing):
-   - Symptom: Non-git directories under `C:\Users\harsh\AppData\Local\Temp` triggered `git add -A`
-     against `C:\Users\harsh\.git`, hanging test execution.
-   - Root cause: `git rev-parse --show-toplevel` walked above temp/project dirs to `Path.home()`.
-   - Fix: `sandbox.git_repo_root` and `runner._safe_git_toplevel` reject ancestor `.git` roots
-     equal to `Path.home()` or parent of `tempfile.gettempdir()` when `cwd != top_path`.
-
-7. Nested `tests/__pycache__/*.pyc` triggered false binary conflicts (discovered in E2E test_01):
-   - Symptom: Two agents running `compileall -q .` in separate worktrees both committed
-     `tests/__pycache__/test_app.cpython-312.pyc`, causing binary merge conflicts.
-   - Root cause: `:(exclude)__pycache__` did not match nested `tests/__pycache__` in Git.
-   - Fix: Switched exclusions in `sandbox.py` and `runner.py` to `:(exclude,glob)**/__pycache__/**`
-     and `:(exclude,glob)**/*.pyc`.
-
-8. Empty-workspace `comp === null` crash in `ui_static/app.js` (discovered in H1 clean check):
-   - Symptom: Loading `/` on a brand-new workspace threw `TypeError: Cannot read properties of
-     null (reading 'overall')` in `renderOutput()`.
-   - Root cause: `comp.overall === 'NEEDS ATTENTION'` evaluated before guarding `!comp`.
-   - Fix: Added `!comp ? '' : ...` guard in `renderOutput()`.
+4. Mid-Run Kill & Restart Recovery (`orch_live_crash_knzonlb5`, `live_08_crash_recovered.png`):
+   - Mid-run snapshot before `srv.kill()`: live worktree `.orch/work/3cbc9501/agent-1`, branch
+     `orch/3cbc9501/agent-1`, `.orch/pids.json` (`pid 15216`, `opencode.cmd`), `.agent-orch/server.lock`.
+   - Immediately post-kill: Win32 Job Object terminated child OpenCode processes (`new_opencode_after_kill=[]`).
+   - Restarting `orch ui`: `kill_stale_pids` + `cleanup_orphaned_worktrees` removed `.orch/work/`,
+     `orch/*` branches, and `.orch/pids.json` (`git worktree list` clean on `[main]`); state restored
+     `run_state="Idle"`, agents `["stopped", "stopped", "idle"]`, `review_status="Interrupted by restart"`.
 
 ====================================================================================================
-6. HOW TO RUN, CONFIGURE AND TEST
+6. FRESH AUDIT RESULTS (PHASE 7, POST-FINAL-EDIT)
 ====================================================================================================
-INSTALL (Windows PowerShell):
-  python -m venv .venv
-  .\.venv\Scripts\python.exe -m pip install -e .[dev]
+All checks below ran cleanly after the final code/test edit:
 
-RUN COMMANDS:
-  .\.venv\Scripts\orch.exe workers
-  .\.venv\Scripts\orch.exe models
-  .\.venv\Scripts\orch.exe mcp-config
-  .\.venv\Scripts\orch.exe run "Add health endpoint" --cwd . --tier fast --verify "pytest"
-  .\.venv\Scripts\orch.exe ui --cwd . --port 7860
-  .\.venv\Scripts\python.exe server.py          # MCP stdio server
-
-CONFIGURATION (config.yaml):
-  opencode_bin : OpenCode CLI binary name or path (default: opencode)
-  attach_url   : Optional OpenCode server URL
-  timeout_sec  : Worker timeout in seconds (default: 180)
-  max_diff_chars : Diff preview cap in characters (default: 5000)
-  tiers        : Default model IDs for brain, fast, and reasoning
-  model_presets: Preset model lists per tier for UI dropdowns and Auto selection
-
-USER SETUP REQUIRED:
-  - Authenticate OpenCode CLI / configure provider API keys (e.g. Google / NVIDIA / Ollama)
-    outside the repo so `opencode run -m <model>` succeeds when `ORCH_FAKE` is unset.
-  - For Antigravity Brain link outside Antigravity-launched shells, `ANTIGRAVITY_LS_ADDRESS`
-    and `ANTIGRAVITY_CSRF_TOKEN` must be present in the environment; otherwise Standalone runs.
-
-TESTS:
-  $env:ORCH_FAKE = "1"; .\.venv\Scripts\pytest.exe -v
-  $env:ORCH_FAKE = "1"; .\.venv\Scripts\python.exe tests\ui_layout_check.py
-
-====================================================================================================
-7. AUDIT RESULTS
-====================================================================================================
-All checks below were re-run fresh during H1 and saved in docs/audit_logs/ and docs/screenshots/:
-
-1. Fresh venv install + pytest (`docs/audit_logs/01_fresh_venv_install.txt`, `01_fresh_venv_pytest.txt`):
-   - `pip install -e .[dev]` in clean temp venv: PASS (exit=0, installed 38 packages + agent-orch)
-   - `orch workers` in fresh venv: PASS (exit=0, found opencode.CMD)
-   - `orch ui --no-open` in fresh venv: PASS (HTTP 200 `/api/state` on port 64626)
-   - `ORCH_FAKE=1 pytest -v` in fresh venv: PASS (20 passed, 0 failed in 130.74s)
-     * test_app_contracts.py: 5/5 passed
-     * test_e2e_orch.py:      9/9 passed
-     * test_unit_core.py:     6/6 passed
-
-2. CLI, MCP stdio, & orch ui smoke (`docs/audit_logs/02_cli_mcp_ui_smoke.txt`):
-   - Lazy import check (`import cli; 'ui_server' not in sys.modules`): PASS
+1. Fresh clean venv install, CLI & MCP (`docs/audit_logs/final_fresh_venv.txt`):
+   - `python -m venv` + `pip install -e .[dev]` in temp venv: PASS (exit=0)
+   - `cli` lazy `ui_server` import check: PASS (`LAZY_UI_IMPORT_OK`)
    - `orch workers`, `orch models`, `orch mcp-config`: PASS (exit=0)
-   - `ORCH_FAKE=1 orch run`: PASS (status=pass, files=['fake_output.py'], verify=0)
-   - MCP stdio (`server.py` initialize + tools/list + tools/call list_workers): PASS (5 tools)
-   - `orch ui` Linked + Standalone fallback against local HTTP ConversationService: PASS
-     (verified ListConversations, CreateConversation -> conv-audit-1, then fallback on shutdown)
+   - `ORCH_FAKE=1 orch run "Add helper in app.py" --tier fast`: PASS (exit=0, `status=pass`)
+   - MCP stdio server (`initialize` + `tools/list`): PASS (5 tools exposed)
+   - `orch ui --no-open` in fresh venv (`GET /api/state`): PASS (HTTP 200, `link=handoff_only`)
 
-3. UI layout & visual verification (`docs/audit_logs/03_ui_layout_check.txt`):
-   - `ORCH_FAKE=1 python tests/ui_layout_check.py`: PASS (LAYOUT_EXIT=0, 12/12 views)
-   - Viewports verified: 1920x1080, 1440x900, 1280x720, 1024x768 across 3 states:
-     * empty:     docs/screenshots/ui_{1920x1080,1440x900,1280x720,1024x768}_empty.png
-     * demo:      docs/screenshots/ui_{1920x1080,1440x900,1280x720,1024x768}_demo.png
-     * demo_race: docs/screenshots/ui_{1920x1080,1440x900,1280x720,1024x768}_demo_race.png
-   - Directly inspected empty (1920x1080, 1024x768), demo (1920x1080, 1280x720, 1024x768), and
-     demo_race (1024x768) PNGs.
+2. Full pytest suite inside fresh venv (`docs/audit_logs/final_pytest.txt`):
+   - `ORCH_FAKE=1 pytest -v`: PASS (`39 passed in 120.16s`, exit=0)
+     * test_app_contracts.py       : 5 passed
+     * test_e2e_orch.py            : 9 passed (event-driven Condition waits + temp leak assertions)
+     * test_phase1_safety.py       : 6 passed (`test_1a`..`test_1f`)
+     * test_phase2_brain.py        : 4 passed (handoff-only, non-fake review, Race pick, RETRY_AGENT)
+     * test_phase3_correctness.py  : 8 passed (`test_3a`..`test_3f`, `test_3h`, `test_3i`)
+     * test_ui_clicks.py           : 1 passed (11 interactive CDP flows + drawer + 2nd-tab banner, 0 console errors)
+     * test_unit_core.py           : 6 passed
+   - Prior 5x E2E sequential check (`docs/audit_logs/e2e_5x.log`, run at Phase 5 `a45b0fd`):
+     `FLAKES=0 / 5` (69.39s, 68.65s, 68.55s, 69.07s, 68.67s).
 
-4. Static code & leftover audit (`docs/audit_logs/04_code_audit.txt`):
-   - TODO/FIXME: 0 | Bare excepts: 0 | Mutable defaults: 0 | Unused imports: 0
-   - Unlocked `self._state` accesses in session_store.py: 0
-   - Hardcoded user paths/secrets in source: 0 | `/api/*` routes missing Origin/body check: 0
-   - Git leftovers: `git worktree list` clean (main only), stray `orch/*` branches `''`, `.orch` False.
+3. UI Layout & Visual Inspection (`docs/audit_logs/final_ui_layout.txt`):
+   - `ORCH_FAKE=1 python tests/ui_layout_check.py`: PASS (`21/21` OK, exit=0, 0 console/overlap/scroll errors)
+   - States x Viewports (`1920x1080`, `1440x900`, `1280x720`, `1024x768`): `empty`, `demo` (Split +
+     toast), `demo_race`, `demo_final`, `demo_final_race`, plus `1024x768` Brain `drawer` open (`420.0px`).
+   - Representative PNGs inspected directly across `docs/screenshots/` and `docs/audit_logs/live/`.
 
-====================================================================================================
-8. REQUIREMENTS TRACEABILITY
-====================================================================================================
-Requirement                              Status  Evidence
----------------------------------------  ------  ---------------------------------------------------
-5-pane layout (a2 a1 brain / a3 out brn) Done    ui_static/styles.css; docs/screenshots/ui_*
-CLI (workers, models, mcp-config, run,ui)Done    cli.py; docs/audit_logs/02_cli_mcp_ui_smoke.txt
-MCP stdio server (5 tools, clean schema) Done    server.py; test_server_mcp_tool_schemas_and_defaults
-Input->Brain->Agents->comp->Brain->Out   Done    session_store.py; test_01, test_03
-Part A: Remove/Undo/Confirm/Ghost/Rename Done    session_store.py, app.js; test_04, test_09, demo
-Part B: Add Dir/Git Init/Remove Recent   Done    fs_utils.py, app.js; test_05
-Part B: Context Tray/+Add/@/Drop/Scope   Done    fs_utils.py, app.js; test_05, test_09, demo
-Part B: FS Security (Origin/Sym/Secrets) Done    ui_server.py, fs_utils.py; test_06, test_09
-Part C: Unified Sandbox (Split + Race)   Done    sandbox.py; test_sandbox_git_dirty_snapshot_...
-Part C: Split Merge + Conflict Resolve   Done    comp_engine.py; test_02, test_09, demo
-Part C: Scope Overlap Prevention Fixes   Done    comp_engine.py, session_store.py; test_09
-Part C: Scoped _collect_git Diff Fix     Done    runner.py; test_runner_baseline_delta_scoped_diff...
-Part D: comp_report->Brain review->Final Done    session_store.py, brain_adapter.py; test_01..03,08
-Part D: Link TTL + Handoff + Resend      Done    brain_adapter.py, app.js; test_08, 02_cli_mcp_ui
-Part E: Hygiene (deps, ui_store, DAG)    Done    pyproject.toml, plan_engine.py, 04_code_audit.txt
-Part F: UX Polish (a11y, errors, empty)  Done    styles.css, app.js; ui_layout_check (12/12 OK)
-Part G: E2E (8+1), Unit (6), CDP Checks  Done    tests/test_*.py (20/20), ui_layout_check (12/12)
-Part H: Fresh Audit & REPORT.txt         Done    docs/audit_logs/*, docs/screenshots/*, REPORT.txt
+4. Static Code & System Checks:
+   - AST/Hygiene check across `*.py` and `tests/*.py`: 0 bare `except:`, 0 mutable default args, 0
+     hardcoded `'harsh'` literals outside tests, 0 leaked secrets in logs/audit outputs.
+   - `git worktree list`: clean single worktree (`C:/Users/harsh/agent-orch ba00b0b [main]`).
+   - `%USERPROFILE%\.git` check (read-only, untouched): `C:\Users\harsh\.git` exists (unborn repo on
+     `main` with untracked home files and Windows `Permission denied` junctions like `Local Settings/`,
+     `My Documents/`). Untouched; ancestor git guards prevent temp dirs from attaching to it.
+   - `%TEMP%\orch_*` check: Fresh audit & `--standalone` live runs left 0 new dirs; 3 empty directory
+     stubs from earlier pre-`--standalone` diagnostics (`orch_live_split_wzq309b0`, `orch_tr_ov7qkq4t`,
+     `orch_diag2_birrieoa`) remain locked by the pre-existing external OpenCode daemon (`PID 16008`).
 
 ====================================================================================================
-9. SCORES (RE-SCORED FROM OBSERVED EVIDENCE)
+7. SCORES & UNVERIFIED ITEMS (HONEST EVIDENCE-BASED ASSESSMENT)
 ====================================================================================================
-Area                                Score    Evidence & Caps
-----------------------------------  -------  -------------------------------------------------------
-Architecture & Sandbox Isolation    9.0/10   Unified Sandbox + DAG; 20/20 pytest; 0 stray worktrees
-Safety, Permissions & Security      9.5/10   Host/Origin checks; 403 traversal/junction/secret tests
-Code Hygiene & Packaging            9.5/10   Fresh venv install+CLI+UI OK; 0 AST/lock/import issues
-Deterministic Tests & Desktop UI    9.0/10   20/20 pytest + 12/12 CDP desktop checks + screenshots
-Live LLM / Modals / Mobile Views    8.0/10   CAPPED AT 8/10: live ORCH_FAKE=0 runs, real IDE host LS,
-                                             CDP clicks inside modals/drop, & <1000px views unrun
-----------------------------------  -------  -------------------------------------------------------
-OVERALL RATING                      9.0/10   All Parts A-G verified; unverified live/modal areas
-                                             explicitly capped at 8/10 per audit rules.
+Rule applied: Any area containing an UNVERIFIED claim is capped at 8.0/10.
+
+Area                                  Score    Basis & Unverified Caps
+------------------------------------  -------  -----------------------------------------------------
+Architecture, Isolation & Packaging   9.0/10   Verified: clean venv install/CLI/MCP/UI, unified
+                                               Sandbox, 39/39 pytest, live Split+Race worktrees & crash
+                                               recovery with 0 orphan worktrees/branches.
+Safety, Permissions & Apply Guards    8.0/10   CAPPED AT 8/10: `redact.py`, `shell=False` allow-list,
+                                               apply backups/overwrites/CRLF, Job Object/pids/lock,
+                                               and restricted env all verified; native unprivileged
+                                               Windows `os.symlink` file escape & 1800s wall-clock
+                                               run timeout remain UNVERIFIED without Admin/Linux.
+Live LLM, Brain & Antigravity Link    8.0/10   CAPPED AT 8/10: Phase 0 probed real LS; live Split,
+                                               Race, Apply backup, Handoff, Standalone fallback, &
+                                               mid-run kill all passed via `orch.exe ui`; live non-fake
+                                               `ask_brain` conflict resolution on an actually conflicted
+                                               live Split and IDE-initiated MCP tool calls UNVERIFIED.
+Tests, Browser Interactions & UI      8.0/10   CAPPED AT 8/10: 39/39 fresh-venv pytest (incl. 11-flow
+                                               CDP click test, 0 console errors) & 21/21 layout views
+                                               passed post-edit; 5x sequential E2E check ran at Phase 5
+                                               (`a45b0fd`) and was not repeated 5x post-Phase-6/7.
+------------------------------------  -------  -----------------------------------------------------
+HONEST OVERALL SCORE                  8.3/10   Verifiable end-to-end across fake, fresh-venv, and live
+                                               OpenCode/Antigravity modes; 3 areas capped at 8.0/10.
+
+ITEMS EXPLICITLY UNVERIFIED:
+1. Native unprivileged file-level `os.symlink` escape on Windows without Developer Mode (covered via
+   NTFS junction + mock in `test_06`, UNVERIFIED on native Windows symlinks or Linux).
+2. Real 1800s `max_total_run_sec` wall-clock timeout and large multi-file repo latency (tested via
+   fast timeout/config unit assertions and 2-file Python live projects).
+3. Live non-fake `ask_brain` conflict resolution on a real Split conflict (live Run 1 surfaced the
+   conflict and blocked Apply cleanly, Run 2 agreed cleanly; live `ask_brain` branch UNVERIFIED).
+4. Live Antigravity IDE assistant invoking `dispatch_plan` / `inspect_plan` over MCP stdio against an
+   active workspace (tested JSON-RPC `tools/list` + unit handlers; live IDE-driven call UNVERIFIED).
+5. Post-Phase-6/7 5x consecutive E2E flake re-run (`e2e_5x.log` ran `0/5` flakes at Phase 5 `a45b0fd`,
+   whereas post-edit verification ran the full 39-test `pytest -v` 1x cleanly in fresh venv).
 
 ====================================================================================================
-10. KNOWN ISSUES, LIMITATIONS AND RISKS
+8. TOP REMAINING RISKS & NEXT STEPS
 ====================================================================================================
-1. [HIGH] Live OpenCode LLM integration (`ORCH_FAKE=0`) unverified in this audit:
-   - Risk: External model timeouts, malformed JSON plans, or model-specific `RETRY_AGENT:`
-     formatting variance were not tested end-to-end against live providers.
-   - Fix: Run one real-model Split + Race smoke task after configuring OpenCode provider keys.
-2. [MEDIUM] Interactive modal/popover/drag-drop/mobile (<1000px) DOM flows not CDP-clicked:
-   - Risk: While resting desktop layouts (1920..1024) and all REST endpoints are tested, live
-     mouse/keyboard flows inside `#dir-modal`, `#fs-picker-modal`, `@` menu, OS drop, and
-     `<1000px` drawer transitions rely on code inspection rather than Playwright click tests.
-   - Fix: Add CDP interaction steps to `ui_layout_check.py` opening each modal and checking 800px.
-3. [MEDIUM] Real Antigravity desktop host process not probed during smoke test:
-   - Risk: `orch ui` handshake was verified against a local `127.0.0.1` HTTP server implementing
-     the documented `ConversationService` Connect JSON contract, not the live IDE binary.
-   - Fix: Launch `orch ui` from an Antigravity-integrated terminal and verify live Handoff.
-4. [LOW] Unprivileged Windows symlink test used NTFS junction + selective `Path` mocking:
-   - Risk: Native file-level `os.symlink` requires Developer Mode / Admin on Windows (`WinError
-     1314`), though NTFS directory junctions (`mklink /J`) and traversal (`../`) were tested live.
-   - Fix: Re-run `test_06` on a Developer-Mode host or CI Linux runner for native `os.symlink`.
-5. [LOW] Pre-existing untracked scratch files remain in local working directory:
-   - Risk: Five leftover JS fragments (`ui_static/{first_line,first_line_zws,flow_part1,flow_test,
-     test}.js`) and `workflow-react/` remain untracked on disk (not committed).
-   - Fix: Delete the five broken `.js` fragments once confirmed unneeded.
-
-====================================================================================================
-11. RECOMMENDED NEXT STEPS
-====================================================================================================
-1. Run one live end-to-end Split run with `ORCH_FAKE` unset against your configured OpenCode
-   models to verify real JSON decomposition and Brain review formatting.
-2. Add Playwright/CDP interactive tests covering `#dir-modal`, `#fs-picker-modal`, `@` mention
-   keyboard selection, and `<1000px` drawer/mobile viewports.
-3. Add a lightweight GitHub Actions CI workflow (Windows + Linux) running `pip install -e .[dev]`
-   and `ORCH_FAKE=1 pytest -v`.
-4. Clean up or archive the pre-existing untracked scratch files (`ui_static/flow_test.js`, etc.).
+1. [HIGH] External OpenCode free-tier quota exhaustion & model deprecation: `google/gemini-3.6-flash`
+   hit daily rate limits and `gemini-2.5-flash-lite` returned model-retired during live checks.
+   `_FATAL_OUTPUT_RE` now aborts fast (~3s) instead of hanging 180s, but users need valid provider quotas.
+2. [MEDIUM] Unchecked live `ask_brain` conflict resolution & concurrent multi-tab SSE edits: Both
+   work in `ORCH_FAKE=1` tests and code review, but live LLM conflict outputs can omit code fences or
+   need user review before Apply.
+3. [MEDIUM] Pre-existing untracked scratch files remain in repo working tree:
+   `ui_static/{first_line,first_line_zws,flow_part1,flow_test,test}.js`, `workflow-react/`,
+   `workflow_explorer.html`, `workflow_flow.jsx`, `docs/STRUCTURE_QA.txt`, and
+   `docs/screenshots/ui_1024x768_demo_race copy.png` (kept untouched per explicit instructions).
+4. [MEDIUM] Native file-level `os.symlink` verification gaps on Windows without Developer Mode.
+5. [LOW] Three empty locked temp stubs from pre-`--standalone` live diagnostics remain in `%TEMP%`
+   held by pre-existing daemon `PID 16008` until user restarts that daemon.

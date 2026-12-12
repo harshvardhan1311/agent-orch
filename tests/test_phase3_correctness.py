@@ -11,8 +11,6 @@ import tempfile
 import unittest
 from unittest import mock
 
-import httpx
-
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -33,10 +31,48 @@ def _git(cwd: Path, *args: str) -> str:
 
 
 async def _asgi(app, method: str, path: str, body: dict | None = None, headers: dict | None = None) -> tuple[int, dict]:
-    hdrs = {"Origin": "http://127.0.0.1:7860", **(headers or {})}
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:7860") as client:
-        resp = await client.request(method, path, json=body, headers=hdrs)
-        return resp.status_code, resp.json()
+    raw_body = json.dumps(body).encode("utf-8") if body is not None else b""
+    hdrs: list[tuple[bytes, bytes]] = [(b"origin", b"http://127.0.0.1:7860")]
+    if body is not None:
+        hdrs.append((b"content-type", b"application/json"))
+    for k, v in (headers or {}).items():
+        hdrs.append((k.lower().encode("ascii"), v.encode("ascii")))
+    raw_p, qs = path.split("?", 1) if "?" in path else (path, "")
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": raw_p,
+        "raw_path": raw_p.encode("ascii"),
+        "query_string": qs.encode("ascii"),
+        "headers": hdrs,
+        "client": ("127.0.0.1", 12345),
+        "server": ("127.0.0.1", 7860),
+    }
+    sent = False
+
+    async def receive():
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": raw_body, "more_body": False}
+        return {"type": "http.disconnect"}
+
+    status = None
+    chunks = []
+
+    async def send(msg):
+        nonlocal status
+        if msg["type"] == "http.response.start":
+            status = msg["status"]
+        elif msg["type"] == "http.response.body":
+            chunks.append(msg.get("body", b""))
+
+    await app(scope, receive, send)
+    raw = b"".join(chunks).decode("utf-8", "replace")
+    return status, json.loads(raw) if raw else {}
 
 
 class Phase3CorrectnessTests(unittest.TestCase):

@@ -1,0 +1,51 @@
+exit=0
+============================= test session starts =============================
+platform win32 -- Python 3.12.10, pytest-9.2.0, pluggy-1.7.0 -- C:\Users\harsh\AppData\Local\Temp\orch_fresh_venv_lp2blc8_\venv\Scripts\python.exe
+cachedir: .pytest_cache
+rootdir: C:\Users\harsh\agent-orch
+configfile: pyproject.toml
+plugins: anyio-4.16.0
+collecting ... collected 39 items
+
+tests/test_app_contracts.py::AgentOrchContractTests::test_antigravity_link_fallback_on_missing_env PASSED [  2%]
+tests/test_app_contracts.py::AgentOrchContractTests::test_origin_and_secret_safety PASSED [  5%]
+tests/test_app_contracts.py::AgentOrchContractTests::test_race_compare_and_confirmed_apply PASSED [  7%]
+tests/test_app_contracts.py::AgentOrchContractTests::test_split_auto_flow_single_agent_retry_and_persistence PASSED [ 10%]
+tests/test_app_contracts.py::AgentOrchContractTests::test_trivial_and_ambiguous_inputs PASSED [ 12%]
+tests/test_e2e_orch.py::AgentOrchE2ETests::test_01_split_happy_path_through_brain_final PASSED [ 15%]
+tests/test_e2e_orch.py::AgentOrchE2ETests::test_02_split_overlapping_edits_conflict_resolve_verify_final PASSED [ 17%]
+tests/test_e2e_orch.py::AgentOrchE2ETests::test_03_race_three_candidates_pick_winner_brain_review_final PASSED [ 20%]
+tests/test_e2e_orch.py::AgentOrchE2ETests::test_04_remove_running_agent_kills_cleans_worktree_unassigns_and_undo PASSED [ 23%]
+tests/test_e2e_orch.py::AgentOrchE2ETests::test_05_project_directory_init_git_context_attach_at_and_drop PASSED [ 25%]
+tests/test_e2e_orch.py::AgentOrchE2ETests::test_06_security_traversal_symlink_escape_and_secret_rejection PASSED [ 28%]
+tests/test_e2e_orch.py::AgentOrchE2ETests::test_07_page_refresh_mid_run_restores_state PASSED [ 30%]
+tests/test_e2e_orch.py::AgentOrchE2ETests::test_08_brain_link_fallback_handoff_failure_and_resend PASSED [ 33%]
+tests/test_e2e_orch.py::AgentOrchE2ETests::test_09_overlap_fixes_rename_scope_auto_retry_and_ask_brain PASSED [ 35%]
+tests/test_phase1_safety.py::Phase1SafetyTests::test_1a_redaction_every_pattern_every_sink PASSED [ 38%]
+tests/test_phase1_safety.py::Phase1SafetyTests::test_1b_verify_cmd_allowlist_and_metachar_rejection PASSED [ 41%]
+tests/test_phase1_safety.py::Phase1SafetyTests::test_1c_apply_gates_dirty_overwrite_backup_and_line_endings PASSED [ 43%]
+tests/test_phase1_safety.py::Phase1SafetyTests::test_1d_pid_registry_stale_kill_and_job_object PASSED [ 46%]
+tests/test_phase1_safety.py::Phase1SafetyTests::test_1e_instance_lock_blocks_second_server_and_worktree_cleanup PASSED [ 48%]
+tests/test_phase1_safety.py::Phase1SafetyTests::test_1f_restricted_opencode_env PASSED [ 51%]
+tests/test_phase2_brain.py::Phase2BrainTests::test_handoff_only_link_and_message PASSED [ 53%]
+tests/test_phase2_brain.py::Phase2BrainTests::test_non_fake_review_calls_model_and_never_uses_deterministic_fallback PASSED [ 56%]
+tests/test_phase2_brain.py::Phase2BrainTests::test_race_use_this_one_included_in_brain_report PASSED [ 58%]
+tests/test_phase2_brain.py::Phase2BrainTests::test_strict_retry_agent_ignores_unknown_and_labels_engine PASSED [ 61%]
+tests/test_phase3_correctness.py::Phase3CorrectnessTests::test_3a_three_agent_split_conflict_never_silently_merged_and_manual_resolve PASSED [ 64%]
+tests/test_phase3_correctness.py::Phase3CorrectnessTests::test_3b_failed_integrated_verify_marks_staged_unverified PASSED [ 66%]
+tests/test_phase3_correctness.py::Phase3CorrectnessTests::test_3c_race_persists_large_file_beyond_256kb_ram_and_enforces_cap PASSED [ 69%]
+tests/test_phase3_correctness.py::Phase3CorrectnessTests::test_3d_sse_overflow_emits_resync_without_dropping_silently PASSED [ 71%]
+tests/test_phase3_correctness.py::Phase3CorrectnessTests::test_3e_limits_config_and_manual_plus_mcp_retry_caps PASSED [ 74%]
+tests/test_phase3_correctness.py::Phase3CorrectnessTests::test_3f_second_tab_rejected_while_run_active PASSED [ 76%]
+tests/test_phase3_correctness.py::Phase3CorrectnessTests::test_3h_context_paths_and_snippets_passed_to_live_worker_prompt PASSED [ 79%]
+tests/test_phase3_correctness.py::Phase3CorrectnessTests::test_3i_cleanup_helpers_remove_tmp_race_attachments_and_compare_split_deleted PASSED [ 82%]
+tests/test_ui_clicks.py::UIClickTests::test_interactive_ui_flows PASSED  [ 84%]
+tests/test_unit_core.py::CoreUnitTests::test_model_config_list_resolve_and_tiers PASSED [ 87%]
+tests/test_unit_core.py::CoreUnitTests::test_plan_engine_waves_and_cycles PASSED [ 89%]
+tests/test_unit_core.py::CoreUnitTests::test_runner_baseline_delta_scoped_diff_and_oos PASSED [ 92%]
+tests/test_unit_core.py::CoreUnitTests::test_runner_kill_proc_terminates_tree PASSED [ 94%]
+tests/test_unit_core.py::CoreUnitTests::test_sandbox_git_dirty_snapshot_and_copy_fallback PASSED [ 97%]
+tests/test_unit_core.py::CoreUnitTests::test_server_mcp_tool_schemas_and_defaults PASSED [100%]
+
+======================= 39 passed in 120.16s (0:02:00) ========================
+
