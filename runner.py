@@ -13,6 +13,9 @@ from typing import Callable
 
 import yaml
 
+import redact
+import safety
+
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\x1b\][^\x07]*\x07")
 SKIP_DIRS = (".agent-orch", ".orch", ".venv", "__pycache__", "node_modules", ".pytest_cache", "dist")
 _GIT_EXCLUDES = [
@@ -209,24 +212,11 @@ def _collect_git(cwd: Path, target_files: list[str] | None, max_diff: int, basel
             diff = (diff + ("\n" if diff else "") + new_diff)[:max_diff]
     if new_files and not stat:
         stat = "\n".join(f" {f} | new file" for f in new_files[:20])
-    return changed, oos, stat, diff
+    return changed, oos, redact.redact_secrets(stat), redact.redact_secrets(diff)[:max_diff]
 
 
 def _kill_proc(proc: subprocess.Popen) -> None:
-    if os.name == "nt":
-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
-    else:
-        proc.kill()
-    try:
-        proc.wait(timeout=3)
-    except subprocess.TimeoutExpired:
-        pass
-    for stream in (proc.stdout, proc.stderr):
-        try:
-            if stream and not stream.closed:
-                stream.close()
-        except (OSError, ValueError):
-            pass
+    safety.kill_proc_tree(proc)
 
 
 def run_prompt(prompt: str, cwd: str, model: str, timeout: int = 90) -> str:
@@ -259,19 +249,31 @@ def run_prompt(prompt: str, cwd: str, model: str, timeout: int = 90) -> str:
     cmd = [binary, "run", "-m", model, "--archived"]
     if attach_url := str(cfg.get("attach_url") or "").strip():
         cmd.extend(["--server", attach_url])
-    proc = subprocess.run(
+    cwd_res = Path(cwd).resolve()
+    proc = subprocess.Popen(
         cmd,
-        cwd=str(Path(cwd).resolve()),
-        input=prompt,
-        capture_output=True,
+        cwd=str(cwd_res),
+        env=safety.restricted_opencode_env(cfg),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=timeout,
+        shell=False,
     )
-    if proc.returncode != 0 and not (proc.stdout or "").strip():
-        raise RuntimeError(_tail(strip_ansi(proc.stderr or "opencode run failed"), 10))
-    return proc.stdout or ""
+    safety.attach_to_job(proc)
+    safety.register_pid(cwd_res, proc, task_id=f"prompt_{uuid.uuid4().hex[:6]}")
+    try:
+        stdout, stderr = proc.communicate(input=prompt, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        safety.kill_proc_tree(proc)
+        raise RuntimeError(f"opencode run timed out after {timeout}s")
+    finally:
+        safety.unregister_pid(cwd_res, proc.pid)
+    if proc.returncode != 0 and not (stdout or "").strip():
+        raise RuntimeError(redact.redact_secrets(_tail(strip_ansi(stderr or "opencode run failed"), 10)))
+    return stdout or ""
 
 
 def _run_fake_worker(
@@ -292,11 +294,12 @@ def _run_fake_worker(
     ]
     with log_path.open("w", encoding="utf-8", buffering=1) as logf:
         def emit(msg: str) -> None:
-            logf.write(msg)
+            safe = redact.redact_secrets(msg)
+            logf.write(safe)
             logf.flush()
             if log_callback:
                 try:
-                    log_callback(msg)
+                    log_callback(safe)
                 except Exception:
                     pass
 
@@ -361,6 +364,10 @@ def run_worker(
     log_root: str | Path | None = None,
 ) -> dict:
     """Run an OpenCode CLI worker in cwd, capture scoped git diff, and run verify_cmd."""
+    ctx = safety.get_worker_context()
+    approved_verify_cmds = ctx.get("approved_verify_cmds")
+    run_id = ctx.get("run_id") or ""
+    agent_id = ctx.get("agent_id") or ""
     cfg = load_config()
     task_id = task_id or uuid.uuid4().hex[:8]
     cwd_path = Path(cwd).resolve()
@@ -381,10 +388,10 @@ def run_worker(
             "duration_sec": round(time.monotonic() - start, 2),
             "files_changed": changed or [],
             "out_of_scope_files": oos or [],
-            "diff_stat": stat,
-            "diff_preview": diff,
+            "diff_stat": redact.redact_secrets(stat),
+            "diff_preview": redact.redact_secrets(diff),
             "verify_exit_code": v_code,
-            "verify_error_tail": v_err,
+            "verify_error_tail": redact.redact_secrets(v_err),
             "log_path": log_file,
         }
 
@@ -417,7 +424,7 @@ def run_worker(
             def pump(stream, prefix=""):
                 try:
                     for line in stream:
-                        clean = strip_ansi(prefix + line)
+                        clean = redact.redact_secrets(strip_ansi(prefix + line))
                         with lock:
                             logf.write(clean)
                             logf.flush()
@@ -429,7 +436,20 @@ def run_worker(
                 except (OSError, ValueError):
                     pass
 
-            proc = subprocess.Popen(cmd, cwd=cwd_path, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+            proc = subprocess.Popen(
+                cmd,
+                cwd=cwd_path,
+                env=safety.restricted_opencode_env(cfg),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                shell=False,
+            )
+            safety.attach_to_job(proc)
+            safety.register_pid(log_base, proc, task_id=task_id, agent_id=agent_id, run_id=run_id)
             if proc.stdin:
                 proc.stdin.write(_build_prompt(task_spec, target_files))
                 proc.stdin.close()
@@ -442,45 +462,52 @@ def run_worker(
 
             deadline = time.monotonic() + timeout
             status = "fail"
-            while True:
-                rc = proc.poll()
-                if rc is not None:
-                    status = "pass" if rc == 0 else "fail"
-                    break
-                if cancel_event and cancel_event.is_set():
-                    status = "stopped"
-                    _kill_proc(proc)
-                    with lock:
-                        logf.write("\nSTOPPED BY USER\n")
-                        logf.flush()
-                    if log_callback:
-                        log_callback("\nSTOPPED BY USER\n")
-                    break
-                if time.monotonic() >= deadline:
-                    status = "timeout"
-                    _kill_proc(proc)
-                    with lock:
-                        logf.write("\nTIMEOUT\n")
-                        logf.flush()
-                    if log_callback:
-                        log_callback("\nTIMEOUT\n")
-                    break
-                time.sleep(0.2)
+            try:
+                while True:
+                    rc = proc.poll()
+                    if rc is not None:
+                        status = "pass" if rc == 0 else "fail"
+                        break
+                    if cancel_event and cancel_event.is_set():
+                        status = "stopped"
+                        _kill_proc(proc)
+                        with lock:
+                            logf.write("\nSTOPPED BY USER\n")
+                            logf.flush()
+                        if log_callback:
+                            log_callback("\nSTOPPED BY USER\n")
+                        break
+                    if time.monotonic() >= deadline:
+                        status = "timeout"
+                        _kill_proc(proc)
+                        with lock:
+                            logf.write("\nTIMEOUT\n")
+                            logf.flush()
+                        if log_callback:
+                            log_callback("\nTIMEOUT\n")
+                        break
+                    time.sleep(0.2)
+            finally:
+                safety.unregister_pid(log_base, proc.pid)
             for t in threads:
                 t.join(timeout=2)
 
     changed, oos, stat, diff = _collect_git(cwd_path, target_files, int(cfg.get("max_diff_chars", 5000)), baseline=baseline)
     v_code, v_err = None, ""
     if not skip_verify and status == "pass" and verify_cmd.strip():
-        try:
-            v_proc = subprocess.run(verify_cmd, cwd=cwd_path, shell=True, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
-            v_code = v_proc.returncode
-            if v_code != 0:
-                status, v_err = "fail", _tail(strip_ansi(f"{v_proc.stdout}\n{v_proc.stderr}".strip()), 40)
-        except subprocess.TimeoutExpired as exc:
-            status, v_code = "fail", -1
-            out = [x.decode("utf-8", "replace") if isinstance(x, bytes) else (x or "") for x in (exc.stdout, exc.stderr)]
-            v_err = _tail("Verify timed out (60s)\n" + strip_ansi("\n".join(out)), 40)
+        v_code, v_out = safety.run_safe_verify(
+            verify_cmd,
+            cwd_path,
+            approved_cmds=approved_verify_cmds,
+            extra_allowlist=cfg.get("verify_allowlist"),
+            timeout=60,
+            env=safety.restricted_verify_env(cfg),
+            log_root=log_base,
+            agent_id=agent_id,
+            run_id=run_id,
+        )
+        if v_code != 0:
+            status, v_err = "fail", _tail(strip_ansi(v_out), 40)
     return receipt(status, changed, oos, stat, diff, v_code, v_err, str(log_path))
 
 
@@ -490,4 +517,4 @@ def read_task_log(cwd: str, task_id: str, tail_lines: int = 80) -> str:
     if not log_path.is_file():
         return f"Log not found: {log_path}"
     raw = log_path.read_text(encoding="utf-8", errors="replace")
-    return _tail(strip_ansi(raw), tail_lines)
+    return redact.redact_secrets(_tail(strip_ansi(raw), tail_lines))

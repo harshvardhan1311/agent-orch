@@ -1,19 +1,21 @@
 """Comparator, Split branch integrator, conflict resolver, Race ranker, and comp_report builder."""
 
 import difflib
+import hashlib
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 
+import redact
 import runner
+import safety
 import sandbox
-
-_SECRET_RE = re.compile(r"(AIza[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z_-]{16,}|nvapi-[0-9A-Za-z_-]{16,}|Bearer\s+[0-9A-Za-z._-]+)")
 
 
 def _redact(text: str) -> str:
-    return _SECRET_RE.sub("[REDACTED]", text or "")
+    return redact.redact_secrets(text)
 
 
 def _paths_overlap(a: str, b: str) -> bool:
@@ -115,10 +117,32 @@ def _merge_3way_text(base_txt: str, a_txt: str, b_txt: str, label_a: str, label_
     return True, "".join(combined)
 
 
-def apply_files(cwd: Path, staged: list[dict]) -> list[str]:
-    """Write confirmed staged file contents (and deletions) into target workspace cwd safely."""
+def _preserve_line_endings(content: str, ref_bytes: bytes | None) -> bytes:
+    """Encode content preserving CRLF if ref_bytes used CRLF exclusively, otherwise LF."""
+    raw = content.encode("utf-8")
+    if ref_bytes is None:
+        return raw
+    has_crlf = b"\r\n" in ref_bytes
+    without_crlf = ref_bytes.replace(b"\r\n", b"")
+    has_lf_only = b"\n" in without_crlf
+    if has_crlf and not has_lf_only:
+        return raw.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+    return raw.replace(b"\r\n", b"\n")
+
+
+def detect_apply_conflicts(
+    cwd: Path,
+    staged: list[dict],
+    *,
+    base_commit: str = "",
+    repo_root: Path | None = None,
+    base_manifest: dict[str, bytes] | None = None,
+    base_hashes: dict[str, str | None] | None = None,
+) -> list[dict]:
+    """Identify staged targets whose working-tree contents changed since the run baseline snapshot."""
     root = cwd.resolve()
-    applied: list[str] = []
+    has_baseline = bool((repo_root and base_commit) or (base_manifest is not None and len(base_manifest) > 0) or (base_hashes is not None and len(base_hashes) > 0))
+    conflicts: list[dict] = []
     for item in staged:
         rel = Path(str(item.get("path") or "")).as_posix().lstrip("/")
         if not rel or rel.startswith(".."):
@@ -126,13 +150,89 @@ def apply_files(cwd: Path, staged: list[dict]) -> list[str]:
         dest = (root / rel).resolve()
         if not dest.is_relative_to(root):
             continue
+        disk_exists = dest.is_file()
+        disk_bytes = dest.read_bytes() if disk_exists else b""
+        disk_hash = hashlib.sha256(disk_bytes).hexdigest() if disk_exists else None
+
+        if base_hashes:
+            b_hash = base_hashes.get(rel)
+            changed = disk_hash != b_hash
+        elif repo_root and base_commit:
+            rel_sub = root.relative_to(repo_root) if root != repo_root and root.is_relative_to(repo_root) else Path()
+            git_rel = (rel_sub / rel).as_posix() if str(rel_sub) != "." else rel
+            b_exists, b_bytes = sandbox.git_blob_bytes(repo_root, base_commit, git_rel)
+            if os.name == "nt":
+                changed = (disk_exists != b_exists) or (disk_bytes.replace(b"\r\n", b"\n") != b_bytes.replace(b"\r\n", b"\n"))
+            else:
+                changed = (disk_exists != b_exists) or (disk_bytes != b_bytes)
+        elif base_manifest is not None:
+            b_exists = rel in base_manifest
+            b_bytes = base_manifest.get(rel, b"")
+            changed = (disk_exists != b_exists) or (disk_bytes != b_bytes)
+        else:
+            # No run snapshot recorded; only flag if destination already exists on disk
+            changed = disk_exists and not has_baseline
+
+        if changed:
+            conflicts.append({
+                "path": rel,
+                "disk_exists": disk_exists,
+                "reason": "Modified in working tree since run snapshot" if disk_exists else "Deleted in working tree since run snapshot",
+            })
+    return conflicts
+
+
+def apply_files(
+    cwd: Path,
+    staged: list[dict],
+    *,
+    backup_dir: Path | None = None,
+    overwrite_files: set[str] | list[str] | None = None,
+    base_commit: str = "",
+    repo_root: Path | None = None,
+    base_manifest: dict[str, bytes] | None = None,
+    base_hashes: dict[str, str | None] | None = None,
+) -> list[str]:
+    """Write confirmed staged file contents into cwd, backing up originals and preserving line endings."""
+    root = cwd.resolve()
+    applied: list[str] = []
+    allowed_overwrites = {Path(str(x)).as_posix().lstrip("/") for x in (overwrite_files or [])}
+    for item in staged:
+        rel = Path(str(item.get("path") or "")).as_posix().lstrip("/")
+        if not rel or rel.startswith(".."):
+            continue
+        dest = (root / rel).resolve()
+        if not dest.is_relative_to(root):
+            continue
+
+        existing_bytes: bytes | None = None
+        if dest.is_file():
+            existing_bytes = dest.read_bytes()
+            if backup_dir is not None:
+                bak = (backup_dir / rel).resolve()
+                if bak.is_relative_to(backup_dir.resolve()):
+                    bak.parent.mkdir(parents=True, exist_ok=True)
+                    bak.write_bytes(existing_bytes)
+
         if item.get("deleted"):
             if dest.is_file():
                 dest.unlink()
             applied.append(rel)
             continue
+
+        ref_bytes = existing_bytes
+        if ref_bytes is None and repo_root and base_commit:
+            rel_sub = root.relative_to(repo_root) if root != repo_root and root.is_relative_to(repo_root) else Path()
+            git_rel = (rel_sub / rel).as_posix() if str(rel_sub) != "." else rel
+            ok_b, b_data = sandbox.git_blob_bytes(repo_root, base_commit, git_rel)
+            if ok_b:
+                ref_bytes = b_data
+        elif ref_bytes is None and base_manifest and rel in base_manifest:
+            ref_bytes = base_manifest[rel]
+
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(str(item.get("content") or ""), encoding="utf-8")
+        out_bytes = _preserve_line_endings(str(item.get("content") or ""), ref_bytes)
+        dest.write_bytes(out_bytes)
         applied.append(rel)
     return applied
 
@@ -157,34 +257,39 @@ def _agent_feedback(agent: dict, conflicts_for_agent: list[str] | None = None) -
     return " | ".join(reasons)
 
 
-def _run_verify_commands(work_dir: Path, verify_cmds: list[str]) -> tuple[bool, int, str]:
-    cmds = [c.strip() for c in verify_cmds if c and c.strip()]
-    seen: list[str] = []
-    for c in cmds:
-        if c not in seen:
-            seen.append(c)
-    if not seen:
+def _run_verify_commands(
+    work_dir: Path,
+    verify_cmds: list[str],
+    approved_cmds: list[str] | set[str] | None = None,
+    log_root: Path | None = None,
+    run_id: str = "",
+) -> tuple[bool, int, str]:
+    cmds: list[str] = []
+    for raw in verify_cmds:
+        for single in safety.split_verify_lines(raw):
+            if single not in cmds:
+                cmds.append(single)
+    if not cmds:
         return True, 0, "No verify command configured."
+    cfg = runner.load_config()
+    extra_allow = cfg.get("verify_allowlist")
+    child_env = safety.restricted_verify_env(cfg)
     logs: list[str] = []
-    for cmd in seen:
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=work_dir,
-                shell=True,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=60,
-            )
-            out = runner.strip_ansi(f"{proc.stdout}\n{proc.stderr}".strip())
-            logs.append(f"$ {cmd} (exit={proc.returncode})\n{out or 'OK'}")
-            if proc.returncode != 0:
-                return False, proc.returncode, "\n\n".join(logs)
-        except subprocess.TimeoutExpired:
-            logs.append(f"$ {cmd} (timeout 60s)")
-            return False, -1, "\n\n".join(logs)
+    for cmd in cmds:
+        v_code, v_out = safety.run_safe_verify(
+            cmd,
+            work_dir,
+            approved_cmds=approved_cmds,
+            extra_allowlist=extra_allow,
+            timeout=60,
+            env=child_env,
+            log_root=log_root,
+            agent_id="integration",
+            run_id=run_id,
+        )
+        logs.append(f"$ {cmd} (exit={v_code})\n{v_out or 'OK'}")
+        if v_code != 0:
+            return False, v_code, "\n\n".join(logs)
     return True, 0, "\n\n".join(logs)
 
 
@@ -195,6 +300,7 @@ def integrate_split(
     base_commit: str = "",
     repo_root: Path | None = None,
     base_manifest: dict[str, bytes] | None = None,
+    approved_verify_cmds: list[str] | set[str] | None = None,
 ) -> dict:
     """Merge passing Split-mode agent branches/patches into one integration sandbox and verify."""
     ws = Path(cwd).resolve()
@@ -350,7 +456,9 @@ def integrate_split(
                 verify_logs.append(f"[Integration Verify] Skipped until {len(conflicts)} merge conflict(s) are resolved.")
             else:
                 v_cmds = [a.get("verify_cmd") or "" for a in passing]
-                int_verify_ok, int_verify_code, int_vlog = _run_verify_commands(int_sb.agent_cwd, v_cmds)
+                int_verify_ok, int_verify_code, int_vlog = _run_verify_commands(
+                    int_sb.agent_cwd, v_cmds, approved_cmds=approved_verify_cmds, log_root=ws, run_id=run_id
+                )
                 verify_logs.append(f"[Integration Verify]\n{int_vlog}")
         finally:
             int_sb.cleanup(delete_branch=True)
@@ -432,9 +540,9 @@ def _build_split_result(
     else:
         summary = f"{len(failing)} failing agent(s); inspect verdict or retry."
 
-    combined_diff = integrated_diff or "\n\n".join(diff_chunks)
+    combined_diff = _redact(integrated_diff or "\n\n".join(diff_chunks))
     collisions_map = {c["path"]: [c["agent_a_name"], c["agent_b_name"]] for c in unresolved}
-    return {
+    return redact.redact_obj({
         "mode": "split",
         "overall": overall,
         "summary": summary,
@@ -447,8 +555,7 @@ def _build_split_result(
         "integrated_verify_passed": int_verify_ok,
         "integrated_verify_code": int_verify_code,
         "verify_log": "\n\n".join(verify_logs),
-        "staged_files": staged,
-    }
+    }) | {"staged_files": staged}
 
 
 def resolve_and_reverify_split(
@@ -461,6 +568,7 @@ def resolve_and_reverify_split(
     resolved_content: str,
     base_commit: str = "",
     repo_root: Path | None = None,
+    approved_verify_cmds: list[str] | set[str] | None = None,
 ) -> dict:
     """Apply a conflict resolution to staged integration files and re-run integrated verify once all resolve."""
     conflicts = [dict(c) for c in (comp_result.get("conflicts") or [])]
@@ -495,7 +603,9 @@ def resolve_and_reverify_split(
             metrics = sb.finalize(max_diff=24000)
             integrated_diff = metrics.get("diff_preview") or integrated_diff
             v_cmds = [a.get("verify_cmd") or "" for a in active if a.get("status") == "pass"]
-            int_verify_ok, int_verify_code, int_vlog = _run_verify_commands(sb.agent_cwd, v_cmds)
+            int_verify_ok, int_verify_code, int_vlog = _run_verify_commands(
+                sb.agent_cwd, v_cmds, approved_cmds=approved_verify_cmds, log_root=ws, run_id=run_id
+            )
             verify_logs.append(f"[Integration Verify after resolution]\n{int_vlog}")
         finally:
             sb.cleanup(delete_branch=True)
@@ -632,7 +742,7 @@ def compare_race(cwd: str, agents: list[dict], winner_id: str | None = None) -> 
         else "No race candidates ran."
     )
     failing = [{"agent_id": r["agent_id"], "name": r["name"], "reason": r["notes"]} for r in scored if not r["verify_passed"]]
-    return {
+    return redact.redact_obj({
         "mode": "race",
         "overall": overall,
         "summary": summary,
@@ -641,8 +751,7 @@ def compare_race(cwd: str, agents: list[dict], winner_id: str | None = None) -> 
         "failing_agents": failing,
         "diff": "\n\n".join(diff_chunks),
         "verify_log": "\n\n".join(verify_chunks),
-        "staged_files": staged,
-    }
+    }) | {"staged_files": staged}
 
 
 def build_comp_report(comp_result: dict, agents: list[dict], prompt: str, max_chars: int = 3200) -> dict:
@@ -701,4 +810,4 @@ def build_comp_report(comp_result: dict, agents: list[dict], prompt: str, max_ch
         "risks": [_redact(rk)[:160] for rk in risks[:8]],
         "diff_excerpt": diff_excerpt,
     }
-    return report
+    return redact.redact_obj(report)

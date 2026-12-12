@@ -21,6 +21,8 @@ import uvicorn
 import brain_adapter
 import fs_utils
 import model_config
+import redact
+import safety
 import session_store
 
 STATIC_DIR = Path(__file__).resolve().parent / "ui_static"
@@ -137,7 +139,7 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         try:
             return JSONResponse(st.submit_task(str(body.get("prompt") or ""), body.get("auto_approve")), status_code=202)
         except ValueError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=400)
 
     async def post_plan_approve(request: Request):
         body, err = await _json_body(request)
@@ -146,7 +148,7 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         try:
             return JSONResponse(st.approve_plan(rows=body.get("rows"), auto_approve=body.get("auto_approve")), status_code=202)
         except ValueError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=400)
 
     async def post_plan_fix_overlap(request: Request):
         body, err = await _json_body(request)
@@ -155,7 +157,23 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         try:
             return JSONResponse(st.fix_plan_overlap(str(body.get("kind") or ""), str(body.get("agent_a") or ""), str(body.get("agent_b") or "")))
         except ValueError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=400)
+
+    async def post_verify_approve(request: Request):
+        body, err = await _json_body(request)
+        if err:
+            return err
+        try:
+            return JSONResponse(st.approve_verify_command(str(body.get("command") or "")))
+        except ValueError as exc:
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=400)
+
+    async def post_agent_verify_cmd(request: Request):
+        body, err = await _json_body(request)
+        if err:
+            return err
+        a = st.set_agent_verify_cmd(request.path_params["agent_id"], str(body.get("verify_cmd") or ""))
+        return JSONResponse({"agent": a}) if a else JSONResponse({"error": "Agent busy or not found"}, status_code=409)
 
     async def post_agent_retry(request: Request):
         body, err = await _json_body(request)
@@ -164,7 +182,7 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         try:
             return JSONResponse(st.retry_agent(request.path_params["agent_id"], str(body.get("feedback") or "")), status_code=202)
         except ValueError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=400)
 
     async def post_agent_model(request: Request):
         body, err = await _json_body(request)
@@ -188,7 +206,7 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
             a = st.rename_agent(request.path_params["agent_id"], str(body.get("name") or ""))
             return JSONResponse({"agent": a}) if a else JSONResponse({"error": "Agent not found"}, status_code=404)
         except ValueError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=400)
 
     async def post_agent_scope(request: Request):
         body, err = await _json_body(request)
@@ -201,9 +219,9 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
             a = st.set_agent_scope(request.path_params["agent_id"], [str(x) for x in paths])
             return JSONResponse({"agent": a}) if a else JSONResponse({"error": "Agent not found"}, status_code=404)
         except PermissionError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=403)
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=403)
         except ValueError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=400)
 
     async def post_agent_add(request: Request):
         body, err = await _json_body(request)
@@ -218,7 +236,7 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         try:
             return JSONResponse(st.remove_agent(request.path_params["agent_id"]))
         except ValueError as exc:
-            msg = str(exc)
+            msg = redact.redact_secrets(str(exc))
             code = 404 if msg.startswith("Unknown agent") else 400
             return JSONResponse({"error": msg}, status_code=code)
 
@@ -230,7 +248,7 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         try:
             return JSONResponse(st.restore_agent(aid))
         except ValueError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=404)
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=404)
 
     async def get_agent_log(request: Request):
         if denied := _check_origin(request):
@@ -252,16 +270,29 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         try:
             return JSONResponse(st.resolve_conflict(str(body.get("path") or ""), str(body.get("choice") or "")))
         except ValueError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=400)
+
+    async def get_output_apply_preview(request: Request):
+        if denied := _check_origin(request):
+            return denied
+        return JSONResponse(st.get_apply_preview())
 
     async def post_output_apply(request: Request):
         body, err = await _json_body(request)
         if err:
             return err
         try:
-            return JSONResponse(st.apply_output(bool(body.get("confirmed"))))
+            return JSONResponse(
+                st.apply_output(
+                    bool(body.get("confirmed")),
+                    force_failed=bool(body.get("force_failed")),
+                    overwrite_files=list(body.get("overwrite_files") or []),
+                )
+            )
+        except session_store.ApplyBlockedError as exc:
+            return JSONResponse({"error": redact.redact_secrets(str(exc)), "code": exc.code, **exc.detail}, status_code=409)
         except ValueError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=400)
 
     async def post_output_save(request: Request):
         _, err = await _json_body(request)
@@ -316,7 +347,7 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         try:
             return JSONResponse(st.init_project_git(str(body.get("cwd") or st.cwd)))
         except (ValueError, RuntimeError) as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=400)
 
     async def post_project_remove_recent(request: Request):
         body, err = await _json_body(request)
@@ -342,9 +373,9 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         try:
             return JSONResponse(fs_utils.list_tree(st.cwd, rel_dir=rel_dir, query=q))
         except PermissionError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=403)
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=403)
         except FileNotFoundError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=404)
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=404)
 
     async def get_fs_read(request: Request):
         if denied := _check_origin(request):
@@ -365,9 +396,9 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
                 "content": brain_adapter.redact_secrets(raw),
             })
         except PermissionError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=403)
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=403)
         except FileNotFoundError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=404)
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=404)
 
     async def post_context_attach(request: Request):
         body, err = await _json_body(request)
@@ -379,11 +410,11 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         try:
             return JSONResponse(st.attach_context([str(p) for p in paths]))
         except PermissionError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=403)
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=403)
         except FileNotFoundError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=404)
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=404)
         except ValueError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=400)
 
     async def post_context_detach(request: Request):
         body, err = await _json_body(request)
@@ -421,6 +452,7 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         Route("/api/task", post_task, methods=["POST"]),
         Route("/api/plan/approve", post_plan_approve, methods=["POST"]),
         Route("/api/plan/fix-overlap", post_plan_fix_overlap, methods=["POST"]),
+        Route("/api/verify/approve", post_verify_approve, methods=["POST"]),
         Route("/api/agent/add", post_agent_add, methods=["POST"]),
         Route("/api/agents/{agent_id}", delete_agent, methods=["DELETE"]),
         Route("/api/agents/restore", post_agent_restore, methods=["POST"]),
@@ -430,9 +462,11 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         Route("/api/agent/{agent_id}/retry", post_agent_retry, methods=["POST"]),
         Route("/api/agent/{agent_id}/model", post_agent_model, methods=["POST"]),
         Route("/api/agent/{agent_id}/subtask", post_agent_subtask, methods=["POST"]),
+        Route("/api/agent/{agent_id}/verify-cmd", post_agent_verify_cmd, methods=["POST"]),
         Route("/api/agent/{agent_id}/log", get_agent_log, methods=["GET"]),
         Route("/api/comp/mode", post_comp_mode, methods=["POST"]),
         Route("/api/comp/resolve", post_comp_resolve, methods=["POST"]),
+        Route("/api/output/apply-preview", get_output_apply_preview, methods=["GET"]),
         Route("/api/output/apply", post_output_apply, methods=["POST"]),
         Route("/api/output/save", post_output_save, methods=["POST"]),
         Route("/api/stop", post_stop, methods=["POST"]),
@@ -480,10 +514,15 @@ def _open_app_window(url: str) -> None:
 
 
 def launch_ui(cwd: str = ".", port: int = 7860, open_window: bool = True) -> None:
+    target = Path(cwd).expanduser().resolve()
     actual_port = _find_free_port(port)
-    app = create_app(cwd)
-    if open_window:
-        t = threading.Timer(0.8, _open_app_window, args=[f"http://127.0.0.1:{actual_port}"])
-        t.daemon = True
-        t.start()
-    uvicorn.run(app, host="127.0.0.1", port=actual_port, log_level="warning")
+    safety.acquire_server_lock(target, port=actual_port)
+    try:
+        app = create_app(str(target))
+        if open_window:
+            t = threading.Timer(0.8, _open_app_window, args=[f"http://127.0.0.1:{actual_port}"])
+            t.daemon = True
+            t.start()
+        uvicorn.run(app, host="127.0.0.1", port=actual_port, log_level="warning")
+    finally:
+        safety.release_server_lock(target)

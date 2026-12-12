@@ -1669,6 +1669,36 @@ textarea,
   overflow: auto;
 }
 
+.plan-verify-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.plan-verify-cmd {
+  flex: 1 1 140px;
+  min-width: 0;
+  font-size: 11px;
+}
+
+.apply-warnings {
+  padding: 0 12px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.apply-force-row,
+.apply-overwrite-lbl {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--warn);
+}
+
 /* Toast layout handled above */
 
 @media (max-width: 1180px) {

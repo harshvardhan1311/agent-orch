@@ -39,12 +39,19 @@
     try { window.localStorage.setItem(key, val); } catch (_) {}
   }
 
+  function redactText(text) {
+    return String(text || '')
+      .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED PRIVATE KEY]')
+      .replace(/(AIza[0-9A-Za-z_-]{20,}|sk-(?:proj-|ant-|live-|test-)?[0-9A-Za-z_-]{16,}|nvapi-[0-9A-Za-z_-]{16,}|Bearer\s+[0-9A-Za-z._~+/=-]+|(?:ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16})/g, '[REDACTED]')
+      .replace(/\b([A-Za-z0-9_]*(?:KEY|TOKEN|PASSWORD|PASSWD|SECRET))\s*([=:])\s*(?!\[REDACTED\])(?:(["'])([^"'\r\n]+)\3|([^\s"'`,;()\r\n]{3,}))/gi, '$1$2$3[REDACTED]$3');
+  }
+
   function toast(msg, opts) {
     const el = $('toast');
     const txt = $('toast-text');
     const undoBtn = $('toast-undo-btn');
     if (!el || !txt) return;
-    txt.textContent = String(msg || '');
+    txt.textContent = redactText(msg || '');
     if (undoBtn) {
       if (opts && typeof opts.onUndo === 'function') {
         undoBtn.hidden = false;
@@ -84,7 +91,7 @@
       const res = await fetch(url, init);
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data.error || `Request failed (${res.status})`);
+        throw Object.assign(new Error(redactText(data.error || `Request failed (${res.status})`)), { status: res.status, data });
       }
       return data;
     } finally {
@@ -97,7 +104,8 @@
   const getJson = (url) => apiJson('GET', url);
 
   function showError(msg, nextAction) {
-    toast(nextAction ? `${msg} — ${nextAction}` : msg, { duration: 4500 });
+    const safeMsg = redactText(msg);
+    toast(nextAction ? `${safeMsg} — ${nextAction}` : safeMsg, { duration: 4500 });
   }
 
   function formatBytes(bytes) {
@@ -901,6 +909,37 @@
           subEl.addEventListener('input', () => { row.subtask = subEl.textContent.trim(); });
           rowBox.appendChild(subEl);
 
+          // Editable verify_cmd + custom command approval state
+          const vRow = C.make('div', 'plan-verify-row');
+          vRow.appendChild(C.make('span', 'fs-meta', 'Verify:'));
+          const vEl = C.make('span', 'editable-box mono plan-verify-cmd', row.verify_cmd || '');
+          vEl.contentEditable = plan.approved ? 'false' : 'true';
+          vEl.setAttribute('role', 'textbox');
+          vEl.setAttribute('aria-label', `Plan row ${idx + 1} verify command`);
+          vEl.title = row.verify_cmd || 'Optional verification command';
+          vEl.addEventListener('input', () => { row.verify_cmd = vEl.textContent.trim(); });
+          vRow.appendChild(vEl);
+          if (row.verify_cmd && row.verify_needs_approval) {
+            const vWarn = C.make('span', 'pill is-oos', 'Custom command: needs your approval');
+            vWarn.title = row.verify_reason || row.verify_cmd;
+            vRow.appendChild(vWarn);
+            if (!plan.approved) {
+              const apvBtn = C.make('button', 'btn btn-xs btn-primary', 'Approve command');
+              apvBtn.type = 'button';
+              apvBtn.addEventListener('click', async () => {
+                try {
+                  app.state = await postJson('/api/verify/approve', { command: row.verify_cmd }, apvBtn);
+                  renderAll();
+                  toast(`Approved command for project`);
+                } catch (err) { showError(err.message); }
+              });
+              vRow.appendChild(apvBtn);
+            }
+          } else if (row.verify_cmd) {
+            vRow.appendChild(C.make('span', 'fs-meta', 'Allowed'));
+          }
+          rowBox.appendChild(vRow);
+
           planCard.appendChild(rowBox);
         });
 
@@ -915,10 +954,12 @@
         });
 
         const hasUnassigned = editedRows.some((r) => !r.agent_id);
+        const hasUnapprovedVerify = editedRows.some((r) => Boolean(r.verify_cmd && r.verify_needs_approval));
         const appBtn = C.make('button', 'btn btn-sm btn-primary', plan.approved ? 'Running' : 'Approve & run');
         appBtn.type = 'button';
         appBtn.disabled = !!plan.approved || hasUnassigned;
         if (hasUnassigned && !plan.approved) appBtn.title = 'Assign all Unassigned sections before running';
+        else if (hasUnapprovedVerify && !plan.approved) appBtn.title = 'Approve custom verify command(s) first';
         appBtn.addEventListener('click', async () => {
           try {
             const nextState = await postJson('/api/plan/approve', { rows: editedRows, auto_approve: st.auto_approve }, appBtn);
@@ -1523,17 +1564,56 @@
     }
   }
 
-  function openApplyModal() {
-    const files = (app.state && app.state.output && app.state.output.apply_files) || [];
+  async function openApplyModal() {
     const list = $('apply-file-list');
+    const warnBox = $('apply-warnings');
     C.clearEl(list);
-    files.forEach((f) => list.appendChild(C.make('li', '', f)));
+    if (warnBox) C.clearEl(warnBox);
+    app.applyPreview = { verify_failed: false, modified_files: [] };
+    try {
+      const prev = await getJson('/api/output/apply-preview');
+      app.applyPreview = prev || app.applyPreview;
+    } catch (_) {}
+
+    const prev = app.applyPreview || {};
+    if (warnBox && prev.verify_failed) {
+      const lbl = document.createElement('label');
+      lbl.className = 'apply-force-row';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.id = 'apply-force-failed-cb';
+      lbl.appendChild(cb);
+      lbl.appendChild(document.createTextNode(' Apply anyway (verification failed)'));
+      warnBox.appendChild(lbl);
+    }
+
+    const dirtyMap = {};
+    (prev.modified_files || []).forEach((m) => { dirtyMap[m.path] = m; });
+    const files = prev.apply_files || (app.state && app.state.output && app.state.output.apply_files) || [];
+    files.forEach((f) => {
+      const li = C.make('li', '');
+      li.appendChild(C.make('span', 'mono', f));
+      if (dirtyMap[f]) {
+        const lbl = document.createElement('label');
+        lbl.className = 'apply-overwrite-lbl';
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.className = 'apply-overwrite-cb';
+        cb.value = f;
+        lbl.appendChild(cb);
+        lbl.appendChild(document.createTextNode(' Overwrite (modified in workspace)'));
+        li.appendChild(lbl);
+      }
+      list.appendChild(li);
+    });
     $('apply-modal').hidden = false;
     $('apply-confirm-btn').focus();
   }
 
   function closeApplyModal() {
     $('apply-modal').hidden = true;
+    if ($('apply-warnings')) C.clearEl($('apply-warnings'));
+    if ($('apply-file-list')) C.clearEl($('apply-file-list'));
   }
 
   function toggleBrainDrawer(force) {
@@ -1917,13 +1997,23 @@
     $('apply-cancel-btn')?.addEventListener('click', closeApplyModal);
     $('apply-confirm-btn')?.addEventListener('click', async () => {
       try {
-        const res = await postJson('/api/output/apply', { confirmed: true }, $('apply-confirm-btn'));
+        const forceFailed = Boolean($('apply-force-failed-cb')?.checked);
+        const overwriteFiles = qa('.apply-overwrite-cb:checked').map((cb) => cb.value);
+        const res = await postJson(
+          '/api/output/apply',
+          { confirmed: true, force_failed: forceFailed, overwrite_files: overwriteFiles },
+          $('apply-confirm-btn'),
+        );
         app.state.output = res.output;
         closeApplyModal();
         renderOutput();
-        toast(`Applied ${(res.applied || []).length} file(s) to workspace`);
+        const bak = res.backup_dir ? ` (backup: ${res.backup_dir})` : '';
+        toast(`Applied ${(res.applied || []).length} file(s) to workspace${bak}`);
       } catch (err) {
-        showError(err.message, 'Verify target files and retry');
+        if (err && err.status === 409 && err.data && Array.isArray(err.data.modified_files)) {
+          await openApplyModal();
+        }
+        showError(err.message, 'Review confirmation options and retry');
       }
     });
 

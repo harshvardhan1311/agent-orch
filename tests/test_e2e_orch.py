@@ -69,14 +69,14 @@ async def _asgi(app, method: str, path: str, payload: dict | None = None, header
         return status, raw
 
 
-def _wait_until(store: session_store.SessionStore, pred, timeout: float = 12.0) -> dict:
+def _wait_until(store: session_store.SessionStore, pred, timeout: float = 30.0) -> dict:
     deadline = time.time() + timeout
     while time.time() < deadline:
         st = store.get_state()
         if pred(st):
             return st
         time.sleep(0.05)
-    return store.get_state()
+    raise AssertionError(f"Timed out after {timeout}s waiting for condition; state={store.get_state().get('run_state')}/{store.get_state().get('brain', {}).get('stage')}")
 
 
 class AgentOrchE2ETests(unittest.TestCase):
@@ -151,7 +151,11 @@ class AgentOrchE2ETests(unittest.TestCase):
                     },
                 ],
             }
-        asyncio.run(_asgi(app, "POST", "/api/plan/approve", {}))
+        st_pre, _ = asyncio.run(_asgi(app, "POST", "/api/plan/approve", {}))
+        self.assertEqual(st_pre, 400)  # Custom python -c verify_cmd needs approval first
+        asyncio.run(_asgi(app, "POST", "/api/verify/approve", {"command": "python -c \"import shared; assert shared.VAL == 202\""}))
+        st_apv, _ = asyncio.run(_asgi(app, "POST", "/api/plan/approve", {}))
+        self.assertEqual(st_apv, 202)
         st = _wait_until(store, lambda s: s["comp_result"] is not None and s["brain"]["stage"] == "Final")
         self.assertEqual(st["comp_result"]["overall"], "NEEDS ATTENTION")
         conflicts = st["comp_result"]["conflicts"]
@@ -440,7 +444,10 @@ class AgentOrchE2ETests(unittest.TestCase):
                     {"id": "agent-2", "title": "B", "role": "Impl", "agent_id": "agent-2", "model": "Auto", "subtask": "[FAKE_WRITE=shared.py:B_VAL = 2] B", "target_files": ["shared.py"], "verify_cmd": "python -c \"import shared; assert shared.B_VAL == 2\"", "depends_on": []},
                 ],
             }
-        asyncio.run(_asgi(app, "POST", "/api/plan/approve", {}))
+        asyncio.run(_asgi(app, "POST", "/api/verify/approve", {"command": "python -c \"import shared; assert shared.A_VAL == 1\""}))
+        asyncio.run(_asgi(app, "POST", "/api/verify/approve", {"command": "python -c \"import shared; assert shared.B_VAL == 2\""}))
+        c_apv9, _ = asyncio.run(_asgi(app, "POST", "/api/plan/approve", {}))
+        self.assertEqual(c_apv9, 202)
         _wait_until(store, lambda s: s["comp_result"] is not None and s["brain"]["stage"] == "Final")
         c_br, br_st = asyncio.run(_asgi(app, "POST", "/api/comp/resolve", {"path": "shared.py", "choice": "brain"}))
         self.assertEqual(c_br, 200)

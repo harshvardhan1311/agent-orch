@@ -11,26 +11,16 @@ import urllib.request
 
 import fs_utils
 import model_config
+import redact
 import runner
 
-_SECRET_RE = re.compile(r"(AIza[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z_-]{16,}|nvapi-[0-9A-Za-z_-]{16,}|Bearer\s+[0-9A-Za-z._-]+)")
 _TRIVIAL_WORDS = {
     "hi", "hii", "hello", "hey", "heya", "yo", "sup", "hola", "namaste",
     "thanks", "thank you", "thx", "ok", "okay", "cool", "nice", "test", "ping",
 }
 _VAGUE_VERBS = {"fix", "improve", "refactor", "build", "make", "update", "change", "add", "create", "check", "help"}
 LINK_TTL_SEC = 60.0
-
-
-def redact_secrets(text: str) -> str:
-    """Mask common token patterns before surfacing messages to UI state."""
-    if not text:
-        return ""
-    masked = _SECRET_RE.sub("[REDACTED]", text)
-    csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "")
-    if csrf and len(csrf) > 6:
-        masked = masked.replace(csrf, "[REDACTED]")
-    return masked
+redact_secrets = redact.redact_secrets
 
 
 def _windows_safe_verify(cmd: str, venv_py: str) -> str:
@@ -462,12 +452,12 @@ class AntigravityBrainAdapter(BrainAdapter):
 
         if os.environ.get("ORCH_FAKE") == "1":
             fake_link = os.environ.get("ORCH_FAKE_LINK", "")
-            if fake_link == "fail":
-                self._last_verified_ts = 0.0
-                return {"available": False, "mode": "standalone", "fallback": True, "mcp_seen": mcp_recent, "last_verified_ts": 0.0, "reason": "Simulated Antigravity link unreachable"}
             if fake_link == "ok":
                 self._last_verified_ts = time.time()
                 return {"available": True, "mode": "antigravity", "fallback": False, "mcp_seen": mcp_recent, "last_verified_ts": self._last_verified_ts, "reason": "Antigravity ConversationService handshake verified (fake)"}
+            if fake_link != "real":
+                self._last_verified_ts = 0.0
+                return {"available": False, "mode": "standalone", "fallback": True, "mcp_seen": mcp_recent, "last_verified_ts": 0.0, "reason": "Simulated Antigravity link unreachable" if fake_link == "fail" else "ORCH_FAKE standalone mode"}
 
         try:
             res = self._ls_call("ListConversations", {"pageSize": 1}, timeout=1.5)

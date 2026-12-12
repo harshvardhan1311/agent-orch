@@ -77,8 +77,12 @@ def ui(
     """Launch the local agent-orch web UI."""
     import ui_server
 
-    typer.echo(f"Launching agent-orch UI for {Path(cwd).resolve()}...")
-    ui_server.launch_ui(cwd=cwd, port=port, open_window=not no_open)
+    try:
+        typer.echo(f"Launching agent-orch UI for {Path(cwd).resolve()}...")
+        ui_server.launch_ui(cwd=cwd, port=port, open_window=not no_open)
+    except RuntimeError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1)
 
 
 @app.command(name="mcp-config")

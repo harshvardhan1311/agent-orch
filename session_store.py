@@ -1,6 +1,8 @@
 """Server-side session state, SSE event publisher, and Brain->Agents->comp->Brain orchestrator."""
 
 import asyncio
+import atexit
+import hashlib
 import json
 from pathlib import Path
 import threading
@@ -12,11 +14,23 @@ import comp_engine
 import fs_utils
 import model_config
 import plan_engine
+import redact
 import runner
+import safety
 import sandbox
 
 MAX_UI_LOG_LINES = 2000
 APP_ROOT = Path(__file__).resolve().parent
+_ATEXIT_REGISTERED = False
+
+
+class ApplyBlockedError(ValueError):
+    """Structured error raised when apply_output requires verification override or per-file overwrite."""
+
+    def __init__(self, code: str, message: str, detail: dict | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.detail = detail or {}
 
 
 def _now_iso() -> str:
@@ -99,6 +113,7 @@ class SessionStore:
     """Thread-safe workspace state store driving Brain -> Agents -> comp -> Brain -> Output + SSE."""
 
     def __init__(self, default_cwd: str = ".") -> None:
+        global _ATEXIT_REGISTERED
         self.cwd = Path(default_cwd).expanduser().resolve()
         self._lock = threading.RLock()
         self._listeners: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = set()
@@ -112,8 +127,21 @@ class SessionStore:
         self._run_base_commit = ""
         self._run_repo_root: Path | None = None
         self._run_base_manifest: dict[str, bytes] = {}
-        sandbox.cleanup_orphaned_worktrees(self.cwd)
+        self._owns_lock = False
+        if not _ATEXIT_REGISTERED:
+            atexit.register(safety.release_all_held_locks)
+            _ATEXIT_REGISTERED = True
+        if not safety.is_locked_by_other(self.cwd):
+            safety.acquire_server_lock(self.cwd)
+            self._owns_lock = True
+            safety.kill_stale_pids(self.cwd)
+            sandbox.cleanup_orphaned_worktrees(self.cwd, require_lock=True)
         self._state = self._load_or_init()
+
+    def close(self) -> None:
+        if self._owns_lock:
+            safety.release_server_lock(self.cwd)
+            self._owns_lock = False
 
     def _state_file(self) -> Path:
         return self.cwd / ".agent-orch" / "session.json"
@@ -132,6 +160,9 @@ class SessionStore:
             "auto_retry": False,
             "max_retries": 2,
             "retry_counts": {},
+            "approved_verify_cmds": [],
+            "run_base_commit": "",
+            "run_base_hashes": {},
             "brain": {
                 "adapter_pref": "auto",
                 "model": tiers.get("brain") or tiers.get("reasoning") or "google/gemini-3.6-flash",
@@ -202,11 +233,12 @@ class SessionStore:
         fp = self._state_file()
         fp.parent.mkdir(parents=True, exist_ok=True)
         tmp = fp.with_suffix(f".{uuid.uuid4().hex[:6]}.tmp")
-        tmp.write_text(json.dumps(self._state, indent=2), encoding="utf-8")
+        safe_state = redact.redact_obj(self._state)
+        tmp.write_text(json.dumps(safe_state, indent=2), encoding="utf-8")
         tmp.replace(fp)
 
     def _emit(self, event: str, payload: dict) -> None:
-        raw = json.dumps(payload)
+        raw = json.dumps(redact.redact_obj(payload))
         with self._lock:
             dead = []
             for loop, q in list(self._listeners):
@@ -395,7 +427,17 @@ class SessionStore:
             snap["projects"] = _discover_projects(self.cwd)
             snap["models"] = model_config.list_models(refresh=False)
             snap["undo_available"] = bool(self._undo_stack)
+            if snap["brain"].get("plan") and snap["brain"]["plan"].get("rows"):
+                self._annotate_plan_rows(snap["brain"]["plan"]["rows"], snap.get("approved_verify_cmds"))
             return snap
+
+    def _annotate_plan_rows(self, rows: list[dict], approved_cmds: list[str] | None = None) -> None:
+        cfg = runner.load_config()
+        extra = cfg.get("verify_allowlist")
+        for r in rows:
+            chk = safety.check_verify_command(str(r.get("verify_cmd") or ""), approved_cmds=approved_cmds, extra_allowlist=extra)
+            r["verify_needs_approval"] = bool(chk.get("needs_approval"))
+            r["verify_reason"] = chk.get("reason") or ""
 
     def _add_message(self, sender: str, text: str, kind: str = "text", extra: dict | None = None) -> dict:
         msg = {
@@ -420,10 +462,22 @@ class SessionStore:
         if not info["exists"] or not info["is_dir"] or not info["readable"]:
             raise ValueError(info.get("error") or "Selected workspace directory is invalid or unreadable")
         target = Path(info["path"])
+        other = safety.is_locked_by_other(target)
+        if other:
+            raise ValueError(
+                f"Another agent-orch server holds {target} (pid={other.get('pid')}, port={other.get('port')})"
+            )
         fs_utils.add_recent_project(APP_ROOT, str(target))
+        old_cwd = self.cwd
+        old_owned = self._owns_lock
         with self._lock:
+            safety.acquire_server_lock(target)
+            if old_owned and old_cwd != target:
+                safety.release_server_lock(old_cwd)
+            self._owns_lock = True
             self.cwd = target
-            sandbox.cleanup_orphaned_worktrees(self.cwd)
+            safety.kill_stale_pids(self.cwd)
+            sandbox.cleanup_orphaned_worktrees(self.cwd, require_lock=True)
             self._state = self._load_or_init()
             self._state["is_git_repo"] = info["is_git_repo"]
             self._active_adapter(allow_cached=False)
@@ -615,6 +669,48 @@ class SessionStore:
         self._emit("agent.update", {"agent": ag_snap})
         return ag_snap
 
+    def approve_verify_command(self, command: str) -> dict:
+        cmd = (command or "").strip()
+        if not cmd:
+            raise ValueError("Command cannot be empty")
+        with self._lock:
+            approved = list(self._state.get("approved_verify_cmds") or [])
+            if cmd not in approved:
+                approved.append(cmd)
+            self._state["approved_verify_cmds"] = approved
+            plan = self._state["brain"].get("plan")
+            if plan and plan.get("rows"):
+                self._annotate_plan_rows(plan["rows"], approved)
+                plan_snap = json.loads(json.dumps(plan))
+            else:
+                plan_snap = None
+            self._persist()
+        if plan_snap:
+            self._emit("plan.updated", {"plan": plan_snap})
+        return self.get_state()
+
+    def set_agent_verify_cmd(self, agent_id: str, verify_cmd: str) -> dict | None:
+        cmd = (verify_cmd or "").strip()
+        with self._lock:
+            a = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
+            if not a or a.get("status") == "running":
+                return None
+            a["verify_cmd"] = cmd
+            plan = self._state["brain"].get("plan")
+            plan_snap = None
+            if plan and plan.get("rows"):
+                for r in plan["rows"]:
+                    if r.get("agent_id") == agent_id:
+                        r["verify_cmd"] = cmd
+                self._annotate_plan_rows(plan["rows"], self._state.get("approved_verify_cmds"))
+                plan_snap = json.loads(json.dumps(plan))
+            self._persist()
+            ag_snap = _strip_transient_agent(a)
+        self._emit("agent.update", {"agent": ag_snap})
+        if plan_snap:
+            self._emit("plan.updated", {"plan": plan_snap})
+        return ag_snap
+
     def set_agent_scope(self, agent_id: str, target_files: list[str]) -> dict | None:
         validated: list[str] = []
         for raw_p in target_files:
@@ -801,7 +897,7 @@ class SessionStore:
                         tfiles.append(f)
                 ra["target_files"] = tfiles
                 if rb.get("verify_cmd") and rb["verify_cmd"] not in (ra.get("verify_cmd") or ""):
-                    ra["verify_cmd"] = f"{ra.get('verify_cmd')} && {rb['verify_cmd']}".strip(" &")
+                    ra["verify_cmd"] = f"{ra.get('verify_cmd')}\n{rb['verify_cmd']}".strip()
                 rows[:] = [r for r in rows if r is not rb]
                 for r in rows:
                     r["depends_on"] = [agent_a if d == agent_b else d for d in (r.get("depends_on") or []) if d != r.get("agent_id")]
@@ -857,7 +953,7 @@ class SessionStore:
             self._state["brain"]["review_status"] = "Planning..."
             self._state["brain"]["review_error"] = ""
             self._state["brain"]["choice_chips"] = []
-            self._state["brain"]["active_prompt"] = text
+            self._state["brain"]["active_prompt"] = redact.redact_secrets(text)
             adapter, _ = self._active_adapter(allow_cached=False)
             comp_mode = self._state["comp_mode"]
             agents_snap = json.loads(json.dumps(self._state["agents"]))
@@ -894,6 +990,7 @@ class SessionStore:
                     auto = False
                 else:
                     rows = res.get("rows") or []
+                    self._annotate_plan_rows(rows, self._state.get("approved_verify_cmds"))
                     self._state["brain"]["plan"] = {"rows": rows, "approved": False}
                     self._state["brain"]["stage"] = "Plan"
                     self._state["brain"]["review_status"] = "Plan ready"
@@ -920,10 +1017,27 @@ class SessionStore:
         with self._lock:
             if auto_approve is not None:
                 self._state["auto_approve"] = bool(auto_approve)
+            if rows:
+                plan_snap = json.loads(json.dumps(plan))
+                self._annotate_plan_rows(plan_snap["rows"], self._state.get("approved_verify_cmds"))
+                plan["rows"] = rows
+            else:
+                plan_snap = None
+            if plan_snap and self._state["brain"].get("plan"):
+                self._annotate_plan_rows(self._state["brain"]["plan"]["rows"], self._state.get("approved_verify_cmds"))
+                plan_snap = json.loads(json.dumps(self._state["brain"]["plan"]))
             plan = self._state["brain"].get("plan")
             if not plan or not plan.get("rows"):
                 raise ValueError("No proposed plan to approve")
             use_rows = rows if rows else plan["rows"]
+            cfg = runner.load_config()
+            extra_allow = cfg.get("verify_allowlist")
+            approved_cmds = list(self._state.get("approved_verify_cmds") or [])
+            for r in use_rows:
+                for single_cmd in safety.split_verify_lines(str(r.get("verify_cmd") or "")):
+                    vchk = safety.check_verify_command(single_cmd, approved_cmds=approved_cmds, extra_allowlist=extra_allow)
+                    if not vchk["ok"]:
+                        raise ValueError(vchk["reason"])
             plan["rows"] = use_rows
             plan["approved"] = True
             self._global_cancel.clear()
@@ -983,9 +1097,20 @@ class SessionStore:
         if snap:
             self._run_base_commit, self._run_repo_root = snap
             self._run_base_manifest = {}
+            disk_snap = sandbox._scan_dir_files(self.cwd)
+            hashes = {rel: hashlib.sha256(b).hexdigest() for rel, b in disk_snap.items()}
+            with self._lock:
+                self._state["run_base_commit"] = self._run_base_commit
+                self._state["run_base_hashes"] = hashes
+                self._persist()
         else:
             self._run_base_commit, self._run_repo_root = "", None
             self._run_base_manifest = sandbox._scan_dir_files(self.cwd)
+            hashes = {rel: hashlib.sha256(b).hexdigest() for rel, b in self._run_base_manifest.items()}
+            with self._lock:
+                self._state["run_base_commit"] = ""
+                self._state["run_base_hashes"] = hashes
+                self._persist()
 
         for ag in ag_snaps:
             self._emit("agent.update", {"agent": ag})
@@ -1015,6 +1140,7 @@ class SessionStore:
             tier_hint = "reasoning" if "reason" in str(a.get("role", "")).lower() else "fast"
             base_commit = self._run_base_commit
             repo_root = self._run_repo_root
+            approved_cmds = list(self._state.get("approved_verify_cmds") or [])
 
         sb = sandbox.Sandbox.create(self.cwd, run_id, agent_id, base_commit=base_commit, repo_root=repo_root)
         with self._lock:
@@ -1042,16 +1168,17 @@ class SessionStore:
         self._emit("agent.update", {"agent": ag_snap})
 
         def on_chunk(chunk: str) -> None:
+            safe_chunk = redact.redact_secrets(chunk)
             with self._lock:
                 agent_ref = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
                 if not agent_ref:
                     return
-                lines = chunk.splitlines() or [chunk]
+                lines = safe_chunk.splitlines() or [safe_chunk]
                 agent_ref["logs"].extend(lines)
                 agent_ref["log_count"] = int(agent_ref.get("log_count") or 0) + len(lines)
                 if len(agent_ref["logs"]) > MAX_UI_LOG_LINES:
                     agent_ref["logs"] = agent_ref["logs"][-MAX_UI_LOG_LINES:]
-            self._emit("agent.log", {"agent_id": agent_id, "chunk": chunk})
+            self._emit("agent.log", {"agent_id": agent_id, "chunk": safe_chunk})
 
         merged_cancel = threading.Event()
 
@@ -1064,18 +1191,19 @@ class SessionStore:
 
         threading.Thread(target=_watch_cancel, daemon=True).start()
 
-        receipt = runner.run_worker(
-            task_spec=spec,
-            cwd=str(sb.agent_cwd),
-            tier=tier_hint,
-            target_files=target_files,
-            verify_cmd=verify_cmd,
-            task_id=task_id,
-            model_override=eff_model,
-            log_callback=on_chunk,
-            cancel_event=merged_cancel,
-            log_root=self.cwd,
-        )
+        with safety.worker_context(approved_verify_cmds=approved_cmds, run_id=run_id, agent_id=agent_id):
+            receipt = runner.run_worker(
+                task_spec=spec,
+                cwd=str(sb.agent_cwd),
+                tier=tier_hint,
+                target_files=target_files,
+                verify_cmd=verify_cmd,
+                task_id=task_id,
+                model_override=eff_model,
+                log_callback=on_chunk,
+                cancel_event=merged_cancel,
+                log_root=self.cwd,
+            )
         merged_cancel.set()
 
         with self._lock:
@@ -1095,7 +1223,7 @@ class SessionStore:
 
         files_changed = sb_metrics.get("files_changed") or receipt.get("files_changed") or []
         oos_files = sb_metrics.get("out_of_scope_files") or receipt.get("out_of_scope_files") or []
-        diff_prev = sb_metrics.get("diff_preview") or receipt.get("diff_preview") or ""
+        diff_prev = redact.redact_secrets(sb_metrics.get("diff_preview") or receipt.get("diff_preview") or "")
         added_ln = sb_metrics.get("lines_added") or 0
         removed_ln = sb_metrics.get("lines_deleted") or 0
         self._agent_snapshots[agent_id] = sb_metrics.get("snapshots") or {}
@@ -1116,7 +1244,7 @@ class SessionStore:
                     "branch": sb_metrics.get("branch") or "",
                     "commit": sb_metrics.get("commit") or "",
                     "verify_exit_code": receipt.get("verify_exit_code"),
-                    "verify_error": receipt.get("verify_error_tail") or "",
+                    "verify_error": redact.redact_secrets(receipt.get("verify_error_tail") or ""),
                 })
                 self._persist()
                 ag_snap = _strip_transient_agent(a)
@@ -1187,6 +1315,7 @@ class SessionStore:
                 mode = self._state["comp_mode"]
                 run_id = self._state["run_id"]
                 prompt = self._state["brain"].get("active_prompt") or ""
+                approved_cmds = list(self._state.get("approved_verify_cmds") or [])
                 agents_snap = [
                     dict(json.loads(json.dumps(a)), snapshots=self._agent_snapshots.get(a["id"], {}))
                     for a in self._state["agents"]
@@ -1210,6 +1339,7 @@ class SessionStore:
                 base_commit=self._run_base_commit,
                 repo_root=self._run_repo_root,
                 base_manifest=self._run_base_manifest,
+                approved_verify_cmds=approved_cmds,
             )
 
         comp_report = comp_engine.build_comp_report(comp, agents_snap, prompt)
@@ -1366,6 +1496,7 @@ class SessionStore:
             resolved_txt,
             base_commit=self._run_base_commit,
             repo_root=self._run_repo_root,
+            approved_verify_cmds=self._state.get("approved_verify_cmds") or [],
         )
         comp_report = comp_engine.build_comp_report(updated_comp, agents_snap, prompt)
 
@@ -1449,7 +1580,50 @@ class SessionStore:
         self._emit_run_state()
         return self.get_state()
 
-    def apply_output(self, confirmed: bool) -> dict:
+    def _resolve_staged_locked(self) -> list[dict]:
+        comp = self._state.get("comp_result") or {}
+        staged = comp.get("staged_files") or []
+        if not staged and self._state["comp_mode"] == "race":
+            winner_id = comp.get("winner_id")
+            cand = next((c for c in comp.get("candidates") or [] if c["agent_id"] == winner_id), None)
+            if not cand:
+                raise ValueError("No winning Race candidate selected")
+            if cand.get("race_workdir") and Path(cand["race_workdir"]).is_dir():
+                staged = comp_engine.collect_staged_files(Path(cand["race_workdir"]), cand.get("files") or [])
+        return staged
+
+    def get_apply_preview(self) -> dict:
+        with self._lock:
+            comp = self._state.get("comp_result") or {}
+            staged = self._resolve_staged_locked() if comp else []
+            overall = comp.get("overall") or "Idle"
+            verify_failed = bool(comp) and (overall != "PASS" or (comp.get("mode") == "split" and comp.get("integrated_verify_passed") is False))
+            base_c = self._run_base_commit or self._state.get("run_base_commit") or ""
+            repo_r = self._run_repo_root or (sandbox.git_repo_root(self.cwd) if base_c else None)
+            b_manifest = self._run_base_manifest if (not base_c and self._run_base_manifest) else None
+            b_hashes = self._state.get("run_base_hashes") or None
+            dirty = comp_engine.detect_apply_conflicts(
+                self.cwd,
+                staged,
+                base_commit=base_c,
+                repo_root=repo_r,
+                base_manifest=b_manifest,
+                base_hashes=b_hashes,
+            ) if staged else []
+            return {
+                "overall": overall,
+                "verify_failed": verify_failed,
+                "modified_files": dirty,
+                "apply_files": [s.get("path") for s in staged if s.get("path")],
+                "run_id": self._state.get("run_id") or "",
+            }
+
+    def apply_output(
+        self,
+        confirmed: bool,
+        force_failed: bool = False,
+        overwrite_files: list[str] | None = None,
+    ) -> dict:
         if not confirmed:
             raise ValueError("Confirmation required before applying changes to workspace")
         with self._lock:
@@ -1457,30 +1631,70 @@ class SessionStore:
             unresolved = [c for c in (comp.get("conflicts") or []) if c.get("resolution") is None]
             if unresolved:
                 raise ValueError("Resolve all merge conflicts before applying changes")
-            staged = comp.get("staged_files") or []
-            if not staged and self._state["comp_mode"] == "race":
-                winner_id = comp.get("winner_id")
-                cand = next((c for c in comp.get("candidates") or [] if c["agent_id"] == winner_id), None)
-                if not cand:
-                    raise ValueError("No winning Race candidate selected")
-                if cand.get("race_workdir") and Path(cand["race_workdir"]).is_dir():
-                    staged = comp_engine.collect_staged_files(Path(cand["race_workdir"]), cand.get("files") or [])
+            staged = self._resolve_staged_locked()
             if not staged:
                 raise ValueError("No verified integrated changes available to apply")
-            applied = comp_engine.apply_files(self.cwd, staged)
+
+            overall = comp.get("overall") or "FAIL"
+            verify_failed = (overall != "PASS") or (comp.get("mode") == "split" and comp.get("integrated_verify_passed") is False)
+            base_c = self._run_base_commit or self._state.get("run_base_commit") or ""
+            repo_r = self._run_repo_root or (sandbox.git_repo_root(self.cwd) if base_c else None)
+            b_manifest = self._run_base_manifest if (not base_c and self._run_base_manifest) else None
+            b_hashes = self._state.get("run_base_hashes") or None
+            dirty = comp_engine.detect_apply_conflicts(
+                self.cwd,
+                staged,
+                base_commit=base_c,
+                repo_root=repo_r,
+                base_manifest=b_manifest,
+                base_hashes=b_hashes,
+            )
+
+            if verify_failed and not force_failed:
+                raise ApplyBlockedError(
+                    "verify_failed",
+                    f"Cannot apply while status is {overall}; tick 'Apply anyway (verification failed)' to override.",
+                    {"verify_failed": True, "overall": overall, "modified_files": dirty},
+                )
+
+            overwrite_set = {Path(str(p)).as_posix().lstrip("/") for p in (overwrite_files or [])}
+            unacked = [d for d in dirty if d["path"] not in overwrite_set]
+            if unacked:
+                names = ", ".join(d["path"] for d in unacked[:4])
+                raise ApplyBlockedError(
+                    "dirty_targets",
+                    f"Working tree file(s) changed since snapshot ({names}); confirm per-file Overwrite.",
+                    {"verify_failed": verify_failed, "overall": overall, "modified_files": unacked},
+                )
+
+            run_id = self._state.get("run_id") or uuid.uuid4().hex[:8]
+            bak_dir = self.cwd / ".orch" / "backup" / run_id
+            applied = comp_engine.apply_files(
+                self.cwd,
+                staged,
+                backup_dir=bak_dir,
+                overwrite_files=overwrite_set,
+                base_commit=base_c,
+                repo_root=repo_r,
+                base_manifest=b_manifest,
+                base_hashes=b_hashes,
+            )
+            bak_rel = f".orch/backup/{run_id}" if bak_dir.is_dir() else ""
             self._state["output"]["applied"] = True
+            self._state["output"]["backup_dir"] = bak_rel
             self._persist()
             out_snap = json.loads(json.dumps(self._state["output"]))
             run_state_snap = self._state["run_state"]
             stage_snap = self._state["brain"]["stage"]
 
-        self._add_message("system", f"Applied integrated changes to workspace ({len(applied)} file(s): {', '.join(applied[:6]) or 'verified'}).")
+        bak_note = f" (backup saved in {bak_rel})" if bak_rel else ""
+        self._add_message("system", f"Applied changes to workspace ({len(applied)} file(s): {', '.join(applied[:6]) or 'done'}){bak_note}.")
         self._emit("output.ready", {"output": out_snap, "run_state": run_state_snap, "brain_stage": stage_snap})
-        return {"applied": applied, "output": out_snap}
+        return {"applied": applied, "backup_dir": bak_rel, "output": out_snap}
 
     def save_output_file(self) -> dict:
         with self._lock:
-            text = self._state["output"].get("final_text") or self._state["output"].get("verdict") or "No output yet."
+            text = redact.redact_secrets(self._state["output"].get("final_text") or self._state["output"].get("verdict") or "No output yet.")
             out_dir = self.cwd / ".agent-orch" / "outputs"
             out_dir.mkdir(parents=True, exist_ok=True)
             fp = out_dir / f"output-{self._state['run_id']}.md"
@@ -1496,9 +1710,9 @@ class SessionStore:
             if tid:
                 lp = self.cwd / ".agent-orch" / "logs" / f"{tid}.log"
                 if lp.is_file():
-                    return runner.strip_ansi(lp.read_text(encoding="utf-8", errors="replace"))
+                    return redact.redact_secrets(runner.strip_ansi(lp.read_text(encoding="utf-8", errors="replace")))
                 if a.get("race_workdir"):
                     lp2 = Path(a["race_workdir"]) / ".agent-orch" / "logs" / f"{tid}.log"
                     if lp2.is_file():
-                        return runner.strip_ansi(lp2.read_text(encoding="utf-8", errors="replace"))
-            return "\n".join(a.get("logs") or [])
+                        return redact.redact_secrets(runner.strip_ansi(lp2.read_text(encoding="utf-8", errors="replace")))
+            return redact.redact_secrets("\n".join(a.get("logs") or []))

@@ -10,7 +10,9 @@ import tempfile
 import time
 import uuid
 
+import redact
 import runner
+import safety
 
 SKIP_COPY = {".git", ".orch", ".agent-orch", ".venv", "__pycache__", "node_modules", ".pytest_cache", "dist", "agent_orch.egg-info"}
 _EXCLUDE_PATHSPECS = [
@@ -295,8 +297,8 @@ class Sandbox:
                     "files_changed": changed,
                     "deleted_files": deleted,
                     "out_of_scope_files": oos,
-                    "diff_stat": stat_txt,
-                    "diff_preview": diff_full[:max_diff],
+                    "diff_stat": redact.redact_secrets(stat_txt),
+                    "diff_preview": redact.redact_secrets(diff_full)[:max_diff],
                     "lines_added": added_lines,
                     "lines_deleted": removed_lines,
                     "branch": self.branch,
@@ -335,7 +337,7 @@ class Sandbox:
             "deleted_files": deleted,
             "out_of_scope_files": oos,
             "diff_stat": "\n".join(f" {f}" for f in changed[:20]),
-            "diff_preview": diff_full[:max_diff],
+            "diff_preview": redact.redact_secrets(diff_full)[:max_diff],
             "lines_added": added_lines,
             "lines_deleted": removed_lines,
             "branch": "",
@@ -371,6 +373,24 @@ class Sandbox:
                     _git(git_bin, ["branch", "-D", self.branch], self.repo_root)
                 return
         _rmtree_win(self.worktree_root)
+
+
+def git_blob_bytes(repo_root: Path | None, commit: str, rel: str) -> tuple[bool, bytes]:
+    """Read raw file bytes from a git commit object (returns (exists, bytes))."""
+    if not repo_root or not commit:
+        return False, b""
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return False, b""
+    norm_rel = Path(rel).as_posix().removeprefix("./")
+    proc = subprocess.run(
+        [git_bin, "-c", "core.longpaths=true", "show", f"{commit}:{norm_rel}"],
+        cwd=repo_root,
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        return False, b""
+    return True, proc.stdout
 
 
 def count_diff_lines(diff_text: str) -> tuple[int, int]:
@@ -409,8 +429,12 @@ def cleanup_run(cwd: str | Path, run_id: str) -> None:
             _rmtree_win(work_root)
 
 
-def cleanup_orphaned_worktrees(cwd: str | Path) -> None:
+def cleanup_orphaned_worktrees(cwd: str | Path, require_lock: bool = False) -> None:
     """Clean stale .orch/work worktrees and branches left behind by an unexpected crash."""
+    if safety.is_locked_by_other(cwd):
+        return
+    if require_lock and not safety.has_server_lock(cwd):
+        return
     repo_root = git_repo_root(cwd)
     git_bin = shutil.which("git")
     if not repo_root or not git_bin:
