@@ -48,6 +48,10 @@ def _check_origin(request: Request) -> JSONResponse | None:
     return None
 
 
+def _tab_id(request: Request) -> str:
+    return (request.headers.get("x-orch-tab") or request.query_params.get("tab_id") or "").strip()[:64]
+
+
 async def _json_body(request: Request, max_bytes: int = 1048576) -> tuple[dict | None, JSONResponse | None]:
     if denied := _check_origin(request):
         return None, denied
@@ -100,6 +104,9 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
                     "event": "run.state",
                     "data": json.dumps({
                         "run_state": cur["run_state"],
+                        "run_started_at": cur.get("run_started_at"),
+                        "limits": cur.get("limits") or {},
+                        "controller_tab_id": cur.get("controller_tab_id") or "",
                         "brain_stage": cur["brain"]["stage"],
                         "review_status": cur["brain"].get("review_status", ""),
                         "review_error": cur["brain"].get("review_error", ""),
@@ -137,7 +144,9 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         if err:
             return err
         try:
-            return JSONResponse(st.submit_task(str(body.get("prompt") or ""), body.get("auto_approve")), status_code=202)
+            return JSONResponse(st.submit_task(str(body.get("prompt") or ""), body.get("auto_approve"), tab_id=_tab_id(request)), status_code=202)
+        except PermissionError as exc:
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=409)
         except ValueError as exc:
             return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=400)
 
@@ -146,7 +155,9 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         if err:
             return err
         try:
-            return JSONResponse(st.approve_plan(rows=body.get("rows"), auto_approve=body.get("auto_approve")), status_code=202)
+            return JSONResponse(st.approve_plan(rows=body.get("rows"), auto_approve=body.get("auto_approve"), tab_id=_tab_id(request)), status_code=202)
+        except PermissionError as exc:
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=409)
         except ValueError as exc:
             return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=400)
 
@@ -180,7 +191,9 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         if err:
             return err
         try:
-            return JSONResponse(st.retry_agent(request.path_params["agent_id"], str(body.get("feedback") or "")), status_code=202)
+            return JSONResponse(st.retry_agent(request.path_params["agent_id"], str(body.get("feedback") or ""), tab_id=_tab_id(request)), status_code=202)
+        except PermissionError as exc:
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=409)
         except ValueError as exc:
             return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=400)
 
@@ -268,7 +281,8 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         if err:
             return err
         try:
-            return JSONResponse(st.resolve_conflict(str(body.get("path") or ""), str(body.get("choice") or "")))
+            manual_txt = body.get("content") if "content" in body else body.get("resolved_content")
+            return JSONResponse(st.resolve_conflict(str(body.get("path") or ""), str(body.get("choice") or ""), manual_content=manual_txt))
         except ValueError as exc:
             return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=400)
 
@@ -336,7 +350,9 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         if err:
             return err
         try:
-            return JSONResponse(st.set_project(str(body.get("cwd") or "")))
+            return JSONResponse(st.set_project(str(body.get("cwd") or ""), tab_id=_tab_id(request)))
+        except PermissionError as exc:
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=409)
         except ValueError as exc:
             return JSONResponse({"error": brain_adapter.redact_secrets(str(exc))}, status_code=400)
 
@@ -422,6 +438,12 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
             return err
         return JSONResponse(st.detach_context(str(body.get("path") or "")))
 
+    async def post_context_clear(request: Request):
+        _, err = await _json_body(request)
+        if err:
+            return err
+        return JSONResponse(st.clear_attachments())
+
     async def post_context_upload(request: Request):
         body, err = await _json_body(request, max_bytes=fs_utils.MAX_UPLOAD_BYTES * 2)
         if err:
@@ -481,6 +503,7 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         Route("/api/fs/read", get_fs_read, methods=["GET"]),
         Route("/api/context/attach", post_context_attach, methods=["POST"]),
         Route("/api/context/detach", post_context_detach, methods=["POST"]),
+        Route("/api/context/clear", post_context_clear, methods=["POST"]),
         Route("/api/context/upload", post_context_upload, methods=["POST"]),
     ])
 

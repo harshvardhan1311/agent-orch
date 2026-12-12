@@ -28,10 +28,19 @@ _WORKER_CTX = threading.local()
 class worker_context:
     """Thread-local context passing approved verify commands and run metadata cleanly into run_worker."""
 
-    def __init__(self, approved_verify_cmds: list[str] | set[str] | None = None, run_id: str = "", agent_id: str = "") -> None:
+    def __init__(
+        self,
+        approved_verify_cmds: list[str] | set[str] | None = None,
+        run_id: str = "",
+        agent_id: str = "",
+        context_block: str = "",
+        context_paths: list[str] | None = None,
+    ) -> None:
         self.approved_verify_cmds = list(approved_verify_cmds or [])
         self.run_id = run_id
         self.agent_id = agent_id
+        self.context_block = context_block
+        self.context_paths = list(context_paths or [])
         self._prev = None
 
     def __enter__(self):
@@ -40,6 +49,8 @@ class worker_context:
             "approved_verify_cmds": self.approved_verify_cmds,
             "run_id": self.run_id,
             "agent_id": self.agent_id,
+            "context_block": self.context_block,
+            "context_paths": self.context_paths,
         }
         return self
 

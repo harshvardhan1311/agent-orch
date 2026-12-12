@@ -2,11 +2,14 @@
 
 import difflib
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+
+MAX_RACE_PATCH_BYTES = 2 * 1024 * 1024  # 2 MB cap per Race candidate output package
 
 import redact
 import runner
@@ -231,7 +234,15 @@ def apply_files(
             ref_bytes = base_manifest[rel]
 
         dest.parent.mkdir(parents=True, exist_ok=True)
-        out_bytes = _preserve_line_endings(str(item.get("content") or ""), ref_bytes)
+        src_path_raw = item.get("src_path")
+        if src_path_raw and Path(str(src_path_raw)).is_file():
+            raw_b = Path(str(src_path_raw)).read_bytes()
+            try:
+                out_bytes = _preserve_line_endings(raw_b.decode("utf-8"), ref_bytes)
+            except UnicodeDecodeError:
+                out_bytes = raw_b
+        else:
+            out_bytes = _preserve_line_endings(str(item.get("content") or ""), ref_bytes)
         dest.write_bytes(out_bytes)
         applied.append(rel)
     return applied
@@ -308,6 +319,7 @@ def integrate_split(
     passing = [a for a in active if a.get("status") == "pass"]
 
     conflicts: list[dict] = []
+    conflicted_paths: set[str] = set()
     staged: list[dict] = []
     integrated_diff = ""
     verify_logs: list[str] = []
@@ -355,6 +367,7 @@ def integrate_split(
                             fp = int_sb.worktree_root / raw_p
                             marked_txt = fp.read_text(encoding="utf-8", errors="replace") if fp.is_file() else ""
                             prev_id, prev_name = file_owner.get(rel, ("previous", "Previous Agent"))
+                            conflicted_paths.add(rel)
                             conflicts.append({
                                 "path": rel,
                                 "agent_a": prev_id,
@@ -368,14 +381,9 @@ def integrate_split(
                                 "resolution": None,
                                 "resolved_content": None,
                             })
-                            sandbox._git(git_bin, ["checkout", "--ours", "--", raw_p], int_sb.worktree_root)
-                            sandbox._git(git_bin, ["add", "--", raw_p], int_sb.worktree_root)
-                        sandbox._git(
-                            git_bin,
-                            ["-c", "user.name=agent-orch", "-c", "user.email=orch@local", "commit", "--allow-empty", "-m", f"merge-conflict-{a['id']}"],
-                            int_sb.worktree_root,
-                        )
-                # Finalize integration diff + staged files
+                        # Abort conflicting merge cleanly; never silently keep --ours or count conflicted files as merged
+                        sandbox._git(git_bin, ["merge", "--abort"], int_sb.worktree_root)
+                # Finalize integration diff + staged files (excluding conflicted paths)
                 int_sb.finalize(max_diff=24000)
                 names_res = sandbox._git(git_bin, ["diff", "--name-status", int_sb.base_commit, int_sb.head_commit], int_sb.worktree_root)
                 rel_sub = int_sb.agent_cwd.relative_to(int_sb.worktree_root) if int_sb.agent_cwd != int_sb.worktree_root else Path()
@@ -388,6 +396,8 @@ def integrate_split(
                     code, raw_p = parts[0], parts[-1]
                     rel = Path(raw_p).as_posix().removeprefix(prefix)
                     if any(rel == s or rel.startswith(f"{s}/") for s in sandbox.SKIP_COPY) or ".egg-info/" in rel:
+                        continue
+                    if rel in conflicted_paths:
                         continue
                     changed_int.append(rel)
                     fp = (int_sb.agent_cwd / rel).resolve()
@@ -429,6 +439,7 @@ def integrate_split(
                                 fp.parent.mkdir(parents=True, exist_ok=True)
                                 fp.write_text(merged_txt, encoding="utf-8")
                             else:
+                                conflicted_paths.add(rel)
                                 conflicts.append({
                                     "path": rel,
                                     "agent_a": prev_id,
@@ -445,6 +456,8 @@ def integrate_split(
                 metrics = int_sb.finalize(max_diff=24000)
                 integrated_diff = metrics.get("diff_preview") or ""
                 for rel, val in (metrics.get("snapshots") or {}).items():
+                    if rel in conflicted_paths:
+                        continue
                     if val is None:
                         staged.append({"path": rel, "content": "", "deleted": True, "size": 0})
                     else:
@@ -523,6 +536,9 @@ def _build_split_result(
             diff_chunks.append(f"=== {a['name']} ({a.get('model_used') or a.get('model')}) ===\n{a['diff']}")
 
     unresolved = [c for c in conflicts if c.get("resolution") is None]
+    unresolved_paths = {c.get("path") for c in unresolved if c.get("path")}
+    clean_staged = [dict(s, verified=bool(int_verify_ok and not unresolved)) for s in staged if s.get("path") not in unresolved_paths]
+    staged_verified = bool(int_verify_ok and not unresolved)
     any_oos = any(r["out_of_scope"] for r in rows)
     if not active or failing or (not unresolved and not int_verify_ok):
         overall = "FAIL"
@@ -540,6 +556,9 @@ def _build_split_result(
     else:
         summary = f"{len(failing)} failing agent(s); inspect verdict or retry."
 
+    for ent in all_files.values():
+        ent["merged"] = ent["path"] not in unresolved_paths and not ent["collision"]
+
     combined_diff = _redact(integrated_diff or "\n\n".join(diff_chunks))
     collisions_map = {c["path"]: [c["agent_a_name"], c["agent_b_name"]] for c in unresolved}
     return redact.redact_obj({
@@ -548,6 +567,8 @@ def _build_split_result(
         "summary": summary,
         "rows": rows,
         "file_table": sorted(all_files.values(), key=lambda x: x["path"]),
+        "merged_files": [s["path"] for s in clean_staged if s.get("path")],
+        "staged_unverified": not staged_verified,
         "collisions": collisions_map,
         "conflicts": conflicts,
         "failing_agents": failing,
@@ -555,7 +576,7 @@ def _build_split_result(
         "integrated_verify_passed": int_verify_ok,
         "integrated_verify_code": int_verify_code,
         "verify_log": "\n\n".join(verify_logs),
-    }) | {"staged_files": staged}
+    }) | {"staged_files": clean_staged}
 
 
 def resolve_and_reverify_split(
@@ -616,33 +637,91 @@ def resolve_and_reverify_split(
     return _build_split_result(active, conflicts, staged, integrated_diff, verify_logs, int_verify_ok, int_verify_code)
 
 
-def compare_split(cwd: str, agents: list[dict]) -> dict:
-    """Lightweight comparison helper (used for demo fixtures and unit tests without running worktree merge)."""
-    active = [a for a in agents if a.get("assigned") or a.get("status") not in ("idle", None)]
-    file_owners: dict[str, list[str]] = {}
-    for a in active:
-        for f in a.get("files_changed") or []:
-            file_owners.setdefault(f, []).append(a["id"])
-    collisions = {f: owners for f, owners in file_owners.items() if len(owners) > 1}
+def persist_race_outputs(
+    ws: Path,
+    run_id: str,
+    agent_id: str,
+    workdir: Path,
+    changed: list[str],
+    deleted: list[str],
+    max_total_bytes: int = MAX_RACE_PATCH_BYTES,
+) -> dict:
+    """Persist Race candidate outputs into .orch/outputs/<run_id>/<agent_id>/ before worktree cleanup."""
+    out_root = Path(ws).resolve() / ".orch" / "outputs" / run_id / agent_id
+    files_dir = out_root / "files"
+    if out_root.exists():
+        shutil.rmtree(out_root, ignore_errors=True)
+    out_root.mkdir(parents=True, exist_ok=True)
+    work_root = Path(workdir).resolve()
+    del_set = {Path(d).as_posix().lstrip("/") for d in (deleted or [])}
+    kept_files: list[str] = []
+    total_bytes = 0
+    exceeded_cap = False
+    error_msg = ""
+
+    for rel in changed or []:
+        norm = Path(str(rel)).as_posix().lstrip("/")
+        if not norm or norm.startswith("..") or norm in del_set:
+            continue
+        sp = (work_root / norm).resolve()
+        if not sp.is_relative_to(work_root) or not sp.is_file():
+            continue
+        sz = sp.stat().st_size
+        total_bytes += sz
+        if total_bytes > max_total_bytes:
+            exceeded_cap = True
+            error_msg = f"Race candidate output exceeds size cap ({total_bytes} > {max_total_bytes} bytes)."
+            if files_dir.exists():
+                shutil.rmtree(files_dir, ignore_errors=True)
+            break
+        dp = (files_dir / norm).resolve()
+        if not dp.is_relative_to(files_dir.resolve()):
+            continue
+        dp.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(sp, dp)
+        kept_files.append(norm)
+
+    manifest = {
+        "agent_id": agent_id,
+        "run_id": run_id,
+        "files": kept_files,
+        "deleted": sorted(del_set),
+        "total_bytes": total_bytes,
+        "max_bytes": int(max_total_bytes),
+        "exceeded_cap": exceeded_cap,
+        "error": error_msg,
+    }
+    (out_root / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return manifest
+
+
+def load_race_staged(ws: str | Path, run_id: str, agent_id: str) -> tuple[list[dict], str]:
+    """Load persisted Race candidate staged files from .orch/outputs/<run_id>/<agent_id>/."""
+    if not run_id or not agent_id:
+        return [], ""
+    out_root = Path(ws).resolve() / ".orch" / "outputs" / run_id / agent_id
+    mp = out_root / "manifest.json"
+    if not mp.is_file():
+        return [], ""
+    try:
+        manifest = json.loads(mp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return [], ""
+    if manifest.get("exceeded_cap"):
+        return [], str(manifest.get("error") or "Race candidate output exceeds size cap")
+    files_root = (out_root / "files").resolve()
     staged: list[dict] = []
-    seen_paths: set[str] = set()
-    for a in active:
-        for rel, val in (a.get("snapshots") or {}).items():
-            if rel in seen_paths or rel in collisions:
-                continue
-            seen_paths.add(rel)
-            if val is None:
-                staged.append({"path": rel, "content": "", "deleted": True, "size": 0})
-            else:
-                staged.append({"path": rel, "content": val, "deleted": False, "size": len(val.encode("utf-8"))})
-    v_logs = [f"[{a['name']}] status={a.get('status')} exit={a.get('verify_exit_code')}" for a in active]
-    int_ok = all(a.get("status") == "pass" and a.get("verify_exit_code") in (None, 0) for a in active) and not collisions
-    res = _build_split_result(active, [], staged, "", v_logs, int_ok, 0 if int_ok else 1)
-    if collisions:
-        res["collisions"] = collisions
-        res["overall"] = "FAIL"
-        res["summary"] = f"{len(res['failing_agents'])} failing agent(s), {len(collisions)} file collision(s)."
-    return res
+    for rel in manifest.get("files") or []:
+        norm = Path(str(rel)).as_posix().lstrip("/")
+        fp = (files_root / norm).resolve()
+        if not fp.is_relative_to(files_root) or not fp.is_file():
+            continue
+        sz = fp.stat().st_size
+        preview_txt = fp.read_text(encoding="utf-8", errors="replace") if sz <= 262144 else ""
+        staged.append({"path": norm, "src_path": str(fp), "content": preview_txt, "deleted": False, "size": sz, "verified": True})
+    for rel in manifest.get("deleted") or []:
+        staged.append({"path": rel, "content": "", "deleted": True, "size": 0, "verified": True})
+    return staged, ""
 
 
 def prepare_race_workdir(cwd: Path, run_id: str, agent_id: str) -> Path:
@@ -669,7 +748,7 @@ def collect_staged_files(workdir: Path, rel_paths: list[str]) -> list[dict]:
     return staged
 
 
-def compare_race(cwd: str, agents: list[dict], winner_id: str | None = None) -> dict:
+def compare_race(cwd: str, agents: list[dict], winner_id: str | None = None, run_id: str = "") -> dict:
     """Rank competing Race-mode models on verify pass, scope cleanliness, diff, and speed."""
     active = [a for a in agents if a.get("assigned") or a.get("status") not in ("idle", None)]
     scored: list[dict] = []
@@ -723,16 +802,23 @@ def compare_race(cwd: str, agents: list[dict], winner_id: str | None = None) -> 
     chosen_id = winner_id or (scored[0]["agent_id"] if scored else None)
     winner = next((r for r in scored if r["agent_id"] == chosen_id), scored[0] if scored else None)
     staged: list[dict] = []
+    staged_error = ""
     if winner:
-        snaps = winner.get("snapshots") or {}
-        if snaps:
-            for rel, val in snaps.items():
-                if val is None:
-                    staged.append({"path": rel, "content": "", "deleted": True, "size": 0})
-                else:
-                    staged.append({"path": rel, "content": val, "deleted": False, "size": len(val.encode("utf-8"))})
-        elif winner.get("race_workdir") and Path(winner["race_workdir"]).is_dir():
-            staged = collect_staged_files(Path(winner["race_workdir"]), winner.get("files") or [])
+        persisted_staged, p_err = load_race_staged(cwd, run_id, winner["agent_id"]) if run_id else ([], "")
+        if p_err:
+            staged_error = p_err
+        elif persisted_staged:
+            staged = persisted_staged
+        else:
+            snaps = winner.get("snapshots") or {}
+            if snaps:
+                for rel, val in snaps.items():
+                    if val is None:
+                        staged.append({"path": rel, "content": "", "deleted": True, "size": 0})
+                    else:
+                        staged.append({"path": rel, "content": val, "deleted": False, "size": len(val.encode("utf-8"))})
+            elif winner.get("race_workdir") and Path(winner["race_workdir"]).is_dir():
+                staged = collect_staged_files(Path(winner["race_workdir"]), winner.get("files") or [])
 
     any_pass = any(r["verify_passed"] for r in scored)
     overall = "PASS" if any_pass else "FAIL"
@@ -752,6 +838,8 @@ def compare_race(cwd: str, agents: list[dict], winner_id: str | None = None) -> 
         "summary": summary,
         "winner_id": winner["agent_id"] if winner else None,
         "selected_by_user": bool(winner_id and winner),
+        "staged_unverified": not (winner["verify_passed"] if winner else False),
+        "staged_error": staged_error,
         "candidates": [{k: v for k, v in c.items() if k != "snapshots"} for c in scored],
         "failing_agents": failing,
         "diff": "\n\n".join(diff_chunks),

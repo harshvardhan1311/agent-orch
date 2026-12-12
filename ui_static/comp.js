@@ -128,6 +128,9 @@ window.OrchComp = (() => {
     const overall = String(comp.overall || 'FAIL');
     const overallKind = overall === 'PASS' ? 'pass' : (overall === 'NEEDS ATTENTION' ? 'warn' : 'fail');
     head.appendChild(makeStatusChip(overallKind, overall));
+    if (comp.staged_unverified && (comp.staged_files || []).length) {
+      head.appendChild(make('span', 'pill is-oos', 'unverified'));
+    }
     const sum = make('span', 'verdict-summary', comp.summary || '');
     sum.title = comp.summary || '';
     head.appendChild(sum);

@@ -14,6 +14,16 @@ import runner
 SLOTS = ("c", "b", "d")
 FAILED = {"fail", "error", "timeout", "blocked", "stopped"}
 LOCK = threading.Lock()
+
+
+def _limits() -> dict[str, int]:
+    """Read concurrency and retry caps from config.yaml."""
+    cfg = runner.load_config()
+    return {
+        "max_parallel_agents": max(1, int(cfg.get("max_parallel_agents", 3))),
+        "max_retries": max(0, int(cfg.get("max_retries", 2))),
+        "max_total_run_sec": max(10, int(cfg.get("max_total_run_sec", 1800))),
+    }
 PROMPT_TMPL = (
     "Decompose this vague coding request into 2-4 scoped subtasks forming a dependency DAG.\n"
     "Workspace files (relative):\n{files}\n\n"
@@ -195,9 +205,10 @@ def _run_waves(cwd: str, plan_id: str, vague_prompt: str = "") -> None:
     plan["status"] = "running"
     _save(cwd, plan)
 
+    lim = _limits()
     execute_dag(
         nodes=nodes,
-        max_parallel=max(1, int(plan.get("max_parallel") or 3)),
+        max_parallel=max(1, min(lim["max_parallel_agents"], int(plan.get("max_parallel") or lim["max_parallel_agents"]))),
         run_fn=lambda n: _worker(cwd, n),
         on_update=lambda _n: _save(cwd, plan),
     )
@@ -206,14 +217,16 @@ def _run_waves(cwd: str, plan_id: str, vague_prompt: str = "") -> None:
     _save(cwd, plan)
 
 
-def submit_plan(cwd: str, nodes: list[dict] | None = None, vague_prompt: str = "", max_parallel: int = 3) -> dict:
+def submit_plan(cwd: str, nodes: list[dict] | None = None, vague_prompt: str = "", max_parallel: int | None = None) -> dict:
     """Create a plan, persist it, and run decompose (if needed) plus DAG waves in a daemon thread."""
+    lim = _limits()
+    eff_parallel = max(1, min(lim["max_parallel_agents"], int(max_parallel or lim["max_parallel_agents"])))
     plan_id, root = uuid.uuid4().hex[:8], str(Path(cwd).resolve())
     plan = {
         "plan_id": plan_id,
         "cwd": root,
         "prompt": vague_prompt,
-        "max_parallel": max_parallel,
+        "max_parallel": eff_parallel,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "nodes": [_node(n, i, runtime=True) for i, n in enumerate(nodes or [])],
         "status": "planning" if vague_prompt and not nodes else "running",
@@ -247,6 +260,10 @@ def retry_node(cwd: str, plan_id: str, node_id: str, tier: str = "reasoning", in
     target = next((n for n in nodes if n.get("id") == node_id), None)
     if not target:
         return None
+    lim = _limits()
+    attempts = int(target.get("attempts") or 0)
+    if attempts >= lim["max_retries"]:
+        raise ValueError(f"Max retries ({lim['max_retries']}) reached for node {node_id}")
     extra = f"Retry instruction: {instruction.strip()}" if instruction.strip() else ""
     if target.get("task_id"):
         extra = f"{extra}\nPrevious failure tail:\n{runner.read_task_log(root, target['task_id'], tail_lines=40)}".strip()

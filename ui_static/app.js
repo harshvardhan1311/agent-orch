@@ -39,6 +39,38 @@
     try { window.localStorage.setItem(key, val); } catch (_) {}
   }
 
+  function getTabId() {
+    try {
+      let id = window.sessionStorage.getItem('orch_tab_id');
+      if (!id) {
+        id = (window.crypto && typeof window.crypto.randomUUID === 'function')
+          ? window.crypto.randomUUID()
+          : `tab-${Math.random().toString(36).slice(2)}-${Date.now()}`;
+        window.sessionStorage.setItem('orch_tab_id', id);
+      }
+      return id;
+    } catch (_) {
+      return 'tab-default';
+    }
+  }
+
+  function isLockedByOtherTab(st) {
+    if (!st) return false;
+    const activeRun = ['Clarifying', 'Planning', 'Running', 'Comparing'].includes(st.run_state);
+    const owner = String(st.controller_tab_id || '').trim();
+    return Boolean(activeRun && owner && owner !== getTabId());
+  }
+
+  function arrayBufferToBase64(buf) {
+    const bytes = new Uint8Array(buf);
+    const chunk = 0x8000;
+    const parts = [];
+    for (let i = 0; i < bytes.length; i += chunk) {
+      parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + chunk)));
+    }
+    return window.btoa(parts.join(''));
+  }
+
   function redactText(text) {
     return String(text || '')
       .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED PRIVATE KEY]')
@@ -82,7 +114,7 @@
     try {
       const init = {
         method,
-        headers: { Accept: 'application/json' },
+        headers: { Accept: 'application/json', 'X-Orch-Tab': getTabId() },
       };
       if (payload !== undefined && method !== 'GET') {
         init.headers['Content-Type'] = 'application/json';
@@ -593,6 +625,7 @@
     if (!st) return;
 
     const projSel = $('project-select');
+    const lockedOther = isLockedByOtherTab(st);
     if (projSel) {
       C.clearEl(projSel);
       const list = st.projects || [];
@@ -610,7 +643,8 @@
       addOpt.value = '__add__';
       projSel.appendChild(addOpt);
       projSel.value = st.cwd || '';
-      projSel.title = st.cwd || st.project_name || 'Select project directory';
+      projSel.title = lockedOther ? 'Workspace is controlled by another tab' : (st.cwd || st.project_name || 'Select project directory');
+      projSel.disabled = lockedOther;
     }
 
     const runChip = $('run-state-chip');
@@ -621,6 +655,21 @@
       const oldIcon = runChip.querySelector('svg');
       if (oldIcon) oldIcon.replaceWith(C.statusIcon(kind));
       runTxt.textContent = st.run_state || 'Idle';
+    }
+
+    const elChip = $('run-elapsed-chip');
+    if (elChip) {
+      const limSec = Number(st.limits?.max_total_run_sec || 1800);
+      const started = Number(st.run_started_at || 0);
+      const activeRun = ['Clarifying', 'Planning', 'Running', 'Comparing'].includes(st.run_state);
+      if (started && activeRun) {
+        const elapsed = Math.max(0, Math.round((Date.now() / 1000) - started));
+        elChip.textContent = `${elapsed}s / ${limSec}s`;
+        elChip.hidden = false;
+      } else {
+        elChip.textContent = `0s / ${limSec}s`;
+        elChip.hidden = true;
+      }
     }
 
     const link = (st.brain && st.brain.link) || {};
@@ -759,6 +808,14 @@
       autoRetryBtn.textContent = `Auto-retry: ${on ? 'On' : 'Off'}`;
       autoRetryBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
     }
+
+    const tabBanner = $('second-tab-banner');
+    const lockedOther = isLockedByOtherTab(st);
+    if (tabBanner) tabBanner.hidden = !lockedOther;
+    const composerIn = $('brain-input');
+    const composerSend = $('brain-send-btn');
+    if (composerIn) composerIn.readOnly = lockedOther;
+    if (composerSend) composerSend.disabled = lockedOther;
 
     const fbBanner = $('brain-fallback-banner');
     const fbReason = $('brain-fallback-reason');
@@ -996,7 +1053,9 @@
     const items = b.context_files || [];
     const stats = b.context_stats || { total_tokens: 0, budget_tokens: 12000, over_budget: false };
     const budgetEl = $('context-budget-label');
+    const clearBtn = $('context-clear-btn');
     const chipsEl = $('context-chips');
+    if (clearBtn) clearBtn.hidden = !items.length;
     if (budgetEl) {
       budgetEl.textContent = stats.over_budget
         ? `${stats.total_tokens}/${stats.budget_tokens} tok (OVER)`
@@ -1464,9 +1523,10 @@
     if (applyBtn) {
       const hasConflicts = Boolean(comp && (comp.conflicts || []).some((c) => !c.resolution));
       const ready = Boolean(comp && !hasConflicts && ['Done', 'Error', 'Comparing'].includes(st.run_state) && (out.apply_files || []).length);
+      const isUnverified = Boolean(out.staged_unverified || comp?.staged_unverified || (comp && comp.overall !== 'PASS'));
       applyBtn.hidden = !ready;
       applyBtn.disabled = !ready;
-      applyBtn.textContent = out.applied ? 'Applied' : 'Apply to workspace';
+      applyBtn.textContent = out.applied ? 'Applied' : (isUnverified ? 'Apply (unverified)' : 'Apply to workspace');
     }
     setOutputTab(app.outputTab);
   }
@@ -1694,6 +1754,9 @@
       const d = JSON.parse(ev.data || '{}');
       if (!app.state) return;
       app.state.run_state = d.run_state || app.state.run_state;
+      if (d.run_started_at !== undefined) app.state.run_started_at = d.run_started_at;
+      if (d.limits) app.state.limits = d.limits;
+      if (d.controller_tab_id !== undefined) app.state.controller_tab_id = d.controller_tab_id;
       app.state.attention_pane = d.attention_pane !== undefined ? d.attention_pane : app.state.attention_pane;
       if (d.brain_stage) app.state.brain.stage = d.brain_stage;
       if (d.review_status !== undefined) app.state.brain.review_status = d.review_status;
@@ -1704,6 +1767,10 @@
       renderTopbar();
       renderBrainPane();
       renderOutput();
+    });
+
+    es.addEventListener('resync', () => {
+      loadState(false).catch(() => {});
     });
 
     es.addEventListener('brain.message', (ev) => {
@@ -1827,9 +1894,13 @@
         brainPane.classList.remove('is-dragover');
         const files = Array.from(e.dataTransfer?.files || []);
         for (const f of files.slice(0, 5)) {
+          if (f.size > 524288) {
+            showError(`File exceeds 512 KB upload limit (${formatBytes(f.size)})`, `Skipped ${f.name}`);
+            continue;
+          }
           try {
             const buf = await f.arrayBuffer();
-            const b64 = btoa(String.fromCharCode(...new Uint8Array(buf)));
+            const b64 = arrayBufferToBase64(buf);
             const res = await postJson('/api/context/upload', { filename: f.name, content_b64: b64 });
             if (res.state) app.state = res.state;
             renderContextTray();
@@ -1840,6 +1911,14 @@
         }
       });
     }
+
+    $('context-clear-btn')?.addEventListener('click', async () => {
+      try {
+        app.state = await postJson('/api/context/clear', {}, $('context-clear-btn'));
+        renderContextTray();
+        toast('Cleared attached context');
+      } catch (err) { showError(err.message); }
+    });
 
     $('context-add-btn')?.addEventListener('click', () => {
       const cur = (app.state?.brain?.context_files || []).map((c) => c.path);
@@ -2081,6 +2160,13 @@
           if (el) el.textContent = `${a.duration_sec.toFixed(1)}s`;
         }
       });
+      const elChip = $('run-elapsed-chip');
+      if (elChip && app.state.run_started_at && ['Clarifying', 'Planning', 'Running', 'Comparing'].includes(app.state.run_state)) {
+        const limSec = Number(app.state.limits?.max_total_run_sec || 1800);
+        const elapsed = Math.max(0, Math.round(now - Number(app.state.run_started_at)));
+        elChip.textContent = `${elapsed}s / ${limSec}s`;
+        elChip.hidden = false;
+      }
     }, 500);
     try {
       await loadState(true);

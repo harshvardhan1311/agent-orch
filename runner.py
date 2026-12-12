@@ -76,13 +76,28 @@ def repo_files(cwd: str | Path, limit: int = 35) -> list[str]:
     return found[:limit]
 
 
-def _build_prompt(task_spec: str, target_files: list[str] | None) -> str:
+def _build_prompt(
+    task_spec: str,
+    target_files: list[str] | None,
+    context_paths: list[str] | None = None,
+    context_block: str = "",
+) -> str:
     scope = f"Modify ONLY: {', '.join(target_files)}." if target_files else "Modify only the minimal files needed."
     os_hint = "Windows (use Windows-compatible commands; never use grep, test -f, or /tmp)." if os.name == "nt" else "POSIX shell."
-    return (
-        f"Task: {task_spec}\n\nConstraints:\n- {scope}\n- Environment: {os_hint}\n"
-        "- Do not make unrelated edits or refactors.\n- Complete runnable code only; no TODOs or placeholders."
-    )
+    parts = [
+        f"Task: {task_spec}",
+        "",
+        "Constraints:",
+        f"- {scope}",
+        f"- Environment: {os_hint}",
+        "- Do not make unrelated edits or refactors.",
+        "- Complete runnable code only; no TODOs or placeholders.",
+    ]
+    if context_paths:
+        parts.append(f"- Attached context paths: {', '.join(context_paths)}")
+    if (context_block or "").strip():
+        parts.extend(["", "Attached context:", context_block.strip()])
+    return "\n".join(parts)
 
 
 def _is_path_allowed(rel_path: str, allowed_specs: set[str]) -> bool:
@@ -368,6 +383,8 @@ def run_worker(
     approved_verify_cmds = ctx.get("approved_verify_cmds")
     run_id = ctx.get("run_id") or ""
     agent_id = ctx.get("agent_id") or ""
+    context_paths = ctx.get("context_paths") or []
+    context_block = ctx.get("context_block") or ""
     cfg = load_config()
     task_id = task_id or uuid.uuid4().hex[:8]
     cwd_path = Path(cwd).resolve()
@@ -451,7 +468,7 @@ def run_worker(
             safety.attach_to_job(proc)
             safety.register_pid(log_base, proc, task_id=task_id, agent_id=agent_id, run_id=run_id)
             if proc.stdin:
-                proc.stdin.write(_build_prompt(task_spec, target_files))
+                proc.stdin.write(_build_prompt(task_spec, target_files, context_paths=context_paths, context_block=context_block))
                 proc.stdin.close()
             threads = [
                 threading.Thread(target=pump, args=(proc.stdout, ""), daemon=True),

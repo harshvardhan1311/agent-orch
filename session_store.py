@@ -24,6 +24,22 @@ APP_ROOT = Path(__file__).resolve().parent
 _ATEXIT_REGISTERED = False
 
 
+def _enqueue_sse(q: asyncio.Queue, item: dict) -> None:
+    """Enqueue an SSE item non-blocking; on overflow drain stale items and queue resync."""
+    try:
+        q.put_nowait(item)
+    except asyncio.QueueFull:
+        while not q.empty():
+            try:
+                q.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+        try:
+            q.put_nowait({"event": "resync", "data": "{}"})
+        except asyncio.QueueFull:
+            pass
+
+
 class ApplyBlockedError(ValueError):
     """Structured error raised when apply_output requires verification override or per-file overwrite."""
 
@@ -122,6 +138,7 @@ class SessionStore:
         self._agent_snapshots: dict[str, dict[str, str | None]] = {}
         self._undo_stack: list[dict] = []
         self._global_cancel = threading.Event()
+        self._total_timeout_reason = ""
         self._standalone = brain_adapter.StandaloneBrainAdapter()
         self._antigravity = brain_adapter.AntigravityBrainAdapter(self._standalone)
         self._run_base_commit = ""
@@ -149,16 +166,28 @@ class SessionStore:
     def _fresh_state(self) -> dict:
         cfg = runner.load_config()
         tiers = cfg.get("tiers") or {}
+        max_retries = max(0, int(cfg.get("max_retries", 2)))
+        max_parallel = max(1, int(cfg.get("max_parallel_agents", 3)))
+        max_total_sec = max(10, int(cfg.get("max_total_run_sec", 1800)))
+        max_ctx_tokens = fs_utils.get_context_token_budget()
         return {
             "run_id": uuid.uuid4().hex[:8],
             "project_name": self.cwd.name or str(self.cwd),
             "cwd": str(self.cwd),
             "is_git_repo": fs_utils.validate_directory(str(self.cwd)).get("is_git_repo", False),
             "run_state": "Idle",
+            "run_started_at": None,
+            "controller_tab_id": "",
             "comp_mode": "split",
             "auto_approve": False,
             "auto_retry": False,
-            "max_retries": 2,
+            "max_retries": max_retries,
+            "limits": {
+                "max_total_run_sec": max_total_sec,
+                "max_parallel_agents": max_parallel,
+                "max_retries": max_retries,
+                "max_context_tokens": max_ctx_tokens,
+            },
             "retry_counts": {},
             "approved_verify_cmds": [],
             "run_base_commit": "",
@@ -172,7 +201,7 @@ class SessionStore:
                 "messages": [],
                 "choice_chips": [],
                 "context_files": [],
-                "context_stats": {"count": 0, "total_size": 0, "total_tokens": 0, "budget_tokens": fs_utils.CONTEXT_TOKEN_BUDGET, "over_budget": False},
+                "context_stats": {"count": 0, "total_size": 0, "total_tokens": 0, "budget_tokens": max_ctx_tokens, "over_budget": False},
                 "plan": None,
                 "active_prompt": "",
                 "link": {"available": False, "mode": "standalone", "fallback": False, "reason": "Checking..."},
@@ -187,6 +216,7 @@ class SessionStore:
                 "diff": "",
                 "verify_log": "",
                 "staged_files": [],
+                "staged_unverified": False,
                 "apply_files": [],
                 "applied": False,
             },
@@ -243,7 +273,7 @@ class SessionStore:
             dead = []
             for loop, q in list(self._listeners):
                 try:
-                    loop.call_soon_threadsafe(q.put_nowait, {"event": event, "data": raw})
+                    loop.call_soon_threadsafe(_enqueue_sse, q, {"event": event, "data": raw})
                 except Exception:
                     dead.append((loop, q))
             for item in dead:
@@ -253,6 +283,9 @@ class SessionStore:
         with self._lock:
             payload = {
                 "run_state": self._state["run_state"],
+                "run_started_at": self._state.get("run_started_at"),
+                "limits": dict(self._state.get("limits") or {}),
+                "controller_tab_id": self._state.get("controller_tab_id") or "",
                 "brain_stage": self._state["brain"]["stage"],
                 "review_status": self._state["brain"].get("review_status", ""),
                 "review_error": self._state["brain"].get("review_error", ""),
@@ -335,10 +368,7 @@ class SessionStore:
             review_status = "Brain reviewing..."
             stage = "Review"
         else:
-            comp = comp_engine.compare_split(str(self.cwd), agents)
-            comp["overall"] = "NEEDS ATTENTION"
-            comp["summary"] = "1 merge conflict requires resolution before applying."
-            comp["conflicts"] = [
+            demo_conflicts = [
                 {
                     "path": "src/api/routes.py",
                     "agent_a": "agent-1",
@@ -353,6 +383,17 @@ class SessionStore:
                     "resolved_content": None,
                 }
             ]
+            comp = comp_engine._build_split_result(
+                agents,
+                demo_conflicts,
+                [{"path": long_path, "content": "# ok", "deleted": False, "size": 4}],
+                "",
+                ["[Agent 1] status=pass", "[Agent 2] status=pass", "[Agent 3] status=fail exit=1"],
+                False,
+                1,
+            )
+            comp["overall"] = "NEEDS ATTENTION"
+            comp["summary"] = "1 merge conflict requires resolution before applying."
             out_tab = "verdict"
             review_status = "Brain reviewing..."
             stage = "Review"
@@ -465,7 +506,18 @@ class SessionStore:
         self._emit("brain.message", {"message": msg, "link": link_snap})
         return msg
 
-    def set_project(self, path_str: str) -> dict:
+    def check_controller_tab(self, tab_id: str | None) -> None:
+        tid = (tab_id or "").strip()
+        if not tid:
+            return
+        with self._lock:
+            active_run = self._state.get("run_state") in ("Clarifying", "Planning", "Running", "Comparing")
+            owner = (self._state.get("controller_tab_id") or "").strip()
+            if active_run and owner and owner != tid:
+                raise PermissionError("This workspace is controlled by another tab")
+
+    def set_project(self, path_str: str, tab_id: str | None = None) -> dict:
+        self.check_controller_tab(tab_id)
         info = fs_utils.validate_directory(path_str)
         if not info["exists"] or not info["is_dir"] or not info["readable"]:
             raise ValueError(info.get("error") or "Selected workspace directory is invalid or unreadable")
@@ -508,8 +560,22 @@ class SessionStore:
 
     def _refresh_context_stats(self) -> None:
         items = self._state["brain"].get("context_files") or []
-        _, stats = fs_utils.read_context_snippets(self.cwd, items, redact_fn=brain_adapter.redact_secrets)
+        lim = int((self._state.get("limits") or {}).get("max_context_tokens") or fs_utils.get_context_token_budget())
+        _, stats = fs_utils.read_context_snippets(self.cwd, items, redact_fn=brain_adapter.redact_secrets, budget_tokens=lim)
         self._state["brain"]["context_stats"] = stats
+
+    def clear_attachments(self) -> dict:
+        att_root = (self.cwd / ".orch" / "attachments").resolve()
+        if att_root.is_dir():
+            sandbox._rmtree_win(att_root)
+        with self._lock:
+            self._state["brain"]["context_files"] = []
+            self._refresh_context_stats()
+            ctx_snap = []
+            stats_snap = dict(self._state["brain"]["context_stats"])
+            self._persist()
+        self._emit("context.updated", {"context_files": ctx_snap, "context_stats": stats_snap})
+        return self.get_state()
 
     def attach_context(self, paths: list[str]) -> dict:
         added: list[dict] = []
@@ -928,14 +994,18 @@ class SessionStore:
                 self._state["comp_mode"] = mode
             if select_winner and self._state.get("comp_result") and self._state["comp_mode"] == "race":
                 agents_for_cmp = [dict(a, snapshots=self._agent_snapshots.get(a["id"], {})) for a in self._state["agents"]]
-                comp = comp_engine.compare_race(str(self.cwd), agents_for_cmp, winner_id=select_winner)
+                comp = comp_engine.compare_race(str(self.cwd), agents_for_cmp, winner_id=select_winner, run_id=self._state.get("run_id") or "")
                 prompt = self._state["brain"].get("active_prompt") or ""
                 comp_report = comp_engine.build_comp_report(comp, agents_for_cmp, prompt)
                 self._state["comp_result"] = comp
                 self._state["comp_report"] = comp_report
                 self._state["output"]["verdict"] = comp["summary"]
                 self._state["output"]["diff"] = comp.get("diff") or ""
-                self._state["output"]["staged_files"] = [{"path": f["path"], "size": f["size"], "deleted": f.get("deleted", False)} for f in comp.get("staged_files") or []]
+                self._state["output"]["staged_unverified"] = bool(comp.get("staged_unverified", False))
+                self._state["output"]["staged_files"] = [
+                    {"path": f["path"], "size": f["size"], "deleted": f.get("deleted", False), "verified": bool(f.get("verified", True))}
+                    for f in comp.get("staged_files") or []
+                ]
                 self._state["output"]["apply_files"] = [f["path"] for f in comp.get("staged_files") or []]
                 self._state["output"]["applied"] = False
                 self._persist()
@@ -950,14 +1020,19 @@ class SessionStore:
                 self._persist()
         return self.get_state()
 
-    def submit_task(self, prompt: str, auto_approve: bool | None = None) -> dict:
+    def submit_task(self, prompt: str, auto_approve: bool | None = None, tab_id: str | None = None) -> dict:
+        self.check_controller_tab(tab_id)
         text = (prompt or "").strip()
         if not text:
             raise ValueError("Prompt cannot be empty")
         with self._lock:
             if auto_approve is not None:
                 self._state["auto_approve"] = bool(auto_approve)
+            if (tab_id or "").strip():
+                self._state["controller_tab_id"] = str(tab_id).strip()
             self._state["run_id"] = uuid.uuid4().hex[:8]
+            self._state["run_started_at"] = time.time()
+            self._total_timeout_reason = ""
             self._state["retry_counts"] = {}
             self._state["run_state"] = "Clarifying"
             self._state["banner_error"] = None
@@ -1027,10 +1102,13 @@ class SessionStore:
         threading.Thread(target=_plan_worker, daemon=True).start()
         return self.get_state()
 
-    def approve_plan(self, rows: list[dict] | None = None, auto_approve: bool | None = None) -> dict:
+    def approve_plan(self, rows: list[dict] | None = None, auto_approve: bool | None = None, tab_id: str | None = None) -> dict:
+        self.check_controller_tab(tab_id)
         with self._lock:
             if auto_approve is not None:
                 self._state["auto_approve"] = bool(auto_approve)
+            if (tab_id or "").strip():
+                self._state["controller_tab_id"] = str(tab_id).strip()
             plan = self._state["brain"].get("plan")
             if not plan or not plan.get("rows"):
                 raise ValueError("No proposed plan to approve")
@@ -1046,8 +1124,10 @@ class SessionStore:
             plan["rows"] = use_rows
             plan["approved"] = True
             self._global_cancel.clear()
+            self._total_timeout_reason = ""
             self._agent_snapshots.clear()
             self._state["run_id"] = uuid.uuid4().hex[:8]
+            self._state["run_started_at"] = time.time()
             run_id = self._state["run_id"]
 
             assigned_ids = {r.get("agent_id") for r in use_rows if r.get("agent_id")}
@@ -1086,7 +1166,7 @@ class SessionStore:
 
             self._state["comp_result"] = None
             self._state["comp_report"] = None
-            self._state["output"].update({"applied": False, "staged_files": [], "apply_files": [], "final_text": "", "verdict": "", "diff": "", "verify_log": ""})
+            self._state["output"].update({"applied": False, "staged_files": [], "staged_unverified": False, "apply_files": [], "final_text": "", "verdict": "", "diff": "", "verify_log": ""})
             self._state["brain"]["stage"] = "Dispatch"
             self._state["brain"]["review_status"] = "Workers running..."
             self._state["brain"]["review_error"] = ""
@@ -1146,6 +1226,15 @@ class SessionStore:
             base_commit = self._run_base_commit
             repo_root = self._run_repo_root
             approved_cmds = list(self._state.get("approved_verify_cmds") or [])
+            ctx_files = json.loads(json.dumps(self._state["brain"].get("context_files") or []))
+            max_ctx_tok = int((self._state.get("limits") or {}).get("max_context_tokens") or fs_utils.get_context_token_budget())
+
+        ctx_paths = [str(c.get("path") or "") for c in ctx_files if c.get("path")]
+        ctx_block = ""
+        if ctx_files:
+            ctx_block, _ = fs_utils.read_context_snippets(self.cwd, ctx_files, redact_fn=redact.redact_secrets, budget_tokens=max_ctx_tok)
+        if ctx_paths:
+            spec = f"{spec}\n\nAttached context paths: {', '.join(ctx_paths)}"
 
         sb = sandbox.Sandbox.create(self.cwd, run_id, agent_id, base_commit=base_commit, repo_root=repo_root)
         with self._lock:
@@ -1196,7 +1285,13 @@ class SessionStore:
 
         threading.Thread(target=_watch_cancel, daemon=True).start()
 
-        with safety.worker_context(approved_verify_cmds=approved_cmds, run_id=run_id, agent_id=agent_id):
+        with safety.worker_context(
+            approved_verify_cmds=approved_cmds,
+            run_id=run_id,
+            agent_id=agent_id,
+            context_block=ctx_block,
+            context_paths=ctx_paths,
+        ):
             receipt = runner.run_worker(
                 task_spec=spec,
                 cwd=str(sb.agent_cwd),
@@ -1221,6 +1316,15 @@ class SessionStore:
 
         cfg = runner.load_config()
         sb_metrics = sb.finalize(target_files=target_files, max_diff=int(cfg.get("max_diff_chars", 5000)))
+        if comp_mode == "race":
+            comp_engine.persist_race_outputs(
+                self.cwd,
+                run_id,
+                agent_id,
+                sb.agent_cwd,
+                sb_metrics.get("files_changed") or [],
+                sb_metrics.get("deleted_files") or [],
+            )
         # Keep git branch for Split integration until comp finishes, but remove worktree directory right away
         with self._lock:
             self._active_sandboxes.pop(agent_id, None)
@@ -1272,6 +1376,10 @@ class SessionStore:
                     ag = next((x for x in self._state["agents"] if x["id"] == aid), None)
                     if ag:
                         dag_nodes.append({"id": aid, "status": "pending", "depends_on": list(ag.get("depends_on") or [])})
+                lim = dict(self._state.get("limits") or {})
+                max_parallel = max(1, min(int(lim.get("max_parallel_agents", 3)), len(dag_nodes) or 1))
+                max_total_sec = max(10, int(lim.get("max_total_run_sec", 1800)))
+                run_id_guard = self._state.get("run_id")
 
             def _on_dag_update(node: dict) -> None:
                 if node.get("status") == "blocked":
@@ -1288,14 +1396,27 @@ class SessionStore:
                     if ag_snap:
                         self._emit("agent.update", {"agent": ag_snap})
 
-            plan_engine.execute_dag(
-                nodes=dag_nodes,
-                max_parallel=max(1, min(4, len(dag_nodes))),
-                run_fn=lambda n: self._run_one_agent(n["id"]),
-                cancel_event=self._global_cancel,
-                on_update=_on_dag_update,
-                on_error=lambda exc: self._emit("error", {"message": brain_adapter.redact_secrets(str(exc))}),
-            )
+            def _on_total_timeout() -> None:
+                with self._lock:
+                    if self._state.get("run_id") != run_id_guard:
+                        return
+                    self._total_timeout_reason = f"Run exceeded max_total_run_sec ({max_total_sec}s) and was stopped."
+                self._global_cancel.set()
+
+            watchdog = threading.Timer(float(max_total_sec), _on_total_timeout)
+            watchdog.daemon = True
+            watchdog.start()
+            try:
+                plan_engine.execute_dag(
+                    nodes=dag_nodes,
+                    max_parallel=max_parallel,
+                    run_fn=lambda n: self._run_one_agent(n["id"]),
+                    cancel_event=self._global_cancel,
+                    on_update=_on_dag_update,
+                    on_error=lambda exc: self._emit("error", {"message": brain_adapter.redact_secrets(str(exc))}),
+                )
+            finally:
+                watchdog.cancel()
 
         self._finish_pipeline()
 
@@ -1303,12 +1424,22 @@ class SessionStore:
         with self._lock:
             if self._global_cancel.is_set():
                 run_id = self._state["run_id"]
-                self._state["run_state"] = "Idle"
-                self._state["brain"]["review_status"] = "Stopped"
-                self._state["attention_pane"] = ""
+                t_reason = self._total_timeout_reason
+                self._state["controller_tab_id"] = ""
+                if t_reason:
+                    self._state["run_state"] = "Error"
+                    self._state["brain"]["review_status"] = t_reason
+                    self._state["banner_error"] = {"agent_id": "", "agent_name": "Run timeout", "reason": t_reason}
+                    self._state["attention_pane"] = "brain"
+                else:
+                    self._state["run_state"] = "Idle"
+                    self._state["brain"]["review_status"] = "Stopped"
+                    self._state["attention_pane"] = ""
                 self._persist()
                 cancelled = True
+                timeout_msg = t_reason
             else:
+                timeout_msg = ""
                 cancelled = False
                 self._state["run_state"] = "Comparing"
                 self._state["brain"]["stage"] = "Review"
@@ -1328,13 +1459,15 @@ class SessionStore:
 
         if cancelled:
             sandbox.cleanup_run(self.cwd, run_id)
+            if timeout_msg:
+                self._add_message("system", timeout_msg, kind="banner")
             self._emit_run_state()
             return
 
         self._emit_run_state()
 
         if mode == "race":
-            comp = comp_engine.compare_race(str(self.cwd), agents_snap)
+            comp = comp_engine.compare_race(str(self.cwd), agents_snap, run_id=run_id)
             sandbox.cleanup_run(self.cwd, run_id)
         else:
             comp = comp_engine.integrate_split(
@@ -1362,7 +1495,12 @@ class SessionStore:
             self._state["output"]["diff"] = comp.get("diff") or ""
             self._state["output"]["verify_log"] = comp.get("verify_log") or ""
             staged = comp.get("staged_files") or []
-            self._state["output"]["staged_files"] = [{"path": s["path"], "size": s.get("size", 0), "deleted": s.get("deleted", False)} for s in staged]
+            staged_unverified = bool(comp.get("staged_unverified", False))
+            self._state["output"]["staged_unverified"] = staged_unverified
+            self._state["output"]["staged_files"] = [
+                {"path": s["path"], "size": s.get("size", 0), "deleted": s.get("deleted", False), "verified": bool(s.get("verified", not staged_unverified))}
+                for s in staged
+            ]
             self._state["output"]["apply_files"] = [s["path"] for s in staged]
             self._state["output"]["applied"] = False
             self._state["brain"]["review_status"] = "Brain reviewing..."
@@ -1413,6 +1551,7 @@ class SessionStore:
                 self._state["brain"]["review_status"] = f"Review failed: {err}"
                 self._state["brain"]["review_error"] = err
                 self._state["run_state"] = "Error"
+                self._state["controller_tab_id"] = ""
                 self._state["attention_pane"] = "brain"
                 self._persist()
             self._emit_run_state()
@@ -1444,6 +1583,7 @@ class SessionStore:
             retry_reason = review_res.get("retry_reason") or ""
             if overall == "PASS":
                 self._state["run_state"] = "Done"
+                self._state["controller_tab_id"] = ""
                 self._state["banner_error"] = None
                 self._state["attention_pane"] = "output"
             else:
@@ -1454,6 +1594,7 @@ class SessionStore:
                 target_name = (target_ag or {}).get("name") or first.get("name") or "Agent"
                 reason_txt = retry_reason or first.get("reason") or comp.get("summary") or "Needs attention"
                 self._state["run_state"] = "Error"
+                self._state["controller_tab_id"] = ""
                 self._state["banner_error"] = {
                     "agent_id": target_id,
                     "agent_name": target_name,
@@ -1464,7 +1605,6 @@ class SessionStore:
                     cnt = int(self._state.get("retry_counts", {}).get(target_id, 0))
                     max_r = int(self._state.get("max_retries", 2))
                     if cnt < max_r:
-                        self._state["retry_counts"][target_id] = cnt + 1
                         auto_retry_target = (target_id, reason_txt)
 
             self._persist()
@@ -1486,7 +1626,7 @@ class SessionStore:
         threading.Thread(target=self._run_brain_review_sequence, daemon=True).start()
         return self.get_state()
 
-    def resolve_conflict(self, path_str: str, choice: str) -> dict:
+    def resolve_conflict(self, path_str: str, choice: str, manual_content: str | None = None) -> dict:
         with self._lock:
             comp = self._state.get("comp_result")
             if not comp or not (comp.get("conflicts") or []):
@@ -1506,6 +1646,10 @@ class SessionStore:
             resolved_txt = conflict.get("version_b") or ""
         elif choice == "brain":
             resolved_txt = adapter.resolve_conflict(conflict, prompt, brain_model, cwd=str(self.cwd))
+        elif choice == "manual":
+            if manual_content is None:
+                raise ValueError("Manual conflict resolution requires content")
+            resolved_txt = str(manual_content)
         else:
             raise ValueError(f"Invalid conflict resolution choice: {choice}")
 
@@ -1530,7 +1674,12 @@ class SessionStore:
             self._state["output"]["diff"] = updated_comp.get("diff") or ""
             self._state["output"]["verify_log"] = updated_comp.get("verify_log") or ""
             staged = updated_comp.get("staged_files") or []
-            self._state["output"]["staged_files"] = [{"path": s["path"], "size": s.get("size", 0), "deleted": s.get("deleted", False)} for s in staged]
+            staged_unverified = bool(updated_comp.get("staged_unverified", False))
+            self._state["output"]["staged_unverified"] = staged_unverified
+            self._state["output"]["staged_files"] = [
+                {"path": s["path"], "size": s.get("size", 0), "deleted": s.get("deleted", False), "verified": bool(s.get("verified", not staged_unverified))}
+                for s in staged
+            ]
             self._state["output"]["apply_files"] = [s["path"] for s in staged]
             self._state["output"]["applied"] = False
             unresolved = [c for c in (updated_comp.get("conflicts") or []) if c.get("resolution") is None]
@@ -1543,19 +1692,30 @@ class SessionStore:
             self._run_brain_review_sequence()
         return self.get_state()
 
-    def retry_agent(self, agent_id: str, feedback: str = "") -> dict:
+    def retry_agent(self, agent_id: str, feedback: str = "", tab_id: str | None = None) -> dict:
+        self.check_controller_tab(tab_id)
         with self._lock:
             a = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
             if not a:
                 raise ValueError(f"Unknown agent {agent_id}")
             if not (a.get("subtask") or "").strip():
                 raise ValueError(f"{a['name']} has no subtask yet")
+            cnt = int(self._state.get("retry_counts", {}).get(agent_id, 0))
+            max_r = int(self._state.get("max_retries", 2))
+            if cnt >= max_r:
+                raise ValueError(f"Max retries ({max_r}) reached for {a['name']}")
+            self._state["retry_counts"][agent_id] = cnt + 1
+            if (tab_id or "").strip():
+                self._state["controller_tab_id"] = str(tab_id).strip()
             fb = feedback.strip() or str(a.get("retry_feedback") or "")
             a["retry_feedback"] = fb
             a["task_id"] = uuid.uuid4().hex[:8]
             a["status"] = "pending"
             self._global_cancel.clear()
+            self._total_timeout_reason = ""
             self._state["run_state"] = "Running"
+            if not self._state.get("run_started_at"):
+                self._state["run_started_at"] = time.time()
             self._state["brain"]["stage"] = "Dispatch"
             self._state["brain"]["review_status"] = "Retrying worker..."
             self._state["banner_error"] = None
@@ -1583,6 +1743,7 @@ class SessionStore:
                     sandboxes_to_clean.append(sb)
             else:
                 self._global_cancel.set()
+                self._state["controller_tab_id"] = ""
                 for ev in self._cancel_events.values():
                     ev.set()
                 sandboxes_to_clean = list(self._active_sandboxes.values())
@@ -1605,13 +1766,21 @@ class SessionStore:
 
     def _resolve_staged_locked(self) -> list[dict]:
         comp = self._state.get("comp_result") or {}
+        if comp.get("staged_error"):
+            raise ValueError(str(comp["staged_error"]))
         staged = comp.get("staged_files") or []
-        if not staged and self._state["comp_mode"] == "race":
+        if self._state["comp_mode"] == "race":
             winner_id = comp.get("winner_id")
+            if winner_id:
+                persisted, p_err = comp_engine.load_race_staged(self.cwd, self._state.get("run_id") or "", winner_id)
+                if p_err:
+                    raise ValueError(p_err)
+                if persisted:
+                    return persisted
             cand = next((c for c in comp.get("candidates") or [] if c["agent_id"] == winner_id), None)
             if not cand:
                 raise ValueError("No winning Race candidate selected")
-            if cand.get("race_workdir") and Path(cand["race_workdir"]).is_dir():
+            if not staged and cand.get("race_workdir") and Path(cand["race_workdir"]).is_dir():
                 staged = comp_engine.collect_staged_files(Path(cand["race_workdir"]), cand.get("files") or [])
         return staged
 

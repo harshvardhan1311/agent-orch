@@ -450,7 +450,7 @@ class AgentOrchE2ETests(unittest.TestCase):
         self.assertEqual(c_apv9, 202)
         _wait_until(store, lambda s: s["comp_result"] is not None and s["brain"]["stage"] == "Final")
         c_br, br_st = asyncio.run(_asgi(app, "POST", "/api/comp/resolve", {"path": "shared.py", "choice": "brain"}))
-        self.assertEqual(c_br, 200)
+        self.assertEqual(c_br, 200, f"resolve failed: {br_st}; comp={store.get_state().get('comp_result')}; agents={[(a['id'], a['status'], a.get('verify_error')) for a in store.get_state().get('agents', [])]}")
         self.assertEqual(br_st["comp_result"]["overall"], "PASS")
         self.assertEqual(br_st["run_state"], "Done")
 

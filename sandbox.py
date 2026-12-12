@@ -7,8 +7,22 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
+
+_GIT_LOCK_GUARD = threading.Lock()
+_GIT_LOCKS: dict[Path, threading.RLock] = {}
+
+
+def _repo_lock(repo_root: Path) -> threading.RLock:
+    key = repo_root.resolve()
+    with _GIT_LOCK_GUARD:
+        lk = _GIT_LOCKS.get(key)
+        if lk is None:
+            lk = threading.RLock()
+            _GIT_LOCKS[key] = lk
+        return lk
 
 import redact
 import runner
@@ -116,32 +130,35 @@ def snapshot_dirty_tree(cwd: str | Path, run_id: str) -> tuple[str, Path] | None
     if idx_file.exists():
         idx_file.unlink()
     env = {"GIT_INDEX_FILE": str(idx_file)}
-    try:
-        has_head = _has_head(git_bin, repo_root)
-        if has_head:
-            _git(git_bin, ["read-tree", "HEAD"], repo_root, env=env)
-        add_res = _git(git_bin, ["add", "-A", "--", ".", *_EXCLUDE_PATHSPECS], repo_root, env=env)
-        if add_res.returncode != 0:
-            _git(git_bin, ["add", "-A"], repo_root, env=env)
-        tree_res = _git(git_bin, ["write-tree"], repo_root, env=env)
-        tree_sha = tree_res.stdout.strip()
-        if tree_res.returncode != 0 or not tree_sha:
-            raise RuntimeError(f"git write-tree failed: {tree_res.stderr.strip()}")
-        commit_args = ["commit-tree", tree_sha]
-        if has_head:
-            commit_args.extend(["-p", "HEAD"])
-        commit_args.extend(["-m", f"orch-snapshot-{run_id}"])
-        commit_res = _git(git_bin, commit_args, repo_root)
-        commit_sha = commit_res.stdout.strip()
-        if commit_res.returncode != 0 or not commit_sha:
-            raise RuntimeError(f"git commit-tree failed: {commit_res.stderr.strip()}")
-        return commit_sha, repo_root
-    finally:
+    with _repo_lock(repo_root):
         try:
-            if idx_file.exists():
-                idx_file.unlink()
-        except OSError:
-            pass
+            has_head = _has_head(git_bin, repo_root)
+            if has_head:
+                _git(git_bin, ["read-tree", "HEAD"], repo_root, env=env)
+            add_res = _git(git_bin, ["add", "-A", "--", ".", *_EXCLUDE_PATHSPECS], repo_root, env=env)
+            if add_res.returncode != 0:
+                _git(git_bin, ["add", "-A"], repo_root, env=env)
+            tree_res = _git(git_bin, ["write-tree"], repo_root, env=env)
+            tree_sha = tree_res.stdout.strip()
+            if tree_res.returncode != 0 or not tree_sha:
+                raise RuntimeError(f"git write-tree failed: {tree_res.stderr.strip()}")
+            commit_args = ["commit-tree", tree_sha]
+            if has_head:
+                commit_args.extend(["-p", "HEAD"])
+            commit_args.extend(["-m", f"orch-snapshot-{run_id}"])
+            commit_res = _git(git_bin, commit_args, repo_root)
+            commit_sha = commit_res.stdout.strip()
+            if commit_res.returncode != 0 or not commit_sha:
+                raise RuntimeError(f"git commit-tree failed: {commit_res.stderr.strip()}")
+            return commit_sha, repo_root
+        finally:
+            try:
+                if idx_file.exists():
+                    idx_file.unlink()
+                if tmp_dir.is_dir() and not any(tmp_dir.iterdir()):
+                    tmp_dir.rmdir()
+            except OSError:
+                pass
 
 
 def _copy_workspace_files(src: Path, dst: Path) -> dict[str, bytes]:
@@ -231,20 +248,24 @@ class Sandbox:
                 base_commit, repo_root = snap
 
         if repo_root and base_commit and git_bin:
-            wt_root = (repo_root / ".orch" / "work" / run_id / agent_id).resolve()
-            if wt_root.exists():
-                _git(git_bin, ["worktree", "remove", "--force", str(wt_root)], repo_root)
-                _rmtree_win(wt_root)
-            wt_root.parent.mkdir(parents=True, exist_ok=True)
-            branch = f"orch/{run_id}/{agent_id}"
-            res = _git(git_bin, ["worktree", "add", "-B", branch, str(wt_root), base_commit], repo_root)
-            if res.returncode != 0:
-                _git(git_bin, ["worktree", "prune"], repo_root)
+            with _repo_lock(repo_root):
+                wt_root = (repo_root / ".orch" / "work" / run_id / agent_id).resolve()
+                if wt_root.exists():
+                    _git(git_bin, ["worktree", "remove", "--force", str(wt_root)], repo_root)
+                    _rmtree_win(wt_root)
+                wt_root.parent.mkdir(parents=True, exist_ok=True)
+                branch = f"orch/{run_id}/{agent_id}"
                 res = _git(git_bin, ["worktree", "add", "-B", branch, str(wt_root), base_commit], repo_root)
-            if res.returncode == 0:
-                rel_sub = ws.relative_to(repo_root) if ws != repo_root and ws.is_relative_to(repo_root) else Path()
-                ag_cwd = (wt_root / rel_sub).resolve()
-                return cls(ws, run_id, agent_id, "git", wt_root, ag_cwd, branch=branch, base_commit=base_commit, repo_root=repo_root)
+                for attempt in range(3):
+                    if res.returncode == 0:
+                        break
+                    time.sleep(0.05 * (attempt + 1))
+                    _git(git_bin, ["worktree", "prune"], repo_root)
+                    res = _git(git_bin, ["worktree", "add", "-B", branch, str(wt_root), base_commit], repo_root)
+                if res.returncode == 0:
+                    rel_sub = ws.relative_to(repo_root) if ws != repo_root and ws.is_relative_to(repo_root) else Path()
+                    ag_cwd = (wt_root / rel_sub).resolve()
+                    return cls(ws, run_id, agent_id, "git", wt_root, ag_cwd, branch=branch, base_commit=base_commit, repo_root=repo_root)
 
         tmp_root = Path(tempfile.mkdtemp(prefix=f"orch_{run_id}_{agent_id}_")).resolve()
         manifest = _copy_workspace_files(ws, tmp_root)
@@ -365,12 +386,13 @@ class Sandbox:
         if self.kind == "git" and self.repo_root:
             git_bin = shutil.which("git")
             if git_bin:
-                if self.worktree_root.exists():
-                    _git(git_bin, ["worktree", "remove", "--force", str(self.worktree_root)], self.repo_root)
-                _rmtree_win(self.worktree_root)
-                _git(git_bin, ["worktree", "prune"], self.repo_root)
-                if delete_branch and self.branch:
-                    _git(git_bin, ["branch", "-D", self.branch], self.repo_root)
+                with _repo_lock(self.repo_root):
+                    if self.worktree_root.exists():
+                        _git(git_bin, ["worktree", "remove", "--force", str(self.worktree_root)], self.repo_root)
+                    _rmtree_win(self.worktree_root)
+                    _git(git_bin, ["worktree", "prune"], self.repo_root)
+                    if delete_branch and self.branch:
+                        _git(git_bin, ["branch", "-D", self.branch], self.repo_root)
                 return
         _rmtree_win(self.worktree_root)
 
@@ -412,21 +434,22 @@ def cleanup_run(cwd: str | Path, run_id: str) -> None:
     repo_root = git_repo_root(cwd)
     git_bin = shutil.which("git")
     if repo_root and git_bin:
-        run_dir = repo_root / ".orch" / "work" / run_id
-        if run_dir.exists():
-            for child in list(run_dir.iterdir()):
-                _git(git_bin, ["worktree", "remove", "--force", str(child)], repo_root)
-                _rmtree_win(child)
-            _rmtree_win(run_dir)
-        _git(git_bin, ["worktree", "prune"], repo_root)
-        br_res = _git(git_bin, ["for-each-ref", "--format=%(refname:short)", f"refs/heads/orch/{run_id}/"], repo_root)
-        for br in br_res.stdout.splitlines():
-            b = br.strip()
-            if b:
-                _git(git_bin, ["branch", "-D", b], repo_root)
-        work_root = repo_root / ".orch" / "work"
-        if work_root.is_dir() and not any(work_root.iterdir()):
-            _rmtree_win(work_root)
+        with _repo_lock(repo_root):
+            run_dir = repo_root / ".orch" / "work" / run_id
+            if run_dir.exists():
+                for child in list(run_dir.iterdir()):
+                    _git(git_bin, ["worktree", "remove", "--force", str(child)], repo_root)
+                    _rmtree_win(child)
+                _rmtree_win(run_dir)
+            _git(git_bin, ["worktree", "prune"], repo_root)
+            br_res = _git(git_bin, ["for-each-ref", "--format=%(refname:short)", f"refs/heads/orch/{run_id}/"], repo_root)
+            for br in br_res.stdout.splitlines():
+                b = br.strip()
+                if b:
+                    _git(git_bin, ["branch", "-D", b], repo_root)
+            work_root = repo_root / ".orch" / "work"
+            if work_root.is_dir() and not any(work_root.iterdir()):
+                _rmtree_win(work_root)
 
 
 def cleanup_orphaned_worktrees(cwd: str | Path, require_lock: bool = False) -> None:
@@ -439,17 +462,24 @@ def cleanup_orphaned_worktrees(cwd: str | Path, require_lock: bool = False) -> N
     git_bin = shutil.which("git")
     if not repo_root or not git_bin:
         return
-    work_root = repo_root / ".orch" / "work"
-    if work_root.is_dir():
-        for run_dir in list(work_root.iterdir()):
-            if run_dir.is_dir():
-                cleanup_run(repo_root, run_dir.name)
-        if work_root.is_dir() and not any(work_root.iterdir()):
-            _rmtree_win(work_root)
-    else:
-        _git(git_bin, ["worktree", "prune"], repo_root)
-    br_res = _git(git_bin, ["for-each-ref", "--format=%(refname:short)", "refs/heads/orch/"], repo_root)
-    for br in br_res.stdout.splitlines():
-        b = br.strip()
-        if b:
-            _git(git_bin, ["branch", "-D", b], repo_root)
+    with _repo_lock(repo_root):
+        work_root = repo_root / ".orch" / "work"
+        if work_root.is_dir():
+            for run_dir in list(work_root.iterdir()):
+                if run_dir.is_dir():
+                    cleanup_run(repo_root, run_dir.name)
+            if work_root.is_dir() and not any(work_root.iterdir()):
+                _rmtree_win(work_root)
+        else:
+            _git(git_bin, ["worktree", "prune"], repo_root)
+        br_res = _git(git_bin, ["for-each-ref", "--format=%(refname:short)", "refs/heads/orch/"], repo_root)
+        for br in br_res.stdout.splitlines():
+            b = br.strip()
+            if b:
+                _git(git_bin, ["branch", "-D", b], repo_root)
+        tmp_dir = repo_root / ".orch" / "tmp"
+        if tmp_dir.is_dir():
+            _rmtree_win(tmp_dir)
+        stale_race = repo_root / ".agent-orch" / "race"
+        if stale_race.is_dir():
+            _rmtree_win(stale_race)

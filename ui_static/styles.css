@@ -1695,6 +1695,12 @@ textarea,
   font-size: 11px;
 }
 
+.elapsed-label {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
 .apply-warnings {
   padding: 0 12px 6px;
   display: flex;

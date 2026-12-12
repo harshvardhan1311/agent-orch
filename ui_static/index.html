@@ -33,6 +33,8 @@
         <span id="run-state-text">Idle</span>
       </span>
 
+      <span id="run-elapsed-chip" class="elapsed-label mono" title="Elapsed run time / max_total_run_sec limit" hidden>0s / 1800s</span>
+
       <span id="sse-chip" class="status-chip sse-chip" data-kind="connecting" role="status" aria-live="polite" hidden>
         <svg class="chip-icon" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M3 8a5 5 0 0 1 8.5-3.5M13 8a5 5 0 0 1-8.5 3.5" stroke-linecap="round"></path></svg>
         <span id="sse-chip-text">Reconnecting...</span>
@@ -211,6 +213,13 @@
         </div>
       </div>
 
+      <div id="second-tab-banner" class="inline-banner is-warn" role="status" hidden>
+        <div class="banner-text">
+          <strong>Read-only tab</strong>
+          <span>This workspace is controlled by another tab.</span>
+        </div>
+      </div>
+
       <div id="brain-fallback-banner" class="inline-banner is-warn" role="status" hidden>
         <div class="banner-text">
           <strong>Standalone fallback</strong>
@@ -230,7 +239,10 @@
         <div class="context-tray-head">
           <span class="context-label">Context</span>
           <span id="context-budget-label" class="context-budget">0 tok</span>
-          <button id="context-add-btn" class="btn btn-xs" type="button" aria-haspopup="dialog" title="Attach project files or folders (+ Add)">+ Add</button>
+          <div class="btn-row">
+            <button id="context-clear-btn" class="btn btn-xs" type="button" title="Clear attached files and temporary uploads" hidden>Clear attachments</button>
+            <button id="context-add-btn" class="btn btn-xs" type="button" aria-haspopup="dialog" title="Attach project files or folders (+ Add)">+ Add</button>
+          </div>
         </div>
         <div id="context-chips" class="context-chips"></div>
       </section>

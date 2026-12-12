@@ -10,6 +10,8 @@ import string
 import subprocess
 import uuid
 
+import yaml
+
 SKIP_DIRS = {
     ".git",
     ".orch",
@@ -59,7 +61,20 @@ EXCLUDED_PATTERNS = (
 
 MAX_CONTEXT_FILE_BYTES = 131072  # 128 KB per file read
 MAX_UPLOAD_BYTES = 524288        # 512 KB per dropped attachment
-CONTEXT_TOKEN_BUDGET = 12000     # ~48 KB text budget
+CONTEXT_TOKEN_BUDGET = 12000     # default ~48 KB text budget
+
+
+def get_context_token_budget() -> int:
+    """Return max_context_tokens from config.yaml, falling back to CONTEXT_TOKEN_BUDGET."""
+    cfg_path = Path(__file__).resolve().parent / "config.yaml"
+    try:
+        if cfg_path.is_file():
+            raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+            if isinstance(raw, dict) and raw.get("max_context_tokens"):
+                return max(500, int(raw["max_context_tokens"]))
+    except Exception:
+        pass
+    return CONTEXT_TOKEN_BUDGET
 
 
 def is_excluded_secret(rel_or_name: str) -> bool:
@@ -292,14 +307,20 @@ def inspect_context_item(project_root: str | Path, rel_path: str) -> dict:
     }
 
 
-def read_context_snippets(project_root: str | Path, context_items: list[dict], redact_fn=None) -> tuple[str, dict]:
+def read_context_snippets(
+    project_root: str | Path,
+    context_items: list[dict],
+    redact_fn=None,
+    budget_tokens: int | None = None,
+) -> tuple[str, dict]:
     """Read attached context files up to token budget and return (prompt_block, stats)."""
     root = Path(project_root).resolve()
     chunks: list[str] = []
     total_size = 0
     total_tokens = 0
     used_chars = 0
-    char_budget = CONTEXT_TOKEN_BUDGET * 4
+    eff_budget = max(500, int(budget_tokens)) if budget_tokens is not None else get_context_token_budget()
+    char_budget = eff_budget * 4
 
     for item in context_items or []:
         rel = str(item.get("path") or "").strip()
@@ -344,8 +365,8 @@ def read_context_snippets(project_root: str | Path, context_items: list[dict], r
         "count": len(context_items or []),
         "total_size": total_size,
         "total_tokens": total_tokens,
-        "budget_tokens": CONTEXT_TOKEN_BUDGET,
-        "over_budget": total_tokens > CONTEXT_TOKEN_BUDGET,
+        "budget_tokens": eff_budget,
+        "over_budget": total_tokens > eff_budget,
     }
     return "\n\n".join(chunks), stats
 
