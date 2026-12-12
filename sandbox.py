@@ -55,7 +55,7 @@ def _rmtree_win(path: Path) -> None:
         except OSError:
             pass
 
-    for attempt in range(3):
+    for attempt in range(5):
         try:
             shutil.rmtree(path, onexc=_on_err)
             return
@@ -277,55 +277,56 @@ class Sandbox:
         if self.kind == "git" and self.repo_root:
             git_bin = shutil.which("git")
             if git_bin and self.worktree_root.exists():
-                _git(git_bin, ["add", "-A", "--", ".", *_EXCLUDE_PATHSPECS], self.worktree_root)
-                st = _git(git_bin, ["status", "--porcelain", "-uall", "--", ".", *_EXCLUDE_PATHSPECS], self.worktree_root)
-                if st.stdout.strip():
-                    _git(
-                        git_bin,
-                        ["-c", "user.name=agent-orch", "-c", "user.email=orch@local", "commit", "-m", f"orch-{self.agent_id}", "--allow-empty"],
-                        self.worktree_root,
-                    )
-                head_res = _git(git_bin, ["rev-parse", "HEAD"], self.worktree_root)
-                self.head_commit = head_res.stdout.strip() or self.base_commit
+                with _repo_lock(self.repo_root):
+                    _git(git_bin, ["add", "-A", "--", ".", *_EXCLUDE_PATHSPECS], self.worktree_root)
+                    st = _git(git_bin, ["status", "--porcelain", "-uall", "--", ".", *_EXCLUDE_PATHSPECS], self.worktree_root)
+                    if st.stdout.strip():
+                        _git(
+                            git_bin,
+                            ["-c", "user.name=agent-orch", "-c", "user.email=orch@local", "commit", "-m", f"orch-{self.agent_id}", "--allow-empty"],
+                            self.worktree_root,
+                        )
+                    head_res = _git(git_bin, ["rev-parse", "HEAD"], self.worktree_root)
+                    self.head_commit = head_res.stdout.strip() or self.base_commit
 
-                rel_sub = self.agent_cwd.relative_to(self.worktree_root) if self.agent_cwd != self.worktree_root else Path()
-                prefix = f"{rel_sub.as_posix()}/" if str(rel_sub) != "." else ""
+                    rel_sub = self.agent_cwd.relative_to(self.worktree_root) if self.agent_cwd != self.worktree_root else Path()
+                    prefix = f"{rel_sub.as_posix()}/" if str(rel_sub) != "." else ""
 
-                names_res = _git(git_bin, ["diff", "--name-status", self.base_commit, self.head_commit], self.worktree_root)
-                changed: list[str] = []
-                deleted: list[str] = []
-                for line in names_res.stdout.splitlines():
-                    parts = line.split("\t")
-                    if len(parts) < 2:
-                        continue
-                    code, raw_p = parts[0], parts[-1]
-                    rel = Path(raw_p).as_posix().removeprefix(prefix)
-                    if any(rel == s or rel.startswith(f"{s}/") for s in SKIP_COPY) or ".egg-info/" in rel:
-                        continue
-                    changed.append(rel)
-                    if code.startswith("D"):
-                        deleted.append(rel)
+                    names_res = _git(git_bin, ["diff", "--name-status", self.base_commit, self.head_commit], self.worktree_root)
+                    changed: list[str] = []
+                    deleted: list[str] = []
+                    for line in names_res.stdout.splitlines():
+                        parts = line.split("\t")
+                        if len(parts) < 2:
+                            continue
+                        code, raw_p = parts[0], parts[-1]
+                        rel = Path(raw_p).as_posix().removeprefix(prefix)
+                        if any(rel == s or rel.startswith(f"{s}/") for s in SKIP_COPY) or ".egg-info/" in rel:
+                            continue
+                        changed.append(rel)
+                        if code.startswith("D"):
+                            deleted.append(rel)
 
-                oos = [f for f in changed if allowed and not runner._is_path_allowed(f, allowed)]
-                diff_args = ["diff", self.base_commit, self.head_commit]
-                if changed:
-                    diff_args.extend(["--", *changed])
-                diff_full = _git(git_bin, diff_args, self.agent_cwd).stdout if changed else ""
-                stat_txt = _git(git_bin, ["diff", "--stat", self.base_commit, self.head_commit, "--", *changed], self.agent_cwd).stdout.strip() if changed else ""
-                added_lines, removed_lines = count_diff_lines(diff_full)
-                snapshots = self._snapshot_files(changed, deleted)
-                return {
-                    "files_changed": changed,
-                    "deleted_files": deleted,
-                    "out_of_scope_files": oos,
-                    "diff_stat": redact.redact_secrets(stat_txt),
-                    "diff_preview": redact.redact_secrets(diff_full)[:max_diff],
-                    "lines_added": added_lines,
-                    "lines_deleted": removed_lines,
-                    "branch": self.branch,
-                    "commit": self.head_commit,
-                    "snapshots": snapshots,
-                }
+                    oos = [f for f in changed if allowed and not runner._is_path_allowed(f, allowed)]
+                    diff_args = ["diff", self.base_commit, self.head_commit]
+                    if changed:
+                        diff_args.extend(["--", *changed])
+                    diff_full = _git(git_bin, diff_args, self.agent_cwd).stdout if changed else ""
+                    stat_txt = _git(git_bin, ["diff", "--stat", self.base_commit, self.head_commit, "--", *changed], self.agent_cwd).stdout.strip() if changed else ""
+                    added_lines, removed_lines = count_diff_lines(diff_full)
+                    snapshots = self._snapshot_files(changed, deleted)
+                    return {
+                        "files_changed": changed,
+                        "deleted_files": deleted,
+                        "out_of_scope_files": oos,
+                        "diff_stat": redact.redact_secrets(stat_txt),
+                        "diff_preview": redact.redact_secrets(diff_full)[:max_diff],
+                        "lines_added": added_lines,
+                        "lines_deleted": removed_lines,
+                        "branch": self.branch,
+                        "commit": self.head_commit,
+                        "snapshots": snapshots,
+                    }
 
         # Copy-sandbox diffing
         after = _scan_dir_files(self.agent_cwd)

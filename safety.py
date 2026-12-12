@@ -21,8 +21,25 @@ _SHELL_META_RE = re.compile(r"([&|><;`^%()]|\$\()")
 _PID_LOCK = threading.Lock()
 _LOCK_HANDLE_LOCK = threading.Lock()
 _HELD_LOCKS: dict[Path, dict] = {}
+_JOB_LOCK = threading.Lock()
 _JOB_HANDLE = None
 _WORKER_CTX = threading.local()
+
+
+def _atomic_replace(tmp: Path, fp: Path) -> None:
+    """Replace target file with brief retry on transient Windows file-lock errors."""
+    for attempt in range(4):
+        try:
+            tmp.replace(fp)
+            return
+        except PermissionError:
+            if attempt >= 3:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            time.sleep(0.03 * (attempt + 1))
 
 
 class worker_context:
@@ -334,59 +351,60 @@ def _ensure_job_object():
     global _JOB_HANDLE
     if os.name != "nt":
         return None
-    if _JOB_HANDLE is not None:
+    with _JOB_LOCK:
+        if _JOB_HANDLE is not None:
+            return _JOB_HANDLE
+        try:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+            class _IO_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("ReadOperationCount", ctypes.c_uint64),
+                    ("WriteOperationCount", ctypes.c_uint64),
+                    ("OtherOperationCount", ctypes.c_uint64),
+                    ("ReadTransferCount", ctypes.c_uint64),
+                    ("WriteTransferCount", ctypes.c_uint64),
+                    ("OtherTransferCount", ctypes.c_uint64),
+                ]
+
+            class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wintypes.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD),
+                ]
+
+            class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                    ("IoInfo", _IO_COUNTERS),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            k32.CreateJobObjectW.restype = wintypes.HANDLE
+            k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+            k32.SetInformationJobObject.restype = wintypes.BOOL
+            job = k32.CreateJobObjectW(None, None)
+            if not job:
+                return None
+            info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                k32.CloseHandle(job)
+                return None
+            _JOB_HANDLE = job
+        except Exception:
+            _JOB_HANDLE = None
         return _JOB_HANDLE
-    try:
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-
-        class _IO_COUNTERS(ctypes.Structure):
-            _fields_ = [
-                ("ReadOperationCount", ctypes.c_uint64),
-                ("WriteOperationCount", ctypes.c_uint64),
-                ("OtherOperationCount", ctypes.c_uint64),
-                ("ReadTransferCount", ctypes.c_uint64),
-                ("WriteTransferCount", ctypes.c_uint64),
-                ("OtherTransferCount", ctypes.c_uint64),
-            ]
-
-        class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
-            _fields_ = [
-                ("PerProcessUserTimeLimit", ctypes.c_int64),
-                ("PerJobUserTimeLimit", ctypes.c_int64),
-                ("LimitFlags", wintypes.DWORD),
-                ("MinimumWorkingSetSize", ctypes.c_size_t),
-                ("MaximumWorkingSetSize", ctypes.c_size_t),
-                ("ActiveProcessLimit", wintypes.DWORD),
-                ("Affinity", ctypes.c_size_t),
-                ("PriorityClass", wintypes.DWORD),
-                ("SchedulingClass", wintypes.DWORD),
-            ]
-
-        class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
-            _fields_ = [
-                ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
-                ("IoInfo", _IO_COUNTERS),
-                ("ProcessMemoryLimit", ctypes.c_size_t),
-                ("JobMemoryLimit", ctypes.c_size_t),
-                ("PeakProcessMemoryUsed", ctypes.c_size_t),
-                ("PeakJobMemoryUsed", ctypes.c_size_t),
-            ]
-
-        k32.CreateJobObjectW.restype = wintypes.HANDLE
-        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
-        k32.SetInformationJobObject.restype = wintypes.BOOL
-        job = k32.CreateJobObjectW(None, None)
-        if not job:
-            return None
-        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
-            k32.CloseHandle(job)
-            return None
-        _JOB_HANDLE = job
-    except Exception:
-        _JOB_HANDLE = None
-    return _JOB_HANDLE
 
 
 def attach_to_job(proc: subprocess.Popen) -> bool:
@@ -551,7 +569,10 @@ def register_pid(
         cur.append(entry)
         tmp = fp.with_suffix(f".{uuid.uuid4().hex[:6]}.tmp")
         tmp.write_text(json.dumps(cur, indent=2), encoding="utf-8")
-        tmp.replace(fp)
+        try:
+            _atomic_replace(tmp, fp)
+        except OSError:
+            pass
 
 
 def unregister_pid(root: Path, pid: int) -> None:
@@ -567,7 +588,10 @@ def unregister_pid(root: Path, pid: int) -> None:
         if nxt:
             tmp = fp.with_suffix(f".{uuid.uuid4().hex[:6]}.tmp")
             tmp.write_text(json.dumps(nxt, indent=2), encoding="utf-8")
-            tmp.replace(fp)
+            try:
+                _atomic_replace(tmp, fp)
+            except OSError:
+                pass
         else:
             try:
                 fp.unlink()
@@ -690,7 +714,7 @@ def acquire_server_lock(cwd: str | Path, port: int = 0) -> dict:
         }
         tmp = fp.with_suffix(f".{uuid.uuid4().hex[:6]}.tmp")
         tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        tmp.replace(fp)
+        _atomic_replace(tmp, fp)
         _HELD_LOCKS[root] = payload
         return payload
 

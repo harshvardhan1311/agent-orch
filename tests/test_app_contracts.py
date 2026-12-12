@@ -5,13 +5,19 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import time
 import unittest
 from unittest import mock
 
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 import comp_engine
 import runner
+import sandbox
 import session_store
 import ui_server
 
@@ -62,14 +68,32 @@ async def _asgi_call(app, method: str, path: str, body: bytes = b"", headers: di
 
 class AgentOrchContractTests(unittest.TestCase):
     def setUp(self) -> None:
+        self._temp_before = {p.name for p in Path(tempfile.gettempdir()).glob("orch_*")}
+        self._stores: list[session_store.SessionStore] = []
+        self._extra_dirs: list[Path] = []
         self.tmp = Path(tempfile.mkdtemp(prefix="agent_orch_test_"))
         (self.tmp / "app.py").write_text("def hi():\n    return 'ok'\n", encoding="utf-8")
 
     def tearDown(self) -> None:
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        for st in self._stores:
+            try:
+                st.close()
+            except Exception:
+                pass
+        sandbox.cleanup_orphaned_worktrees(self.tmp)
+        for d in self._extra_dirs:
+            sandbox._rmtree_win(d)
+        sandbox._rmtree_win(self.tmp)
+        leaked = {p.name for p in Path(tempfile.gettempdir()).glob("orch_*") if p.name not in self._temp_before}
+        self.assertEqual(leaked, set(), f"Leaked temp dirs: {sorted(leaked)}")
+
+    def _new_store(self) -> session_store.SessionStore:
+        st = session_store.SessionStore(str(self.tmp))
+        self._stores.append(st)
+        return st
 
     def test_origin_and_secret_safety(self) -> None:
-        store = session_store.SessionStore(str(self.tmp))
+        store = self._new_store()
         app = ui_server.create_app(str(self.tmp), store=store)
 
         with mock.patch.dict(os.environ, {"ANTIGRAVITY_CSRF_TOKEN": "secret-token-xyz-999"}):
@@ -87,26 +111,24 @@ class AgentOrchContractTests(unittest.TestCase):
             self.assertEqual(st_ok, 200)
 
     def test_trivial_and_ambiguous_inputs(self) -> None:
-        store = session_store.SessionStore(str(self.tmp))
+        store = self._new_store()
         store.set_brain_config(mode="standalone")
 
         store.submit_task("hi")
-        time.sleep(0.25)
-        st1 = store.get_state()
+        st1 = store.wait_for(lambda s: s["run_state"] == "Idle" and len(s["brain"]["messages"]) >= 2, timeout=8.0)
         self.assertEqual(st1["run_state"], "Idle")
         self.assertIsNone(st1["brain"]["plan"])
         self.assertTrue(all(a["status"] == "idle" for a in st1["agents"]))
 
         store.submit_task("fix it")
-        time.sleep(0.25)
-        st2 = store.get_state()
+        st2 = store.wait_for(lambda s: s["run_state"] == "Clarifying" and len(s["brain"]["choice_chips"]) >= 1, timeout=8.0)
         self.assertEqual(st2["run_state"], "Clarifying")
         self.assertLessEqual(len(st2["brain"]["choice_chips"]), 3)
         self.assertGreaterEqual(len(st2["brain"]["choice_chips"]), 1)
 
     def test_antigravity_link_fallback_on_missing_env(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True):
-            store = session_store.SessionStore(str(self.tmp))
+            store = self._new_store()
             st = store.get_state(refresh_link=True)
             link = st["brain"]["link"]
             self.assertFalse(link["available"])
@@ -115,7 +137,7 @@ class AgentOrchContractTests(unittest.TestCase):
 
     def test_split_auto_flow_single_agent_retry_and_persistence(self) -> None:
         with mock.patch.dict(os.environ, {"ORCH_FAKE": "1", "ORCH_FAKE_DELAY": "0.02"}):
-            store = session_store.SessionStore(str(self.tmp))
+            store = self._new_store()
             store.set_brain_config(mode="standalone")
 
             calls = []
@@ -152,38 +174,27 @@ class AgentOrchContractTests(unittest.TestCase):
                         ],
                     }
                 store.approve_plan()
-                deadline = time.time() + 8.0
-                while time.time() < deadline:
-                    cur = store.get_state()
-                    if cur["run_state"] in ("Done", "Error") and cur["brain"]["stage"] == "Final":
-                        break
-                    time.sleep(0.05)
-
-                cur = store.get_state()
+                cur = store.wait_for(lambda s: s["run_state"] in ("Done", "Error") and s["brain"]["stage"] == "Final", timeout=15.0)
                 self.assertEqual(cur["run_state"], "Error")
                 self.assertEqual(cur["comp_result"]["overall"], "FAIL")
                 a1_task_before = cur["agents"][0]["task_id"]
 
                 # Retrying agent-2 must NOT restart agent-1
                 store.retry_agent("agent-2", "Fix assertion")
-                deadline = time.time() + 8.0
-                while time.time() < deadline:
-                    cur2 = store.get_state()
-                    if cur2["run_state"] in ("Done", "Error") and len(calls) >= 3 and cur2["brain"]["stage"] == "Final":
-                        break
-                    time.sleep(0.05)
-                cur2 = store.get_state()
+                cur2 = store.wait_for(lambda s: s["run_state"] in ("Done", "Error") and len(calls) >= 3 and s["brain"]["stage"] == "Final", timeout=15.0)
                 self.assertEqual(cur2["agents"][0]["task_id"], a1_task_before)
                 self.assertEqual(len(calls), 3)
 
                 # Persistence across store reload
                 reloaded = session_store.SessionStore(str(self.tmp))
+                self._stores.append(reloaded)
                 rst = reloaded.get_state()
                 self.assertEqual(rst["agents"][0]["task_id"], a1_task_before)
                 self.assertIsNotNone(rst["comp_result"])
 
     def test_race_compare_and_confirmed_apply(self) -> None:
         r1 = comp_engine.prepare_race_workdir(self.tmp, "run1", "agent-1")
+        self._extra_dirs.append(r1)
         (r1 / "winner.py").write_text("VAL = 42\n", encoding="utf-8")
         agents = [
             {"id": "agent-1", "name": "Agent 1", "assigned": True, "status": "pass", "model_used": "google/gemini-3.6-flash", "duration_sec": 2.0, "verify_exit_code": 0, "files_changed": ["winner.py"], "out_of_scope_files": [], "diff": "+VAL = 42", "race_workdir": str(r1)},
@@ -193,7 +204,7 @@ class AgentOrchContractTests(unittest.TestCase):
         self.assertEqual(comp["winner_id"], "agent-1")
         self.assertEqual(comp["candidates"][0]["rank"], 1)
 
-        store = session_store.SessionStore(str(self.tmp))
+        store = self._new_store()
         with store._lock:
             store._state["comp_mode"] = "race"
             store._state["comp_result"] = comp

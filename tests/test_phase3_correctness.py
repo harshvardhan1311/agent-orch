@@ -41,6 +41,7 @@ async def _asgi(app, method: str, path: str, body: dict | None = None, headers: 
 
 class Phase3CorrectnessTests(unittest.TestCase):
     def setUp(self) -> None:
+        self._temp_before = {p.name for p in Path(tempfile.gettempdir()).glob("orch_*")}
         self._old_env = {k: os.environ.get(k) for k in ("ORCH_FAKE", "ORCH_FAKE_DELAY")}
         os.environ["ORCH_FAKE"] = "1"
         os.environ["ORCH_FAKE_DELAY"] = "0.02"
@@ -60,6 +61,10 @@ class Phase3CorrectnessTests(unittest.TestCase):
     def tearDown(self) -> None:
         for st in self.stores:
             try:
+                st.stop()
+            except Exception:
+                pass
+            try:
                 st.close()
             except Exception:
                 pass
@@ -70,6 +75,8 @@ class Phase3CorrectnessTests(unittest.TestCase):
             else:
                 os.environ[k] = v
         sandbox._rmtree_win(self.tmp)
+        leaked = {p.name for p in Path(tempfile.gettempdir()).glob("orch_*") if p.name not in self._temp_before}
+        self.assertEqual(leaked, set(), f"Leaked temp dirs: {sorted(leaked)}")
 
     def _new_store(self) -> session_store.SessionStore:
         st = session_store.SessionStore(str(self.repo))

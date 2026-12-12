@@ -3,9 +3,14 @@
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 import brain_adapter
 import comp_engine
@@ -17,6 +22,7 @@ import session_store
 
 class Phase2BrainTests(unittest.TestCase):
     def setUp(self) -> None:
+        self._temp_before = {p.name for p in Path(tempfile.gettempdir()).glob("orch_*")}
         self.tmp = Path(tempfile.mkdtemp(prefix="orch_p2_"))
         (self.tmp / "app.py").write_text("X = 1\n", encoding="utf-8")
 
@@ -24,6 +30,8 @@ class Phase2BrainTests(unittest.TestCase):
         safety.release_server_lock(self.tmp)
         sandbox.cleanup_orphaned_worktrees(self.tmp)
         sandbox._rmtree_win(self.tmp)
+        leaked = {p.name for p in Path(tempfile.gettempdir()).glob("orch_*") if p.name not in self._temp_before}
+        self.assertEqual(leaked, set(), f"Leaked temp dirs: {sorted(leaked)}")
 
     def test_handoff_only_link_and_message(self) -> None:
         with mock.patch.dict(os.environ, {"ORCH_FAKE": "1", "ORCH_FAKE_LINK": "ok"}):

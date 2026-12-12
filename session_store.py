@@ -5,6 +5,7 @@ import atexit
 import hashlib
 import json
 from pathlib import Path
+import tempfile
 import threading
 import time
 import uuid
@@ -94,20 +95,23 @@ def _discover_projects(default_cwd: Path) -> list[dict]:
     items: list[dict] = []
     seen: set[str] = set()
 
-    def _add(p: Path) -> None:
+    def _add(p: Path, check_parent_git: bool = False) -> None:
         rp = str(p.resolve())
         if rp in seen or not p.is_dir():
             return
         seen.add(rp)
-        info = fs_utils.validate_directory(rp)
-        items.append({"name": p.name or rp, "path": rp, "is_git_repo": info.get("is_git_repo", False)})
+        is_git = (p / ".git").exists()
+        if check_parent_git and not is_git:
+            is_git = fs_utils.validate_directory(rp).get("is_git_repo", False)
+        items.append({"name": p.name or rp, "path": rp, "is_git_repo": is_git})
 
-    _add(default_cwd)
+    _add(default_cwd, check_parent_git=True)
     for rec in fs_utils.load_recent_projects(APP_ROOT):
         _add(Path(rec["path"]))
 
     parent = default_cwd.parent
-    if parent.is_dir():
+    tmp_root = Path(tempfile.gettempdir()).resolve()
+    if parent.is_dir() and parent.resolve() != tmp_root:
         try:
             for p in sorted(parent.iterdir(), key=lambda x: x.name.lower()):
                 if len(items) >= 16:
@@ -132,6 +136,7 @@ class SessionStore:
         global _ATEXIT_REGISTERED
         self.cwd = Path(default_cwd).expanduser().resolve()
         self._lock = threading.RLock()
+        self._state_cv = threading.Condition(self._lock)
         self._listeners: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = set()
         self._cancel_events: dict[str, threading.Event] = {}
         self._active_sandboxes: dict[str, sandbox.Sandbox] = {}
@@ -145,6 +150,7 @@ class SessionStore:
         self._run_repo_root: Path | None = None
         self._run_base_manifest: dict[str, bytes] = {}
         self._owns_lock = False
+        self._closed = False
         if not _ATEXIT_REGISTERED:
             atexit.register(safety.release_all_held_locks)
             _ATEXIT_REGISTERED = True
@@ -156,9 +162,32 @@ class SessionStore:
         self._state = self._load_or_init()
 
     def close(self) -> None:
+        self._closed = True
+        with self._state_cv:
+            self._global_cancel.set()
+            for ev in self._cancel_events.values():
+                ev.set()
+            self._state_cv.notify_all()
         if self._owns_lock:
             safety.release_server_lock(self.cwd)
             self._owns_lock = False
+
+    def wait_for(self, predicate, timeout: float = 30.0) -> dict:
+        """Event-driven state wait using internal Condition (no fixed polling sleep)."""
+        deadline = time.monotonic() + timeout
+        with self._state_cv:
+            while True:
+                snap = dict(self._state)
+                snap["undo_available"] = bool(self._undo_stack)
+                if predicate(snap):
+                    return self.get_state()
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise AssertionError(
+                        f"Timed out after {timeout}s waiting for condition; "
+                        f"state={self._state.get('run_state')}/{self._state.get('brain', {}).get('stage')}"
+                    )
+                self._state_cv.wait(timeout=rem)
 
     def _state_file(self) -> Path:
         return self.cwd / ".agent-orch" / "session.json"
@@ -260,12 +289,26 @@ class SessionStore:
         return self._fresh_state()
 
     def _persist(self) -> None:
+        if self._closed or not self.cwd.is_dir():
+            return
         fp = self._state_file()
         fp.parent.mkdir(parents=True, exist_ok=True)
         tmp = fp.with_suffix(f".{uuid.uuid4().hex[:6]}.tmp")
         safe_state = redact.redact_obj(self._state)
         tmp.write_text(json.dumps(safe_state, indent=2), encoding="utf-8")
-        tmp.replace(fp)
+        for attempt in range(4):
+            try:
+                tmp.replace(fp)
+                break
+            except PermissionError:
+                if attempt >= 3:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    break
+                time.sleep(0.03 * (attempt + 1))
+        self._state_cv.notify_all()
 
     def _emit(self, event: str, payload: dict) -> None:
         raw = json.dumps(redact.redact_obj(payload))
@@ -278,6 +321,7 @@ class SessionStore:
                     dead.append((loop, q))
             for item in dead:
                 self._listeners.discard(item)
+            self._state_cv.notify_all()
 
     def _emit_run_state(self) -> None:
         with self._lock:
@@ -1382,26 +1426,31 @@ class SessionStore:
 
         threading.Thread(target=_watch_cancel, daemon=True).start()
 
-        with safety.worker_context(
-            approved_verify_cmds=approved_cmds,
-            run_id=run_id,
-            agent_id=agent_id,
-            context_block=ctx_block,
-            context_paths=ctx_paths,
-        ):
-            receipt = runner.run_worker(
-                task_spec=spec,
-                cwd=str(sb.agent_cwd),
-                tier=tier_hint,
-                target_files=target_files,
-                verify_cmd=verify_cmd,
-                task_id=task_id,
-                model_override=eff_model,
-                log_callback=on_chunk,
-                cancel_event=merged_cancel,
-                log_root=self.cwd,
-            )
-        merged_cancel.set()
+        try:
+            with safety.worker_context(
+                approved_verify_cmds=approved_cmds,
+                run_id=run_id,
+                agent_id=agent_id,
+                context_block=ctx_block,
+                context_paths=ctx_paths,
+            ):
+                receipt = runner.run_worker(
+                    task_spec=spec,
+                    cwd=str(sb.agent_cwd),
+                    tier=tier_hint,
+                    target_files=target_files,
+                    verify_cmd=verify_cmd,
+                    task_id=task_id,
+                    model_override=eff_model,
+                    log_callback=on_chunk,
+                    cancel_event=merged_cancel,
+                    log_root=self.cwd,
+                )
+        except Exception as exc:
+            err_msg = redact.redact_secrets(str(exc) or "Worker crashed")
+            receipt = {"status": "error", "duration_sec": 0.0, "model_used": eff_model, "verify_exit_code": -1, "verify_error_tail": err_msg}
+        finally:
+            merged_cancel.set()
 
         with self._lock:
             still_exists = any(x["id"] == agent_id for x in self._state["agents"])
@@ -1412,20 +1461,22 @@ class SessionStore:
             return {"status": "stopped"}
 
         cfg = runner.load_config()
-        sb_metrics = sb.finalize(target_files=target_files, max_diff=int(cfg.get("max_diff_chars", 5000)))
-        if comp_mode == "race":
-            comp_engine.persist_race_outputs(
-                self.cwd,
-                run_id,
-                agent_id,
-                sb.agent_cwd,
-                sb_metrics.get("files_changed") or [],
-                sb_metrics.get("deleted_files") or [],
-            )
-        # Keep git branch for Split integration until comp finishes, but remove worktree directory right away
-        with self._lock:
-            self._active_sandboxes.pop(agent_id, None)
-        sb.cleanup(delete_branch=(comp_mode == "race"))
+        try:
+            sb_metrics = sb.finalize(target_files=target_files, max_diff=int(cfg.get("max_diff_chars", 5000)))
+            if comp_mode == "race":
+                comp_engine.persist_race_outputs(
+                    self.cwd,
+                    run_id,
+                    agent_id,
+                    sb.agent_cwd,
+                    sb_metrics.get("files_changed") or [],
+                    sb_metrics.get("deleted_files") or [],
+                )
+        finally:
+            # Keep git branch for Split integration until comp finishes, but remove worktree directory right away
+            with self._lock:
+                self._active_sandboxes.pop(agent_id, None)
+            sb.cleanup(delete_branch=(comp_mode == "race"))
 
         files_changed = sb_metrics.get("files_changed") or receipt.get("files_changed") or []
         oos_files = sb_metrics.get("out_of_scope_files") or receipt.get("out_of_scope_files") or []

@@ -10,6 +10,11 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 import model_config
 import plan_engine
@@ -24,11 +29,14 @@ def _git(args: list[str], cwd: Path) -> subprocess.CompletedProcess:
 
 class CoreUnitTests(unittest.TestCase):
     def setUp(self) -> None:
+        self._temp_before = {p.name for p in Path(tempfile.gettempdir()).glob("orch_*")}
         self.tmp = Path(tempfile.mkdtemp(prefix="orch_unit_"))
 
     def tearDown(self) -> None:
         sandbox.cleanup_orphaned_worktrees(self.tmp)
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        sandbox._rmtree_win(self.tmp)
+        leaked = {p.name for p in Path(tempfile.gettempdir()).glob("orch_*") if p.name not in self._temp_before}
+        self.assertEqual(leaked, set(), f"Leaked temp dirs: {sorted(leaked)}")
 
     def _init_git_repo(self) -> Path:
         _git(["init"], self.tmp)

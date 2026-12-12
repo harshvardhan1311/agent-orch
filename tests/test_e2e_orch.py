@@ -6,10 +6,15 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 import sandbox
 import session_store
@@ -70,20 +75,26 @@ async def _asgi(app, method: str, path: str, payload: dict | None = None, header
 
 
 def _wait_until(store: session_store.SessionStore, pred, timeout: float = 30.0) -> dict:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        st = store.get_state()
-        if pred(st):
-            return st
-        time.sleep(0.05)
-    raise AssertionError(f"Timed out after {timeout}s waiting for condition; state={store.get_state().get('run_state')}/{store.get_state().get('brain', {}).get('stage')}")
+    return store.wait_for(pred, timeout=timeout)
 
 
 class AgentOrchE2ETests(unittest.TestCase):
     def setUp(self) -> None:
+        self._temp_before = {p.name for p in Path(tempfile.gettempdir()).glob("orch_*")}
         self._env_patch = mock.patch.dict(os.environ, {"ORCH_FAKE": "1", "ORCH_FAKE_DELAY": "0.05"})
         self._env_patch.start()
         self.tmp = Path(tempfile.mkdtemp(prefix="orch_e2e_"))
+        self._stores: list[session_store.SessionStore] = []
+        self._orig_store_init = session_store.SessionStore.__init__
+
+        test_ref = self
+
+        def _tracked_init(st_self, *a, **kw):
+            test_ref._orig_store_init(st_self, *a, **kw)
+            test_ref._stores.append(st_self)
+
+        self._store_patch = mock.patch.object(session_store.SessionStore, "__init__", _tracked_init)
+        self._store_patch.start()
         _git(["init"], self.tmp)
         _git(["config", "user.name", "Test"], self.tmp)
         _git(["config", "user.email", "test@local"], self.tmp)
@@ -95,9 +106,24 @@ class AgentOrchE2ETests(unittest.TestCase):
         _git(["commit", "-m", "init"], self.tmp)
 
     def tearDown(self) -> None:
+        self._store_patch.stop()
+        for st in self._stores:
+            try:
+                st.stop()
+            except Exception:
+                pass
+            try:
+                st.close()
+            except Exception:
+                pass
         sandbox.cleanup_orphaned_worktrees(self.tmp)
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        sandbox._rmtree_win(self.tmp)
+        if self.tmp.exists():
+            time.sleep(0.25)
+            sandbox._rmtree_win(self.tmp)
         self._env_patch.stop()
+        leaked = {p.name for p in Path(tempfile.gettempdir()).glob("orch_*") if p.name not in self._temp_before}
+        self.assertEqual(leaked, set(), f"Leaked temp dirs: {sorted(leaked)}")
 
     def test_01_split_happy_path_through_brain_final(self) -> None:
         store = session_store.SessionStore(str(self.tmp))
@@ -284,8 +310,12 @@ class AgentOrchE2ETests(unittest.TestCase):
             self.assertEqual(c7, 200)
             self.assertTrue((proj2 / "main.py").is_file())
         finally:
+            try:
+                store.close()
+            except Exception:
+                pass
             sandbox.cleanup_orphaned_worktrees(proj2)
-            shutil.rmtree(proj2, ignore_errors=True)
+            sandbox._rmtree_win(proj2)
 
     def test_06_security_traversal_symlink_escape_and_secret_rejection(self) -> None:
         outside = Path(tempfile.mkdtemp(prefix="orch_outside_"))
@@ -345,7 +375,7 @@ class AgentOrchE2ETests(unittest.TestCase):
                     c_sym, _ = asyncio.run(_asgi(app, "GET", "/api/fs/read?path=escape_link.txt"))
                     self.assertEqual(c_sym, 403)
         finally:
-            shutil.rmtree(outside, ignore_errors=True)
+            sandbox._rmtree_win(outside)
 
     def test_07_page_refresh_mid_run_restores_state(self) -> None:
         store1 = session_store.SessionStore(str(self.tmp))
@@ -473,6 +503,7 @@ class AgentOrchE2ETests(unittest.TestCase):
         asyncio.run(_asgi(app, "POST", "/api/plan/approve", {}))
         st_cap = _wait_until(store, lambda s: s["run_state"] == "Error" and s["brain"]["stage"] == "Final" and s["retry_counts"].get("agent-1", 0) >= 1)
         self.assertEqual(st_cap["retry_counts"].get("agent-1"), 1)
+        _wait_until(store, lambda s: s["run_state"] in ("Idle", "Done", "Error") and all(a.get("status") != "running" for a in s["agents"]))
 
 
 if __name__ == "__main__":

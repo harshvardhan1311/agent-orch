@@ -1,0 +1,152 @@
+﻿
+=== E2E RUN 1 / 5 (exit=0) ===
+python.exe : test_01_split_happy_path_through_brain_final 
+(__main__.AgentOrchE2ETests.test_01_split_happy_path_through_brain_final) ... ok
+At line:1 char:243
++ ... ; $i -le 5; $i++) { $r = & python tests/test_e2e_orch.py 2>&1; $rc =  ...
++                              ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (test_01_split_h...n_final) ... ok:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+test_02_split_overlapping_edits_conflict_resolve_verify_final 
+(__main__.AgentOrchE2ETests.test_02_split_overlapping_edits_conflict_resolve_verify_final) ... ok
+test_03_race_three_candidates_pick_winner_brain_review_final 
+(__main__.AgentOrchE2ETests.test_03_race_three_candidates_pick_winner_brain_review_final) ... ok
+test_04_remove_running_agent_kills_cleans_worktree_unassigns_and_undo 
+(__main__.AgentOrchE2ETests.test_04_remove_running_agent_kills_cleans_worktree_unassigns_and_undo) ... ok
+test_05_project_directory_init_git_context_attach_at_and_drop 
+(__main__.AgentOrchE2ETests.test_05_project_directory_init_git_context_attach_at_and_drop) ... ok
+test_06_security_traversal_symlink_escape_and_secret_rejection 
+(__main__.AgentOrchE2ETests.test_06_security_traversal_symlink_escape_and_secret_rejection) ... ok
+test_07_page_refresh_mid_run_restores_state (__main__.AgentOrchE2ETests.test_07_page_refresh_mid_run_restores_state) 
+... ok
+test_08_brain_link_fallback_handoff_failure_and_resend 
+(__main__.AgentOrchE2ETests.test_08_brain_link_fallback_handoff_failure_and_resend) ... ok
+test_09_overlap_fixes_rename_scope_auto_retry_and_ask_brain 
+(__main__.AgentOrchE2ETests.test_09_overlap_fixes_rename_scope_auto_retry_and_ask_brain) ... ok
+
+----------------------------------------------------------------------
+Ran 9 tests in 69.394s
+
+OK
+=== E2E RUN 2 / 5 (exit=0) ===
+python.exe : test_01_split_happy_path_through_brain_final 
+(__main__.AgentOrchE2ETests.test_01_split_happy_path_through_brain_final) ... ok
+At line:1 char:243
++ ... ; $i -le 5; $i++) { $r = & python tests/test_e2e_orch.py 2>&1; $rc =  ...
++                              ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (test_01_split_h...n_final) ... ok:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+test_02_split_overlapping_edits_conflict_resolve_verify_final 
+(__main__.AgentOrchE2ETests.test_02_split_overlapping_edits_conflict_resolve_verify_final) ... ok
+test_03_race_three_candidates_pick_winner_brain_review_final 
+(__main__.AgentOrchE2ETests.test_03_race_three_candidates_pick_winner_brain_review_final) ... ok
+test_04_remove_running_agent_kills_cleans_worktree_unassigns_and_undo 
+(__main__.AgentOrchE2ETests.test_04_remove_running_agent_kills_cleans_worktree_unassigns_and_undo) ... ok
+test_05_project_directory_init_git_context_attach_at_and_drop 
+(__main__.AgentOrchE2ETests.test_05_project_directory_init_git_context_attach_at_and_drop) ... ok
+test_06_security_traversal_symlink_escape_and_secret_rejection 
+(__main__.AgentOrchE2ETests.test_06_security_traversal_symlink_escape_and_secret_rejection) ... ok
+test_07_page_refresh_mid_run_restores_state (__main__.AgentOrchE2ETests.test_07_page_refresh_mid_run_restores_state) 
+... ok
+test_08_brain_link_fallback_handoff_failure_and_resend 
+(__main__.AgentOrchE2ETests.test_08_brain_link_fallback_handoff_failure_and_resend) ... ok
+test_09_overlap_fixes_rename_scope_auto_retry_and_ask_brain 
+(__main__.AgentOrchE2ETests.test_09_overlap_fixes_rename_scope_auto_retry_and_ask_brain) ... ok
+
+----------------------------------------------------------------------
+Ran 9 tests in 68.649s
+
+OK
+=== E2E RUN 3 / 5 (exit=0) ===
+python.exe : test_01_split_happy_path_through_brain_final 
+(__main__.AgentOrchE2ETests.test_01_split_happy_path_through_brain_final) ... ok
+At line:1 char:243
++ ... ; $i -le 5; $i++) { $r = & python tests/test_e2e_orch.py 2>&1; $rc =  ...
++                              ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (test_01_split_h...n_final) ... ok:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+test_02_split_overlapping_edits_conflict_resolve_verify_final 
+(__main__.AgentOrchE2ETests.test_02_split_overlapping_edits_conflict_resolve_verify_final) ... ok
+test_03_race_three_candidates_pick_winner_brain_review_final 
+(__main__.AgentOrchE2ETests.test_03_race_three_candidates_pick_winner_brain_review_final) ... ok
+test_04_remove_running_agent_kills_cleans_worktree_unassigns_and_undo 
+(__main__.AgentOrchE2ETests.test_04_remove_running_agent_kills_cleans_worktree_unassigns_and_undo) ... ok
+test_05_project_directory_init_git_context_attach_at_and_drop 
+(__main__.AgentOrchE2ETests.test_05_project_directory_init_git_context_attach_at_and_drop) ... ok
+test_06_security_traversal_symlink_escape_and_secret_rejection 
+(__main__.AgentOrchE2ETests.test_06_security_traversal_symlink_escape_and_secret_rejection) ... ok
+test_07_page_refresh_mid_run_restores_state (__main__.AgentOrchE2ETests.test_07_page_refresh_mid_run_restores_state) 
+... ok
+test_08_brain_link_fallback_handoff_failure_and_resend 
+(__main__.AgentOrchE2ETests.test_08_brain_link_fallback_handoff_failure_and_resend) ... ok
+test_09_overlap_fixes_rename_scope_auto_retry_and_ask_brain 
+(__main__.AgentOrchE2ETests.test_09_overlap_fixes_rename_scope_auto_retry_and_ask_brain) ... ok
+
+----------------------------------------------------------------------
+Ran 9 tests in 68.545s
+
+OK
+=== E2E RUN 4 / 5 (exit=0) ===
+python.exe : test_01_split_happy_path_through_brain_final 
+(__main__.AgentOrchE2ETests.test_01_split_happy_path_through_brain_final) ... ok
+At line:1 char:243
++ ... ; $i -le 5; $i++) { $r = & python tests/test_e2e_orch.py 2>&1; $rc =  ...
++                              ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (test_01_split_h...n_final) ... ok:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+test_02_split_overlapping_edits_conflict_resolve_verify_final 
+(__main__.AgentOrchE2ETests.test_02_split_overlapping_edits_conflict_resolve_verify_final) ... ok
+test_03_race_three_candidates_pick_winner_brain_review_final 
+(__main__.AgentOrchE2ETests.test_03_race_three_candidates_pick_winner_brain_review_final) ... ok
+test_04_remove_running_agent_kills_cleans_worktree_unassigns_and_undo 
+(__main__.AgentOrchE2ETests.test_04_remove_running_agent_kills_cleans_worktree_unassigns_and_undo) ... ok
+test_05_project_directory_init_git_context_attach_at_and_drop 
+(__main__.AgentOrchE2ETests.test_05_project_directory_init_git_context_attach_at_and_drop) ... ok
+test_06_security_traversal_symlink_escape_and_secret_rejection 
+(__main__.AgentOrchE2ETests.test_06_security_traversal_symlink_escape_and_secret_rejection) ... ok
+test_07_page_refresh_mid_run_restores_state (__main__.AgentOrchE2ETests.test_07_page_refresh_mid_run_restores_state) 
+... ok
+test_08_brain_link_fallback_handoff_failure_and_resend 
+(__main__.AgentOrchE2ETests.test_08_brain_link_fallback_handoff_failure_and_resend) ... ok
+test_09_overlap_fixes_rename_scope_auto_retry_and_ask_brain 
+(__main__.AgentOrchE2ETests.test_09_overlap_fixes_rename_scope_auto_retry_and_ask_brain) ... ok
+
+----------------------------------------------------------------------
+Ran 9 tests in 69.070s
+
+OK
+=== E2E RUN 5 / 5 (exit=0) ===
+python.exe : test_01_split_happy_path_through_brain_final 
+(__main__.AgentOrchE2ETests.test_01_split_happy_path_through_brain_final) ... ok
+At line:1 char:243
++ ... ; $i -le 5; $i++) { $r = & python tests/test_e2e_orch.py 2>&1; $rc =  ...
++                              ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (test_01_split_h...n_final) ... ok:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+test_02_split_overlapping_edits_conflict_resolve_verify_final 
+(__main__.AgentOrchE2ETests.test_02_split_overlapping_edits_conflict_resolve_verify_final) ... ok
+test_03_race_three_candidates_pick_winner_brain_review_final 
+(__main__.AgentOrchE2ETests.test_03_race_three_candidates_pick_winner_brain_review_final) ... ok
+test_04_remove_running_agent_kills_cleans_worktree_unassigns_and_undo 
+(__main__.AgentOrchE2ETests.test_04_remove_running_agent_kills_cleans_worktree_unassigns_and_undo) ... ok
+test_05_project_directory_init_git_context_attach_at_and_drop 
+(__main__.AgentOrchE2ETests.test_05_project_directory_init_git_context_attach_at_and_drop) ... ok
+test_06_security_traversal_symlink_escape_and_secret_rejection 
+(__main__.AgentOrchE2ETests.test_06_security_traversal_symlink_escape_and_secret_rejection) ... ok
+test_07_page_refresh_mid_run_restores_state (__main__.AgentOrchE2ETests.test_07_page_refresh_mid_run_restores_state) 
+... ok
+test_08_brain_link_fallback_handoff_failure_and_resend 
+(__main__.AgentOrchE2ETests.test_08_brain_link_fallback_handoff_failure_and_resend) ... ok
+test_09_overlap_fixes_rename_scope_auto_retry_and_ask_brain 
+(__main__.AgentOrchE2ETests.test_09_overlap_fixes_rename_scope_auto_retry_and_ask_brain) ... ok
+
+----------------------------------------------------------------------
+Ran 9 tests in 68.666s
+
+OK
+FLAKES=0 / 5

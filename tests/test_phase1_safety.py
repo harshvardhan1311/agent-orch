@@ -13,6 +13,10 @@ import time
 import unittest
 from unittest import mock
 
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 import brain_adapter
 import comp_engine
 import redact
@@ -54,12 +58,15 @@ def _asgi(app, method: str, path: str, payload: dict | None = None):
 
 class Phase1SafetyTests(unittest.TestCase):
     def setUp(self) -> None:
+        self._temp_before = {p.name for p in Path(tempfile.gettempdir()).glob("orch_*")}
         self.tmp = Path(tempfile.mkdtemp(prefix="orch_p1_"))
 
     def tearDown(self) -> None:
         safety.release_server_lock(self.tmp)
         sandbox.cleanup_orphaned_worktrees(self.tmp)
         sandbox._rmtree_win(self.tmp)
+        leaked = {p.name for p in Path(tempfile.gettempdir()).glob("orch_*") if p.name not in self._temp_before}
+        self.assertEqual(leaked, set(), f"Leaked temp dirs: {sorted(leaked)}")
 
     def test_1a_redaction_every_pattern_every_sink(self) -> None:
         secrets = {
