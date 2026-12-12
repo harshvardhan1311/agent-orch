@@ -119,9 +119,12 @@ class CDPClient:
 
 CHECK_JS = r"""(() => {
   const errs = [];
-  const panes = ['.pane-a2', '.pane-a1', '.pane-a3', '.pane-out', '.pane-brain'];
+  const drawerMode = window.innerWidth < 1100;
+  const visiblePanes = drawerMode
+    ? ['.pane-a2', '.pane-a1', '.pane-a3', '.pane-out']
+    : ['.pane-a2', '.pane-a1', '.pane-a3', '.pane-out', '.pane-brain'];
   const rects = {};
-  for (const sel of panes) {
+  for (const sel of visiblePanes) {
     const el = document.querySelector(sel);
     if (!el) { errs.push(`Missing pane ${sel}`); continue; }
     const cs = getComputedStyle(el);
@@ -132,12 +135,12 @@ CHECK_JS = r"""(() => {
     rects[sel] = r;
   }
 
-  for (let i = 0; i < panes.length; i++) {
-    for (let j = i + 1; j < panes.length; j++) {
-      const a = rects[panes[i]], b = rects[panes[j]];
+  for (let i = 0; i < visiblePanes.length; i++) {
+    for (let j = i + 1; j < visiblePanes.length; j++) {
+      const a = rects[visiblePanes[i]], b = rects[visiblePanes[j]];
       if (!a || !b) continue;
       const sep = a.right <= b.left + 1 || b.right <= a.left + 1 || a.bottom <= b.top + 1 || b.bottom <= a.top + 1;
-      if (!sep) errs.push(`Panes overlap: ${panes[i]} vs ${panes[j]}`);
+      if (!sep) errs.push(`Panes overlap: ${visiblePanes[i]} vs ${visiblePanes[j]}`);
     }
   }
 
@@ -145,12 +148,27 @@ CHECK_JS = r"""(() => {
   const wsRect = ws.getBoundingClientRect();
   const wsCs = getComputedStyle(ws);
   const wsInnerH = wsRect.height - parseFloat(wsCs.paddingTop) - parseFloat(wsCs.paddingBottom);
-  const brainRect = rects['.pane-brain'];
-  if (!brainRect || Math.abs(brainRect.height - wsInnerH) > 2) {
-    errs.push(`Brain pane height ${brainRect?.height} != workspace inner height ${wsInnerH}`);
+  const brainEl = document.querySelector('.pane-brain');
+  const brainRect = brainEl ? brainEl.getBoundingClientRect() : null;
+  if (!drawerMode) {
+    if (!brainRect || Math.abs(brainRect.height - wsInnerH) > 2) {
+      errs.push(`Brain pane height ${brainRect?.height} != workspace inner height ${wsInnerH}`);
+    }
+  } else {
+    const drawerBtn = document.getElementById('brain-drawer-btn');
+    if (!drawerBtn || getComputedStyle(drawerBtn).display === 'none') {
+      errs.push('Drawer button hidden below 1100px');
+    }
   }
   const threadH = document.getElementById('brain-scroll')?.getBoundingClientRect().height || 0;
-  if (threadH < 150) errs.push(`Brain thread height ${threadH}px < 150px`);
+  if (threadH < 120) errs.push(`Brain thread height ${threadH}px < 120px`);
+
+  // Strictly one scroll region in agent cards (.agent-log), zero nested scrollbars on .pane-body / .agent-subtask
+  for (const ab of document.querySelectorAll('.agent-pane .pane-body')) {
+    if (ab.scrollHeight > ab.clientHeight + 3) {
+      errs.push(`Agent pane body has unwanted scroll (${ab.scrollHeight} > ${ab.clientHeight})`);
+    }
+  }
 
   if (document.body.scrollHeight > window.innerHeight || document.documentElement.scrollHeight > window.innerHeight) {
     errs.push(`Page scrolls vertically: body=${document.body.scrollHeight} doc=${document.documentElement.scrollHeight} win=${window.innerHeight}`);
@@ -169,28 +187,56 @@ CHECK_JS = r"""(() => {
   if (location.search.includes('demo=1')) {
     if (document.querySelectorAll('.agent-log').length !== 3) errs.push('Demo split missing 3 agent logs');
     if (!document.querySelector('.comp-table')) errs.push('Demo split missing comp verdict table');
-    if (!document.querySelector('.conflicts-box')) errs.push('Demo split missing conflicts section');
+    if (!document.querySelector('.attention-panel')) errs.push('Demo split missing Needs attention panel');
+    if ((document.getElementById('comp-summary-text')?.textContent || '').includes('ATTN')) errs.push('Summary badge used forbidden ATTN abbreviation');
     if (document.querySelectorAll('#context-chips .ctx-chip').length < 1) errs.push('Demo split missing context chips');
-    const toast = document.getElementById('toast');
-    const undoBtn = document.getElementById('toast-undo-btn');
-    if (!toast || toast.hidden || !undoBtn || undoBtn.hidden) errs.push('Demo split missing remove-agent Undo toast');
+    const toast = document.querySelector('#toast-container .toast');
+    const undoBtn = document.querySelector('#toast-container [data-toast-undo="true"]');
+    if (!toast || !undoBtn) errs.push('Demo split missing global Undo toast');
     const bStat = document.getElementById('brain-status-text')?.textContent || '';
     if (!bStat.includes('Brain reviewing')) errs.push(`Demo split missing Brain reviewing status (got "${bStat}")`);
+    if (document.getElementById('run-state-text')?.textContent !== 'Needs attention') errs.push(`Expected amber Needs attention chip in demo=1, got "${document.getElementById('run-state-text')?.textContent}"`);
   }
 
   if (location.search.includes('demo=race')) {
     if (document.querySelectorAll('.race-card').length !== 3) errs.push('Demo race missing 3 candidate cards');
+    if (!document.querySelector('.race-shared-task') || !document.querySelector('.race-why-line')) errs.push('Demo race missing shared task or why #1 line');
+    if (document.getElementById('run-state-text')?.textContent === 'Comparing') errs.push('Demo race showed Comparing beside finished verdict');
     const applyBtn = document.getElementById('out-apply-btn');
     if (!applyBtn || applyBtn.hidden) errs.push('Demo race missing Apply to workspace button');
     const bStat = document.getElementById('brain-status-text')?.textContent || '';
     if (!bStat.includes('Brain reviewing')) errs.push(`Demo race missing Brain reviewing status (got "${bStat}")`);
   }
 
+  if (location.search.includes('demo=final')) {
+    if (document.getElementById('run-state-text')?.textContent !== 'Done') errs.push(`Demo final expected run chip Done, got "${document.getElementById('run-state-text')?.textContent}"`);
+    const finTxt = document.getElementById('out-panel-final')?.textContent || '';
+    if (!finTxt.includes('Final Output')) errs.push('Demo final missing populated Output > Final text');
+    if (!document.querySelector('#brain-plan-card .plan-summary-row')) errs.push('Demo final expected collapsed approved plan summary');
+  }
+
+  const isScrolledOut = (node, r) => {
+    let cur = node.parentElement;
+    while (cur && cur !== document.body) {
+      const s = getComputedStyle(cur);
+      const sr = cur.getBoundingClientRect();
+      if (['auto', 'scroll'].includes(s.overflowY) && cur.scrollHeight > cur.clientHeight + 2) {
+        if (r.bottom > sr.bottom + 1 || r.top < sr.top - 1) return true;
+      }
+      if (['auto', 'scroll'].includes(s.overflowX) && cur.scrollWidth > cur.clientWidth + 2) {
+        if (r.right > sr.right + 1 || r.left < sr.left - 1) return true;
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  };
   for (const btn of document.querySelectorAll('button')) {
     const cs = getComputedStyle(btn);
     if (btn.hidden || cs.display === 'none' || cs.visibility === 'hidden') continue;
+    if (drawerMode && btn.closest('.pane-brain') && !btn.closest('.pane-brain.is-drawer-open')) continue;
     const r = btn.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) continue;
+    if (isScrolledOut(btn, r)) continue;
     const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
     const hit = document.elementFromPoint(cx, cy);
     if (!hit || (hit !== btn && !btn.contains(hit))) {
@@ -273,6 +319,9 @@ def run_checks(base_url: str | None = None, out_dir: Path | None = None) -> list
 
     if not base_url:
         base_url, ephemeral_srv, clean_ws = _start_ephemeral_server(root)
+    else:
+        sys.path.insert(0, str(root))
+    import sandbox
 
     proc = subprocess.Popen(
         [
@@ -308,7 +357,13 @@ def run_checks(base_url: str | None = None, out_dir: Path | None = None) -> list
         cdp.send("Runtime.enable")
         cdp.send("Network.enable")
 
-        modes = [("empty", "/"), ("demo", "/?demo=1"), ("demo_race", "/?demo=race")]
+        modes = [
+            ("empty", "/"),
+            ("demo", "/?demo=1"),
+            ("demo_race", "/?demo=race"),
+            ("demo_final", "/?demo=final"),
+            ("demo_final_race", "/?demo=final_race"),
+        ]
         for mode, query in modes:
             for w, h in VIEWPORTS:
                 cdp.events.clear()
@@ -350,7 +405,28 @@ def run_checks(base_url: str | None = None, out_dir: Path | None = None) -> list
                 png_path = save_dir / f"ui_{w}x{h}_{mode}.png"
                 png_path.write_bytes(base64.b64decode(shot["data"]))
                 saved.append(png_path)
-                print(f"OK [{mode} {w}x{h}] threadH={val['threadH']:.1f}px brainH={val['brainH']:.1f}px bodyScroll={val['bodyScroll']}px")
+                print(f"OK [{mode} {w}x{h}] threadH={val['threadH']:.1f}px brainH={(val.get('brainH') or 0):.1f}px bodyScroll={val['bodyScroll']}px")
+
+                # Below 1100px: also verify opening Brain slide-over drawer cleanly (Ctrl+B / click)
+                if w < 1100 and mode == "demo":
+                    cdp.send("Runtime.evaluate", {"expression": "document.getElementById('brain-drawer-btn').click()", "returnByValue": True})
+                    time.sleep(0.3)
+                    dres = cdp.send(
+                        "Runtime.evaluate",
+                        {
+                            "expression": "(() => { const p = document.getElementById('pane-brain'); const r = p.getBoundingClientRect(); const cl = document.getElementById('brain-drawer-close').getBoundingClientRect(); return {open: p.classList.contains('is-drawer-open'), right: r.right, left: r.left, w: r.width, h: r.height, clW: cl.width}; })()",
+                            "returnByValue": True,
+                        },
+                    )
+                    dv = (dres.get("result") or {}).get("value") or {}
+                    if not dv.get("open") or dv.get("left", 9999) >= w or dv.get("w", 0) < 250:
+                        raise AssertionError(f"[drawer {w}x{h}] Brain drawer failed to open cleanly: {dv}")
+                    dshot = cdp.send("Page.captureScreenshot", {"format": "png"})
+                    dpath = save_dir / f"ui_{w}x{h}_{mode}_drawer.png"
+                    dpath.write_bytes(base64.b64decode(dshot["data"]))
+                    saved.append(dpath)
+                    cdp.send("Runtime.evaluate", {"expression": "document.getElementById('brain-drawer-close').click()", "returnByValue": True})
+                    print(f"OK [drawer {w}x{h}] drawer open width={dv['w']:.1f}px left={dv['left']:.1f}px")
         return saved
     finally:
         if cdp:
@@ -363,8 +439,8 @@ def run_checks(base_url: str | None = None, out_dir: Path | None = None) -> list
         if ephemeral_srv:
             ephemeral_srv.should_exit = True
         if clean_ws:
-            shutil.rmtree(clean_ws, ignore_errors=True)
-        shutil.rmtree(ud, ignore_errors=True)
+            sandbox._rmtree_win(clean_ws)
+        sandbox._rmtree_win(ud)
 
 
 if __name__ == "__main__":

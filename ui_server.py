@@ -85,9 +85,12 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
     async def get_state(request: Request):
         if denied := _check_origin(request):
             return denied
-        demo_q = request.query_params.get("demo")
-        if demo_q in ("1", "split", "race"):
-            return JSONResponse(st.get_demo_state("race" if demo_q == "race" else "split"))
+        demo_q = (request.query_params.get("demo") or "").strip().lower()
+        if demo_q in ("1", "split", "race", "final", "final_split", "final_race"):
+            mode_param = (request.query_params.get("mode") or "").strip().lower()
+            is_final = demo_q in ("final", "final_split", "final_race")
+            mode = "race" if (demo_q in ("race", "final_race") or mode_param == "race") else "split"
+            return JSONResponse(st.get_demo_state(mode=mode, final=is_final))
         refresh = request.query_params.get("refresh") == "1"
         return JSONResponse(st.get_state(refresh_link=refresh))
 
@@ -169,6 +172,17 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
             return JSONResponse(st.fix_plan_overlap(str(body.get("kind") or ""), str(body.get("agent_a") or ""), str(body.get("agent_b") or "")))
         except ValueError as exc:
             return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=400)
+
+    async def post_plan_edit(request: Request):
+        _, err = await _json_body(request)
+        if err:
+            return err
+        try:
+            return JSONResponse(st.reopen_plan(tab_id=_tab_id(request)))
+        except PermissionError as exc:
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=409)
+        except ValueError as exc:
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=409)
 
     async def post_verify_approve(request: Request):
         body, err = await _json_body(request)
@@ -333,6 +347,7 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
                 body.get("simulate_unlink"),
                 body.get("auto_retry"),
                 body.get("max_retries"),
+                auto_approve=body.get("auto_approve"),
             )
         )
 
@@ -473,6 +488,7 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         Route("/api/models", models_post, methods=["POST"]),
         Route("/api/task", post_task, methods=["POST"]),
         Route("/api/plan/approve", post_plan_approve, methods=["POST"]),
+        Route("/api/plan/edit", post_plan_edit, methods=["POST"]),
         Route("/api/plan/fix-overlap", post_plan_fix_overlap, methods=["POST"]),
         Route("/api/verify/approve", post_verify_approve, methods=["POST"]),
         Route("/api/agent/add", post_agent_add, methods=["POST"]),

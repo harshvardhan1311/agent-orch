@@ -822,6 +822,13 @@ def compare_race(cwd: str, agents: list[dict], winner_id: str | None = None, run
 
     any_pass = any(r["verify_passed"] for r in scored)
     overall = "PASS" if any_pass else "FAIL"
+    top_one = scored[0] if scored else None
+    why_top = (
+        f"Why #1 ({top_one['name']}): {'passed verification' if top_one['verify_passed'] else 'failed verification'}, "
+        f"{top_one['duration_sec']}s, +{top_one['lines_added']}/-{top_one['lines_deleted']} diff lines"
+        if top_one
+        else ""
+    )
     summary = (
         (
             f"User selected: {winner['name']} ({winner['model_used']}, rank #{winner['rank']}, score {winner['score']})."
@@ -836,6 +843,7 @@ def compare_race(cwd: str, agents: list[dict], winner_id: str | None = None, run
         "mode": "race",
         "overall": overall,
         "summary": summary,
+        "why_top": why_top,
         "winner_id": winner["agent_id"] if winner else None,
         "selected_by_user": bool(winner_id and winner),
         "staged_unverified": not (winner["verify_passed"] if winner else False),

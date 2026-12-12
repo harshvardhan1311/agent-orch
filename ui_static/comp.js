@@ -85,10 +85,19 @@ window.OrchComp = (() => {
     return chip;
   }
 
+  function shortModelName(fullName) {
+    const raw = String(fullName || '').trim();
+    if (!raw || raw.toLowerCase() === 'auto') return 'Auto';
+    const segs = raw.split('/').filter(Boolean);
+    const tail = segs[segs.length - 1] || raw;
+    if (tail.length <= 24) return tail;
+    return `${tail.slice(0, 15)}..${tail.slice(-7)}`;
+  }
+
   function statusKind(raw) {
     const v = String(raw || '').toLowerCase();
     if (v === 'pass' || v === 'done' || v === 'ok') return 'pass';
-    if (v === 'running' || v === 'comparing' || v === 'planning' || v === 'clarifying' || v === 'pending') return 'running';
+    if (v === 'running' || v === 'comparing' || v === 'planning' || v === 'clarifying' || v === 'reviewing' || v === 'pending') return 'running';
     if (v === 'blocked' || v === 'fallback' || v === 'connecting' || v === 'needs attention') return 'warn';
     if (v === 'fail' || v === 'error' || v === 'timeout' || v === 'stopped') return 'fail';
     return 'idle';
@@ -156,8 +165,22 @@ window.OrchComp = (() => {
     }
 
     if (comp.mode === 'race') {
+      const sharedTask = comp.prompt || handlers.activePrompt || '';
+      if (sharedTask) {
+        const taskRow = make('div', 'race-shared-task', `Task: ${sharedTask}`);
+        taskRow.title = sharedTask;
+        container.appendChild(taskRow);
+      }
+      const cands = comp.candidates || [];
+      const topCand = cands[0];
+      const whyTxt = comp.why_top || (topCand ? `Why #1 (${topCand.name}): ${topCand.verify_passed ? 'passed verification' : 'failed verification'}, ${topCand.duration_sec}s, +${topCand.lines_added || 0}/-${topCand.lines_deleted || 0} diff lines` : '');
+      if (whyTxt) {
+        const whyEl = make('div', 'race-why-line', whyTxt);
+        whyEl.title = whyTxt;
+        container.appendChild(whyEl);
+      }
       const grid = make('div', 'race-grid');
-      (comp.candidates || []).forEach((cand) => {
+      cands.forEach((cand) => {
         const isWin = cand.agent_id === comp.winner_id;
         const card = make('div', 'race-card' + (isWin ? ' is-winner' : ''));
 
@@ -166,8 +189,9 @@ window.OrchComp = (() => {
         top.appendChild(makeStatusChip(cand.verify_passed ? 'pass' : 'fail', cand.verify_passed ? 'PASS' : 'FAIL'));
         card.appendChild(top);
 
-        const modPill = make('span', 'pill mono', cand.model_used || 'Auto');
-        modPill.title = cand.model_used || 'Auto';
+        const modFull = cand.model_used || 'Auto';
+        const modPill = make('span', 'pill mono', shortModelName(modFull));
+        modPill.title = modFull;
         card.appendChild(modPill);
         card.appendChild(make('div', '', `Score: ${cand.score} · +${cand.lines_added || 0}/-${cand.lines_deleted || 0} · ${cand.duration_sec}s`));
 
@@ -197,7 +221,111 @@ window.OrchComp = (() => {
       return;
     }
 
-    // 2. Compact table: one row per agent (name, status icon, files, verify, +/- lines, Review diff, Retry)
+    // 2. ONE "Needs attention (N)" panel unifying failing agents, out-of-scope warnings, and conflicts
+    const conflicts = comp.conflicts || [];
+    const issues = [];
+    (comp.rows || []).forEach((row) => {
+      if (!row.verify_passed) {
+        issues.push({ kind: 'fail_agent', row });
+      }
+      if ((row.out_of_scope || []).length) {
+        issues.push({ kind: 'oos', row });
+      }
+    });
+    const unresolvedConflicts = conflicts.filter((c) => !c.resolution);
+    const resolvedConflicts = conflicts.filter((c) => Boolean(c.resolution));
+    unresolvedConflicts.forEach((c) => issues.push({ kind: 'conflict', conflict: c }));
+    if (comp.integrated_verify_passed === false && !unresolvedConflicts.length && !(comp.rows || []).some((r) => !r.verify_passed)) {
+      issues.push({ kind: 'int_verify' });
+    }
+
+    if (issues.length || resolvedConflicts.length) {
+      const aPanel = make('section', 'attention-panel');
+      aPanel.setAttribute('aria-label', 'Needs attention');
+      const aHead = make('div', 'attention-head');
+      if (issues.length) {
+        aHead.appendChild(makeStatusChip('warn', `Needs attention (${issues.length})`));
+        aHead.appendChild(make('span', 'fs-meta', 'Resolve issues or retry before applying:'));
+      } else {
+        aHead.appendChild(makeStatusChip('pass', `Conflicts resolved (${resolvedConflicts.length})`));
+      }
+      aPanel.appendChild(aHead);
+
+      issues.forEach((iss) => {
+        const item = make('div', 'attention-item');
+        if (iss.kind === 'fail_agent') {
+          const r = iss.row;
+          const lbl = make('span', 'attention-text', `${r.name} failed verification`);
+          lbl.title = r.retry_feedback || `${r.name} failed verification`;
+          item.appendChild(lbl);
+          const acts = make('div', 'btn-row');
+          const rBtn = make('button', 'btn btn-xs btn-primary', 'Retry with feedback');
+          rBtn.type = 'button';
+          rBtn.addEventListener('click', () => handlers.onRetryAgent(r.agent_id, r.retry_feedback || '', rBtn));
+          acts.appendChild(rBtn);
+          item.appendChild(acts);
+        } else if (iss.kind === 'oos') {
+          const r = iss.row;
+          const lbl = make('span', 'attention-text', `${r.name} touched out-of-scope: ${(r.out_of_scope || []).slice(0, 2).join(', ')}`);
+          lbl.title = (r.out_of_scope || []).join(', ');
+          item.appendChild(lbl);
+          const acts = make('div', 'btn-row');
+          const dBtn = make('button', 'btn btn-xs', 'Review diff');
+          dBtn.type = 'button';
+          dBtn.addEventListener('click', () => openInlineDiff(`${r.name} diff`, r.diff || comp.diff || ''));
+          acts.appendChild(dBtn);
+          item.appendChild(acts);
+        } else if (iss.kind === 'int_verify') {
+          const lbl = make('span', 'attention-text', `Integrated verification failed (exit ${comp.integrated_verify_code ?? '?'})`);
+          item.appendChild(lbl);
+          const acts = make('div', 'btn-row');
+          if (typeof handlers.onOpenVerify === 'function') {
+            const vBtn = make('button', 'btn btn-xs', 'View verify log');
+            vBtn.type = 'button';
+            vBtn.addEventListener('click', handlers.onOpenVerify);
+            acts.appendChild(vBtn);
+          }
+          item.appendChild(acts);
+        } else if (iss.kind === 'conflict') {
+          const c = iss.conflict;
+          const lbl = make('span', 'attention-text mono', `Conflict in ${c.path}`);
+          lbl.title = `${c.path} (${c.agent_a_name} vs ${c.agent_b_name})`;
+          item.appendChild(lbl);
+          const acts = make('div', 'btn-row conflict-actions');
+          const viewBtn = make('button', 'btn btn-xs', 'Inspect');
+          viewBtn.type = 'button';
+          viewBtn.addEventListener('click', () => openInlineDiff(`Conflict: ${c.path}`, c.conflict_marked || c.version_a || ''));
+          const keepABtn = make('button', 'btn btn-xs', 'Keep A');
+          keepABtn.type = 'button';
+          keepABtn.title = `Keep ${c.agent_a_name || 'Agent A'} version`;
+          keepABtn.addEventListener('click', () => handlers.onResolveConflict(c.path, 'keep_a', keepABtn));
+          const keepBBtn = make('button', 'btn btn-xs', 'Keep B');
+          keepBBtn.type = 'button';
+          keepBBtn.title = `Keep ${c.agent_b_name || 'Agent B'} version`;
+          keepBBtn.addEventListener('click', () => handlers.onResolveConflict(c.path, 'keep_b', keepBBtn));
+          const askBtn = make('button', 'btn btn-xs', 'Ask Brain');
+          askBtn.type = 'button';
+          askBtn.addEventListener('click', () => handlers.onResolveConflict(c.path, 'brain', askBtn));
+          acts.appendChild(viewBtn);
+          acts.appendChild(keepABtn);
+          acts.appendChild(keepBBtn);
+          acts.appendChild(askBtn);
+          item.appendChild(acts);
+        }
+        aPanel.appendChild(item);
+      });
+
+      resolvedConflicts.forEach((c) => {
+        const item = make('div', 'attention-item');
+        const lbl = make('span', 'attention-text mono', `Resolved ${c.path} (${c.resolution})`);
+        item.appendChild(lbl);
+        aPanel.appendChild(item);
+      });
+
+      container.appendChild(aPanel);
+    }
+
+    // 3. Per-agent table below Needs attention panel
     const wrapA = make('div', 'table-scroll');
     const agentTable = make('table', 'comp-table');
     const colSpecs = ['18%', '18%', '17%', '13%', '34%'];
@@ -270,62 +398,9 @@ window.OrchComp = (() => {
     wrapA.appendChild(agentTable);
     container.appendChild(wrapA);
 
-    // 3. Conflicts section ONLY if conflicts exist (Keep A / Keep B / Ask Brain)
-    const conflicts = comp.conflicts || [];
-    if (conflicts.length) {
-      const cBox = make('section', 'conflicts-box');
-      cBox.setAttribute('aria-label', 'Merge conflicts');
-      const cHead = make('div', 'pane-head-left');
-      cHead.appendChild(makeStatusChip('warn', `${conflicts.length} Conflict(s)`));
-      cHead.appendChild(make('span', '', 'Resolve before applying:'));
-      cBox.appendChild(cHead);
-
-      conflicts.forEach((c) => {
-        const item = make('div', 'conflict-item');
-        const info = make('div', 'pane-head-left');
-        info.style.flexWrap = 'nowrap';
-        info.style.minWidth = '0';
-        const pathPill = make('span', 'pill mono', c.path);
-        pathPill.title = `${c.path} (${c.agent_a_name} vs ${c.agent_b_name})`;
-        info.appendChild(pathPill);
-        if (c.resolution) info.appendChild(make('span', 'fs-meta', `Resolved (${c.resolution})`));
-
-        const acts = make('div', 'btn-row conflict-actions');
-        acts.style.flexWrap = 'nowrap';
-        acts.style.flex = 'none';
-        const viewBtn = make('button', 'btn btn-xs', 'Inspect');
-        viewBtn.type = 'button';
-        viewBtn.addEventListener('click', () => openInlineDiff(`Conflict: ${c.path}`, c.conflict_marked || c.version_a || ''));
-        acts.appendChild(viewBtn);
-
-        const keepABtn = make('button', 'btn btn-xs' + (c.resolution === 'keep_a' ? ' btn-primary' : ''), 'Keep A');
-        keepABtn.type = 'button';
-        keepABtn.title = `Keep ${c.agent_a_name || 'Agent A'} version`;
-        keepABtn.addEventListener('click', () => handlers.onResolveConflict(c.path, 'keep_a', keepABtn));
-
-        const keepBBtn = make('button', 'btn btn-xs' + (c.resolution === 'keep_b' ? ' btn-primary' : ''), 'Keep B');
-        keepBBtn.type = 'button';
-        keepBBtn.title = `Keep ${c.agent_b_name || 'Agent B'} version`;
-        keepBBtn.addEventListener('click', () => handlers.onResolveConflict(c.path, 'keep_b', keepBBtn));
-
-        const askBtn = make('button', 'btn btn-xs' + (c.resolution === 'brain' ? ' btn-primary' : ''), 'Ask Brain');
-        askBtn.type = 'button';
-        askBtn.addEventListener('click', () => handlers.onResolveConflict(c.path, 'brain', askBtn));
-
-        acts.appendChild(keepABtn);
-        acts.appendChild(keepBBtn);
-        acts.appendChild(askBtn);
-
-        item.appendChild(info);
-        item.appendChild(acts);
-        cBox.appendChild(item);
-      });
-      container.appendChild(cBox);
-    }
-
     // 4. Inline diff drawer
     container.appendChild(inlineDiffBox);
   }
 
-  return { make, clearEl, statusIcon, trashIcon, makeStatusChip, statusKind, renderDiff, renderVerdict };
+  return { make, clearEl, statusIcon, trashIcon, makeStatusChip, statusKind, shortModelName, renderDiff, renderVerdict };
 })();

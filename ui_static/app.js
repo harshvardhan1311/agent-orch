@@ -9,13 +9,15 @@
   const THEME_KEY = 'agent-orch-theme-v1';
   const STEPS = ['Clarify', 'Plan', 'Dispatch', 'Review', 'Final'];
   const DEMO_PARAM = new URLSearchParams(window.location.search).get('demo') || '';
-  const IS_DEMO = DEMO_PARAM === '1' || DEMO_PARAM === 'split' || DEMO_PARAM === 'race';
+  const DEMO_MODE_PARAM = new URLSearchParams(window.location.search).get('mode') || '';
+  const IS_DEMO = ['1', 'split', 'race', 'final', 'final_split', 'final_race'].includes(DEMO_PARAM);
 
   const app = {
     state: null,
     outputTab: 'final',
     maximizedAgentId: null,
     swappedIntoA3: null,
+    expandedSubtasks: {},
     userPausedScroll: {},
     unreadBrainCount: 0,
     drawerOpen: false,
@@ -24,7 +26,7 @@
     reconnectTimer: 0,
     elapsedTimer: 0,
     busy: false,
-    toastTimer: 0,
+    runStatusReason: '',
     atMatches: [],
     atIndex: 0,
     atTokenStart: -1,
@@ -79,34 +81,59 @@
   }
 
   function toast(msg, opts) {
-    const el = $('toast');
-    const txt = $('toast-text');
-    const undoBtn = $('toast-undo-btn');
-    if (!el || !txt) return;
-    txt.textContent = redactText(msg || '');
-    if (undoBtn) {
-      if (opts && typeof opts.onUndo === 'function') {
-        undoBtn.hidden = false;
-        undoBtn.disabled = false;
-        undoBtn.onclick = async () => {
-          undoBtn.disabled = true;
-          try {
-            await opts.onUndo();
-            el.hidden = true;
-          } catch (err) {
-            undoBtn.disabled = false;
-            showError(err.message, 'Undo expired');
-          }
-        };
-      } else {
-        undoBtn.hidden = true;
-        undoBtn.onclick = null;
-      }
+    const container = $('toast-container');
+    if (!container) return;
+    while (container.children.length >= 5) {
+      container.firstElementChild?.remove();
     }
-    el.hidden = false;
-    window.clearTimeout(app.toastTimer);
-    const ms = (opts && opts.duration) ? opts.duration : 3200;
-    app.toastTimer = window.setTimeout(() => { el.hidden = true; }, ms);
+    const el = C.make('div', 'toast');
+    el.setAttribute('role', 'status');
+    const txt = C.make('span', 'toast-text', redactText(msg || ''));
+    el.appendChild(txt);
+
+    let timer = 0;
+    let remaining = Number((opts && opts.duration) ? opts.duration : 8000);
+    let startedAt = Date.now();
+
+    const dismiss = () => {
+      window.clearTimeout(timer);
+      el.remove();
+      document.body.classList.toggle('has-toast', container.children.length > 0);
+    };
+    const scheduleTimer = (ms) => {
+      window.clearTimeout(timer);
+      startedAt = Date.now();
+      timer = window.setTimeout(dismiss, Math.max(200, ms));
+    };
+
+    if (opts && typeof opts.onUndo === 'function') {
+      const undoBtn = C.make('button', 'btn btn-xs btn-primary toast-undo-btn', 'Undo');
+      undoBtn.type = 'button';
+      undoBtn.dataset.toastUndo = 'true';
+      undoBtn.addEventListener('click', async () => {
+        undoBtn.disabled = true;
+        try {
+          await opts.onUndo();
+          dismiss();
+        } catch (err) {
+          undoBtn.disabled = false;
+          showError(err.message, 'Undo expired');
+        }
+      });
+      el.appendChild(undoBtn);
+    }
+
+    el.addEventListener('mouseenter', () => {
+      remaining = Math.max(200, remaining - (Date.now() - startedAt));
+      window.clearTimeout(timer);
+    });
+    el.addEventListener('mouseleave', () => {
+      scheduleTimer(remaining);
+    });
+
+    container.appendChild(el);
+    document.body.classList.add('has-toast');
+    scheduleTimer(remaining);
   }
 
   async function apiJson(method, url, payload, triggerBtn) {
@@ -189,7 +216,7 @@
     let dragging = null;
 
     grid.addEventListener('pointerdown', (e) => {
-      if (e.target !== grid || window.innerWidth < 1000) return;
+      if (e.target !== grid || window.innerWidth < 1100) return;
       const a1 = $('slot-a1')?.getBoundingClientRect();
       const a2 = $('slot-a2')?.getBoundingClientRect();
       if (!a1 || !a2) return;
@@ -203,7 +230,7 @@
     });
 
     grid.addEventListener('pointermove', (e) => {
-      if (window.innerWidth < 1000) return;
+      if (window.innerWidth < 1100) return;
       if (!dragging) {
         if (e.target === grid) {
           const a1 = $('slot-a1')?.getBoundingClientRect();
@@ -264,8 +291,9 @@
       grp.label = label;
       items.forEach((m) => {
         seen.add(m);
-        const opt = C.make('option', '', m);
+        const opt = C.make('option', '', C.shortModelName(m));
         opt.value = m;
+        opt.title = m;
         grp.appendChild(opt);
       });
       sel.appendChild(grp);
@@ -650,11 +678,30 @@
     const runChip = $('run-state-chip');
     const runTxt = $('run-state-text');
     if (runChip && runTxt) {
-      const kind = C.statusKind(st.run_state);
+      const hasAgentFail = (st.agents || []).some((a) => ['fail', 'error', 'timeout', 'blocked'].includes(a.status));
+      const hasConflict = Boolean((st.comp_result?.conflicts || []).some((c) => !c.resolution)) || st.comp_result?.overall === 'NEEDS ATTENTION';
+      const revErr = String(st.brain?.review_error || '').trim();
+      const sysBannerErr = Boolean(st.banner_error && !st.banner_error.agent_id);
+      const sysError = Boolean(revErr || sysBannerErr || (st.run_state === 'Error' && !hasAgentFail && !hasConflict && !st.banner_error?.agent_id));
+      let label = st.run_state || 'Idle';
+      let kind = C.statusKind(label);
+      let reason = '';
+      if (sysError) {
+        label = 'Error';
+        kind = 'fail';
+        reason = revErr || st.banner_error?.reason || 'System failure occurred.';
+      } else if (st.run_state === 'Needs attention' || (st.run_state === 'Error' && (hasAgentFail || hasConflict))) {
+        label = 'Needs attention';
+        kind = 'warn';
+        reason = st.banner_error?.reason || st.comp_result?.summary || 'One or more workers or conflicts need attention.';
+      }
+      app.runStatusReason = reason;
       runChip.setAttribute('data-kind', kind);
       const oldIcon = runChip.querySelector('svg');
       if (oldIcon) oldIcon.replaceWith(C.statusIcon(kind));
-      runTxt.textContent = st.run_state || 'Idle';
+      runTxt.textContent = label;
+      runChip.title = reason || label;
+      runChip.classList.toggle('is-clickable', Boolean(reason));
     }
 
     const elChip = $('run-elapsed-chip');
@@ -793,7 +840,8 @@
 
     const statusTxt = $('brain-status-text');
     const resendBtn = $('brain-resend-btn');
-    const autoRetryBtn = $('auto-retry-btn');
+    const autoRetrySw = $('auto-retry-switch');
+    const autoApproveSw = $('auto-approve-switch');
     if (statusTxt) {
       const rStat = b.review_status || st.run_state || 'Idle';
       statusTxt.textContent = rStat;
@@ -803,10 +851,17 @@
     if (resendBtn) {
       resendBtn.hidden = !b.review_error;
     }
-    if (autoRetryBtn) {
+    if (autoApproveSw) {
+      const on = Boolean(st.auto_approve);
+      autoApproveSw.setAttribute('aria-checked', on ? 'true' : 'false');
+      const pill = autoApproveSw.querySelector('.switch-pill');
+      if (pill) pill.textContent = on ? 'On' : 'Off';
+    }
+    if (autoRetrySw) {
       const on = Boolean(st.auto_retry);
-      autoRetryBtn.textContent = `Auto-retry: ${on ? 'On' : 'Off'}`;
-      autoRetryBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+      autoRetrySw.setAttribute('aria-checked', on ? 'true' : 'false');
+      const pill = autoRetrySw.querySelector('.switch-pill');
+      if (pill) pill.textContent = on ? 'On' : 'Off';
     }
 
     const tabBanner = $('second-tab-banner');
@@ -892,151 +947,168 @@
       const plan = b.plan;
       planCard.hidden = !plan || !(plan.rows || []).length;
       if (plan && (plan.rows || []).length) {
-        const hdr = C.make('div', 'pane-head-left');
-        hdr.appendChild(C.make('strong', '', plan.approved ? 'Approved Plan' : 'Proposed Plan'));
-        planCard.appendChild(hdr);
-
-        const editedRows = plan.rows.map((r) => Object.assign({}, r));
-
-        // Scope overlap warning with 1-click fixes (before approving)
-        if (!plan.approved && st.comp_mode !== 'race') {
-          const overlaps = computePlanOverlaps(editedRows);
-          overlaps.forEach((ov) => {
-            const box = C.make('div', 'overlap-warn');
-            box.appendChild(C.make('strong', '', `Scope overlap: ${ov.files.join(', ')} (${ov.agent_a} & ${ov.agent_b})`));
-            const act = C.make('div', 'btn-row');
-            const seqBtn = C.make('button', 'btn btn-xs', `Run ${ov.agent_b} after ${ov.agent_a}`);
-            seqBtn.type = 'button';
-            seqBtn.addEventListener('click', async () => {
+        const isActiveRun = ['Clarifying', 'Planning', 'Running', 'Comparing'].includes(st.run_state);
+        if (plan.approved) {
+          const hdr = C.make('div', 'plan-summary-head');
+          hdr.appendChild(C.make('strong', '', 'Approved Plan'));
+          if (!isActiveRun) {
+            const editBtn = C.make('button', 'btn btn-xs btn-link', 'Edit plan');
+            editBtn.type = 'button';
+            editBtn.addEventListener('click', async () => {
               try {
-                app.state = await postJson('/api/plan/fix-overlap', { kind: 'sequence', agent_a: ov.agent_a, agent_b: ov.agent_b }, seqBtn);
+                app.state = await postJson('/api/plan/edit', {}, editBtn);
                 renderAll();
-                toast('Updated plan dependency order');
               } catch (err) { showError(err.message); }
             });
-            const mergeBtn = C.make('button', 'btn btn-xs', 'Merge into one agent');
-            mergeBtn.type = 'button';
-            mergeBtn.addEventListener('click', async () => {
-              try {
-                app.state = await postJson('/api/plan/fix-overlap', { kind: 'merge', agent_a: ov.agent_a, agent_b: ov.agent_b }, mergeBtn);
-                renderAll();
-                toast('Merged overlapping plan sections');
-              } catch (err) { showError(err.message); }
+            hdr.appendChild(editBtn);
+          }
+          planCard.appendChild(hdr);
+
+          plan.rows.forEach((row, idx) => {
+            const sRow = C.make('div', 'plan-summary-row');
+            const ag = (st.agents || []).find((a) => a.id === row.agent_id);
+            const agLabel = ag ? ag.name : (row.agent_id || 'Unassigned');
+            const mFull = row.model || 'Auto';
+            const titleSp = C.make('span', 'plan-sum-title', row.title || `Section ${idx + 1}`);
+            titleSp.title = row.subtask || row.title || '';
+            const agSp = C.make('span', 'pill', agLabel);
+            const mSp = C.make('span', 'pill mono', C.shortModelName(mFull));
+            mSp.title = mFull;
+            sRow.appendChild(titleSp);
+            sRow.appendChild(agSp);
+            sRow.appendChild(mSp);
+            planCard.appendChild(sRow);
+          });
+        } else {
+          const hdr = C.make('div', 'pane-head-left');
+          hdr.appendChild(C.make('strong', '', 'Proposed Plan'));
+          planCard.appendChild(hdr);
+
+          const editedRows = plan.rows.map((r) => Object.assign({}, r));
+
+          // Scope overlap warning with 1-click fixes (before approving)
+          if (st.comp_mode !== 'race') {
+            const overlaps = computePlanOverlaps(editedRows);
+            overlaps.forEach((ov) => {
+              const box = C.make('div', 'overlap-warn');
+              box.appendChild(C.make('strong', '', `Scope overlap: ${ov.files.join(', ')} (${ov.agent_a} & ${ov.agent_b})`));
+              const act = C.make('div', 'btn-row');
+              const seqBtn = C.make('button', 'btn btn-xs', `Run ${ov.agent_b} after ${ov.agent_a}`);
+              seqBtn.type = 'button';
+              seqBtn.addEventListener('click', async () => {
+                try {
+                  app.state = await postJson('/api/plan/fix-overlap', { kind: 'sequence', agent_a: ov.agent_a, agent_b: ov.agent_b }, seqBtn);
+                  renderAll();
+                  toast('Updated plan dependency order');
+                } catch (err) { showError(err.message); }
+              });
+              const mergeBtn = C.make('button', 'btn btn-xs', 'Merge into one agent');
+              mergeBtn.type = 'button';
+              mergeBtn.addEventListener('click', async () => {
+                try {
+                  app.state = await postJson('/api/plan/fix-overlap', { kind: 'merge', agent_a: ov.agent_a, agent_b: ov.agent_b }, mergeBtn);
+                  renderAll();
+                  toast('Merged overlapping plan sections');
+                } catch (err) { showError(err.message); }
+              });
+              act.appendChild(seqBtn);
+              act.appendChild(mergeBtn);
+              box.appendChild(act);
+              planCard.appendChild(box);
             });
-            act.appendChild(seqBtn);
-            act.appendChild(mergeBtn);
-            box.appendChild(act);
-            planCard.appendChild(box);
-          });
-        }
+          }
 
-        editedRows.forEach((row, idx) => {
-          const rowBox = C.make('div', 'plan-row');
-          const top = C.make('div', 'plan-row-top');
+          editedRows.forEach((row, idx) => {
+            const rowBox = C.make('div', 'plan-row');
+            const top = C.make('div', 'plan-row-top');
 
-          const titleEl = C.make('span', 'editable-box', row.title || `Section ${idx + 1}`);
-          titleEl.contentEditable = plan.approved ? 'false' : 'true';
-          titleEl.setAttribute('role', 'textbox');
-          titleEl.setAttribute('aria-label', `Plan row ${idx + 1} title`);
-          titleEl.addEventListener('input', () => { row.title = titleEl.textContent.trim(); });
+            const titleEl = C.make('span', 'editable-box', row.title || `Section ${idx + 1}`);
+            titleEl.contentEditable = 'true';
+            titleEl.setAttribute('role', 'textbox');
+            titleEl.setAttribute('aria-label', `Plan row ${idx + 1} title`);
+            titleEl.addEventListener('input', () => { row.title = titleEl.textContent.trim(); });
 
-          const agSel = C.make('select', 'select-ctrl select-sm');
-          agSel.setAttribute('aria-label', `Plan row ${idx + 1} agent`);
-          const unOpt = C.make('option', '', 'Unassigned');
-          unOpt.value = '';
-          agSel.appendChild(unOpt);
-          (st.agents || []).forEach((a) => {
-            const opt = C.make('option', '', a.name);
-            opt.value = a.id;
-            agSel.appendChild(opt);
-          });
-          agSel.value = row.agent_id || '';
-          agSel.title = agSel.value || 'Unassigned';
-          agSel.disabled = !!plan.approved;
-          agSel.addEventListener('change', () => { row.agent_id = agSel.value; agSel.title = agSel.value || 'Unassigned'; });
+            const agSel = C.make('select', 'select-ctrl select-sm');
+            agSel.setAttribute('aria-label', `Plan row ${idx + 1} agent`);
+            const unOpt = C.make('option', '', 'Unassigned');
+            unOpt.value = '';
+            agSel.appendChild(unOpt);
+            (st.agents || []).forEach((a) => {
+              const opt = C.make('option', '', a.name);
+              opt.value = a.id;
+              agSel.appendChild(opt);
+            });
+            agSel.value = row.agent_id || '';
+            agSel.title = agSel.value || 'Unassigned';
+            agSel.addEventListener('change', () => { row.agent_id = agSel.value; agSel.title = agSel.value || 'Unassigned'; });
 
-          const rowModSel = C.make('select', 'select-ctrl select-sm');
-          rowModSel.setAttribute('aria-label', `Plan row ${idx + 1} model`);
-          populateModelSelect(rowModSel, row.model || 'Auto', true);
-          rowModSel.disabled = !!plan.approved;
-          rowModSel.addEventListener('change', () => { row.model = rowModSel.value; rowModSel.title = rowModSel.value; });
+            const rowModSel = C.make('select', 'select-ctrl select-sm');
+            rowModSel.setAttribute('aria-label', `Plan row ${idx + 1} model`);
+            populateModelSelect(rowModSel, row.model || 'Auto', true);
+            rowModSel.addEventListener('change', () => { row.model = rowModSel.value; rowModSel.title = rowModSel.value; });
 
-          top.appendChild(titleEl);
-          top.appendChild(agSel);
-          top.appendChild(rowModSel);
-          rowBox.appendChild(top);
+            top.appendChild(titleEl);
+            top.appendChild(agSel);
+            top.appendChild(rowModSel);
+            rowBox.appendChild(top);
 
-          const subEl = C.make('div', 'editable-box', row.subtask || '');
-          subEl.contentEditable = plan.approved ? 'false' : 'true';
-          subEl.setAttribute('role', 'textbox');
-          subEl.setAttribute('aria-label', `Plan row ${idx + 1} subtask`);
-          subEl.addEventListener('input', () => { row.subtask = subEl.textContent.trim(); });
-          rowBox.appendChild(subEl);
+            const subEl = C.make('div', 'editable-box', row.subtask || '');
+            subEl.contentEditable = 'true';
+            subEl.setAttribute('role', 'textbox');
+            subEl.setAttribute('aria-label', `Plan row ${idx + 1} subtask`);
+            subEl.addEventListener('input', () => { row.subtask = subEl.textContent.trim(); });
+            rowBox.appendChild(subEl);
 
-          // Editable verify_cmd + custom command approval state
-          const vRow = C.make('div', 'plan-verify-row');
-          vRow.appendChild(C.make('span', 'fs-meta', 'Verify:'));
-          const vEl = C.make('span', 'editable-box mono plan-verify-cmd', row.verify_cmd || '');
-          vEl.contentEditable = plan.approved ? 'false' : 'true';
-          vEl.setAttribute('role', 'textbox');
-          vEl.setAttribute('aria-label', `Plan row ${idx + 1} verify command`);
-          vEl.title = row.verify_cmd || 'Optional verification command';
-          vEl.addEventListener('input', () => { row.verify_cmd = vEl.textContent.trim(); });
-          vRow.appendChild(vEl);
-          if (row.verify_cmd && row.verify_needs_approval) {
-            const vWarn = C.make('span', 'pill is-oos', 'Custom command: needs your approval');
-            vWarn.title = row.verify_reason || row.verify_cmd;
-            vRow.appendChild(vWarn);
-            if (!plan.approved) {
+            const vRow = C.make('div', 'plan-verify-row');
+            vRow.appendChild(C.make('span', 'fs-meta', 'Verify:'));
+            const vEl = C.make('span', 'editable-box mono plan-verify-cmd', row.verify_cmd || '');
+            vEl.contentEditable = 'true';
+            vEl.setAttribute('role', 'textbox');
+            vEl.setAttribute('aria-label', `Plan row ${idx + 1} verify command`);
+            vEl.title = row.verify_cmd || 'Optional verification command';
+            vEl.addEventListener('input', () => { row.verify_cmd = vEl.textContent.trim(); });
+            vRow.appendChild(vEl);
+            if (row.verify_cmd && row.verify_needs_approval) {
+              const vWarn = C.make('span', 'pill is-oos', 'Custom command: needs your approval');
+              vWarn.title = row.verify_reason || row.verify_cmd;
+              vRow.appendChild(vWarn);
               const apvBtn = C.make('button', 'btn btn-xs btn-primary', 'Approve command');
               apvBtn.type = 'button';
               apvBtn.addEventListener('click', async () => {
                 try {
                   app.state = await postJson('/api/verify/approve', { command: row.verify_cmd }, apvBtn);
                   renderAll();
-                  toast(`Approved command for project`);
+                  toast('Approved command for project');
                 } catch (err) { showError(err.message); }
               });
               vRow.appendChild(apvBtn);
+            } else if (row.verify_cmd) {
+              vRow.appendChild(C.make('span', 'fs-meta', 'Allowed'));
             }
-          } else if (row.verify_cmd) {
-            vRow.appendChild(C.make('span', 'fs-meta', 'Allowed'));
-          }
-          rowBox.appendChild(vRow);
+            rowBox.appendChild(vRow);
+            planCard.appendChild(rowBox);
+          });
 
-          planCard.appendChild(rowBox);
-        });
-
-        const foot = C.make('div', 'pane-head-left');
-        const autoBtn = C.make('button', 'btn btn-sm', `Auto-approve: ${st.auto_approve ? 'On' : 'Off'}`);
-        autoBtn.type = 'button';
-        autoBtn.setAttribute('aria-pressed', st.auto_approve ? 'true' : 'false');
-        autoBtn.addEventListener('click', () => {
-          st.auto_approve = !st.auto_approve;
-          autoBtn.textContent = `Auto-approve: ${st.auto_approve ? 'On' : 'Off'}`;
-          autoBtn.setAttribute('aria-pressed', st.auto_approve ? 'true' : 'false');
-        });
-
-        const hasUnassigned = editedRows.some((r) => !r.agent_id);
-        const hasUnapprovedVerify = editedRows.some((r) => Boolean(r.verify_cmd && r.verify_needs_approval));
-        const appBtn = C.make('button', 'btn btn-sm btn-primary', plan.approved ? 'Running' : 'Approve & run');
-        appBtn.type = 'button';
-        appBtn.disabled = !!plan.approved || hasUnassigned;
-        if (hasUnassigned && !plan.approved) appBtn.title = 'Assign all Unassigned sections before running';
-        else if (hasUnapprovedVerify && !plan.approved) appBtn.title = 'Approve custom verify command(s) first';
-        appBtn.addEventListener('click', async () => {
-          try {
-            const nextState = await postJson('/api/plan/approve', { rows: editedRows, auto_approve: st.auto_approve }, appBtn);
-            app.state = nextState;
-            renderAll();
-          } catch (err) {
-            showError(err.message, 'Review plan rows');
-          }
-        });
-
-        foot.appendChild(autoBtn);
-        foot.appendChild(appBtn);
-        planCard.appendChild(foot);
+          const foot = C.make('div', 'pane-head-left');
+          const hasUnassigned = editedRows.some((r) => !r.agent_id);
+          const hasUnapprovedVerify = editedRows.some((r) => Boolean(r.verify_cmd && r.verify_needs_approval));
+          const appBtn = C.make('button', 'btn btn-sm btn-primary', 'Approve & run');
+          appBtn.type = 'button';
+          appBtn.disabled = hasUnassigned;
+          if (hasUnassigned) appBtn.title = 'Assign all Unassigned sections before running';
+          else if (hasUnapprovedVerify) appBtn.title = 'Approve custom verify command(s) first';
+          appBtn.addEventListener('click', async () => {
+            try {
+              const nextState = await postJson('/api/plan/approve', { rows: editedRows, auto_approve: st.auto_approve }, appBtn);
+              app.state = nextState;
+              renderAll();
+            } catch (err) {
+              showError(err.message, 'Review plan rows');
+            }
+          });
+          foot.appendChild(appBtn);
+          planCard.appendChild(foot);
+        }
       }
     }
 
@@ -1207,7 +1279,7 @@
     if (!scopeFiles.length) {
       scopeRow.appendChild(C.make('span', 'fs-meta', 'all workspace'));
     } else {
-      scopeFiles.forEach((f) => {
+      scopeFiles.slice(0, 2).forEach((f) => {
         const chip = C.make('span', 'scope-chip');
         const txt = C.make('span', 'scope-chip-txt mono', f);
         txt.title = f;
@@ -1227,6 +1299,11 @@
         chip.appendChild(del);
         scopeRow.appendChild(chip);
       });
+      if (scopeFiles.length > 2) {
+        const moreChip = C.make('span', 'scope-chip mono', `+${scopeFiles.length - 2}`);
+        moreChip.title = scopeFiles.slice(2).join(', ');
+        scopeRow.appendChild(moreChip);
+      }
     }
     const scopeAdd = C.make('button', 'btn btn-xs', '+ Scope');
     scopeAdd.type = 'button';
@@ -1254,13 +1331,17 @@
       empty.appendChild(C.make('span', '', 'Send a goal in the Brain pane on the right to assign work here.'));
       body.appendChild(empty);
     } else {
-      const subBox = C.make('div', 'editable-box', agent.subtask || '');
-      subBox.contentEditable = isRunning ? 'false' : 'true';
-      subBox.setAttribute('role', 'textbox');
-      subBox.setAttribute('aria-label', `${agent.name} subtask`);
-      subBox.addEventListener('blur', async () => {
-        const nextTxt = subBox.textContent.trim();
-        if (!isRunning && nextTxt !== (agent.subtask || '').trim()) {
+      const subWrap = C.make('div', 'subtask-wrap');
+      const expanded = Boolean(app.expandedSubtasks[agent.id]);
+      const subText = agent.subtask || '';
+      const subBox = C.make('div', 'editable-box agent-subtask');
+      const subInner = C.make('div', 'agent-subtask-inner' + (expanded ? '' : ' is-clamped'), subText);
+      subInner.contentEditable = isRunning ? 'false' : 'true';
+      subInner.setAttribute('role', 'textbox');
+      subInner.setAttribute('aria-label', `${agent.name} subtask`);
+      subInner.addEventListener('blur', async () => {
+        const nextTxt = subInner.textContent.trim();
+        if (!isRunning && nextTxt !== subText.trim()) {
           try {
             await postJson(`/api/agent/${encodeURIComponent(agent.id)}/subtask`, { subtask: nextTxt });
             agent.subtask = nextTxt;
@@ -1269,7 +1350,19 @@
           }
         }
       });
-      body.appendChild(subBox);
+      subBox.appendChild(subInner);
+      subWrap.appendChild(subBox);
+      const lineCount = subText.split(/\r?\n/).length;
+      if (lineCount > 3 || subText.length > 125) {
+        const toggleBtn = C.make('button', 'btn btn-xs btn-link subtask-toggle', expanded ? 'Show less' : 'Show more');
+        toggleBtn.type = 'button';
+        toggleBtn.addEventListener('click', () => {
+          app.expandedSubtasks[agent.id] = !app.expandedSubtasks[agent.id];
+          renderAgents();
+        });
+        subWrap.appendChild(toggleBtn);
+      }
+      body.appendChild(subWrap);
 
       const logWrap = C.make('div', 'log-wrap');
       const bar = C.make('div', 'log-toolbar');
@@ -1321,11 +1414,17 @@
       filesRow.appendChild(C.makeStatusChip(vKind, vText));
 
       const oosSet = new Set(agent.out_of_scope_files || []);
-      (agent.files_changed || []).forEach((f) => {
+      const chFiles = agent.files_changed || [];
+      chFiles.slice(0, 2).forEach((f) => {
         const p = C.make('span', 'pill' + (oosSet.has(f) ? ' is-oos' : ''), oosSet.has(f) ? `${f} (oos)` : f);
         p.title = f;
         filesRow.appendChild(p);
       });
+      if (chFiles.length > 2) {
+        const moreF = C.make('span', 'pill', `+${chFiles.length - 2}`);
+        moreF.title = chFiles.slice(2).join(', ');
+        filesRow.appendChild(moreF);
+      }
       body.appendChild(filesRow);
     }
     container.appendChild(body);
@@ -1468,15 +1567,16 @@
       sumBadge.setAttribute('data-kind', kind);
       const oldIcon = sumBadge.querySelector('svg');
       if (oldIcon) oldIcon.replaceWith(C.statusIcon(kind));
-      const ovShort = !comp ? '' : (comp.overall === 'NEEDS ATTENTION' ? 'ATTN' : comp.overall);
-      sumTxt.textContent = !comp ? 'Waiting' : `${comp.mode.toUpperCase()} · ${ovShort}`;
+      const ovLabel = !comp ? '' : (comp.overall === 'NEEDS ATTENTION' ? 'Needs attention' : comp.overall);
+      sumTxt.textContent = !comp ? 'Waiting' : `${comp.mode.toUpperCase()} · ${ovLabel}`;
     }
 
     const errBanner = $('output-error-banner');
     if (errBanner) {
       const be = st.banner_error;
-      errBanner.hidden = !be;
-      if (be) {
+      // Split/Race Verdict has one unified Needs attention (N) panel; show top banner only before comparison result exists
+      errBanner.hidden = !be || Boolean(comp);
+      if (be && !comp) {
         $('output-error-title').textContent = `${be.agent_name || 'Agent'} needs attention`;
         $('output-error-detail').textContent = be.reason || '';
         $('banner-retry-btn').onclick = () => retrySingleAgent(be.agent_id, be.reason || '', $('banner-retry-btn'));
@@ -1490,6 +1590,8 @@
     }
 
     C.renderVerdict($('out-panel-verdict'), comp, {
+      activePrompt: st.brain?.active_prompt || '',
+      onOpenVerify: () => setOutputTab('verify'),
       onRetryAgent: (aid, fb, btn) => retrySingleAgent(aid, fb, btn),
       onSelectWinner: async (aid, btn) => {
         try {
@@ -1522,7 +1624,7 @@
     const applyBtn = $('out-apply-btn');
     if (applyBtn) {
       const hasConflicts = Boolean(comp && (comp.conflicts || []).some((c) => !c.resolution));
-      const ready = Boolean(comp && !hasConflicts && ['Done', 'Error', 'Comparing'].includes(st.run_state) && (out.apply_files || []).length);
+      const ready = Boolean(comp && !hasConflicts && ['Done', 'Error', 'Needs attention', 'Reviewing', 'Comparing'].includes(st.run_state) && (out.apply_files || []).length);
       const isUnverified = Boolean(out.staged_unverified || comp?.staged_unverified || (comp && comp.overall !== 'PASS'));
       applyBtn.hidden = !ready;
       applyBtn.disabled = !ready;
@@ -1711,7 +1813,10 @@
   // ---------- SSE Live Stream ----------
   async function loadState(refreshLink) {
     const params = [];
-    if (IS_DEMO) params.push(`demo=${encodeURIComponent(DEMO_PARAM)}`);
+    if (IS_DEMO) {
+      params.push(`demo=${encodeURIComponent(DEMO_PARAM)}`);
+      if (DEMO_MODE_PARAM) params.push(`mode=${encodeURIComponent(DEMO_MODE_PARAM)}`);
+    }
     if (refreshLink) params.push('refresh=1');
     const qs = params.length ? `?${params.join('&')}` : '';
     const res = await fetch(`/api/state${qs}`, { headers: { Accept: 'application/json' } });
@@ -1724,7 +1829,14 @@
     if (IS_DEMO && app.state.demo_undo) {
       toast(`Removed ${app.state.demo_undo.agent_name}`, { duration: 60000, onUndo: async () => toast('Restored agent') });
     }
-    document.body.dataset.hydrated = IS_DEMO ? (DEMO_PARAM === 'race' ? 'demo-race' : 'demo') : 'live';
+    const hydroTag = IS_DEMO
+      ? (DEMO_PARAM === 'final_race' || (DEMO_PARAM === 'final' && DEMO_MODE_PARAM === 'race')
+        ? 'demo-final-race'
+        : (DEMO_PARAM === 'final' || DEMO_PARAM === 'final_split'
+          ? 'demo-final'
+          : (DEMO_PARAM === 'race' ? 'demo-race' : 'demo')))
+      : 'live';
+    document.body.dataset.hydrated = hydroTag;
   }
 
   function connectSSE() {
@@ -1779,7 +1891,7 @@
       const msgs = app.state.brain.messages || [];
       if (!msgs.some((m) => m.id === d.message.id)) msgs.push(d.message);
       if (d.link) app.state.brain.link = d.link;
-      if (window.innerWidth < 1000 && !app.drawerOpen) app.unreadBrainCount += 1;
+      if (window.innerWidth < 1100 && !app.drawerOpen) app.unreadBrainCount += 1;
       renderTopbar();
       renderBrainPane();
     });
@@ -1789,7 +1901,7 @@
       if (!app.state) return;
       app.state.brain.plan = d.plan || null;
       if (d.choice_chips !== undefined) app.state.brain.choice_chips = d.choice_chips || [];
-      if (window.innerWidth < 1000 && !app.drawerOpen) app.unreadBrainCount += 1;
+      if (window.innerWidth < 1100 && !app.drawerOpen) app.unreadBrainCount += 1;
       renderTopbar();
       renderBrainPane();
     };
@@ -2012,10 +2124,45 @@
       }
     });
 
-    $('auto-retry-btn')?.addEventListener('click', async () => {
+    $('run-state-chip')?.addEventListener('click', () => {
+      if (app.runStatusReason) toast(app.runStatusReason, { duration: 8000 });
+    });
+    $('run-state-chip')?.addEventListener('keydown', (e) => {
+      if ((e.key === 'Enter' || e.key === ' ') && app.runStatusReason) {
+        e.preventDefault();
+        toast(app.runStatusReason, { duration: 8000 });
+      }
+    });
+
+    const settingsBtn = $('brain-settings-btn');
+    const settingsPop = $('brain-settings-popover');
+    if (settingsBtn && settingsPop) {
+      settingsBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const nextOpen = settingsPop.hidden;
+        settingsPop.hidden = !nextOpen;
+        settingsBtn.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
+      });
+      document.addEventListener('click', (e) => {
+        if (!settingsPop.hidden && !settingsPop.contains(e.target) && e.target !== settingsBtn) {
+          settingsPop.hidden = true;
+          settingsBtn.setAttribute('aria-expanded', 'false');
+        }
+      });
+    }
+
+    $('auto-approve-switch')?.addEventListener('click', async () => {
+      try {
+        const next = !app.state?.auto_approve;
+        app.state = await postJson('/api/brain/config', { auto_approve: next }, $('auto-approve-switch'));
+        renderBrainPane();
+      } catch (err) { showError(err.message); }
+    });
+
+    $('auto-retry-switch')?.addEventListener('click', async () => {
       try {
         const next = !app.state?.auto_retry;
-        app.state = await postJson('/api/brain/config', { auto_retry: next }, $('auto-retry-btn'));
+        app.state = await postJson('/api/brain/config', { auto_retry: next }, $('auto-retry-switch'));
         renderBrainPane();
       } catch (err) { showError(err.message); }
     });
@@ -2137,7 +2284,7 @@
       else if (e.key.toLowerCase() === 'o') { e.preventDefault(); $('pane-output')?.focus(); }
       else if (e.key.toLowerCase() === 'b') {
         e.preventDefault();
-        if (window.innerWidth < 1000) toggleBrainDrawer();
+        if (window.innerWidth < 1100) toggleBrainDrawer();
         else $('brain-input')?.focus();
       } else if (e.key === '.') {
         e.preventDefault();

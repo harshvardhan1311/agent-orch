@@ -28,7 +28,7 @@
       <label class="sr-only" for="project-select">Project workspace</label>
       <select id="project-select" class="select-ctrl project-select" title="Switch target workspace or add directory"></select>
 
-      <span id="run-state-chip" class="status-chip" data-kind="idle" role="status" aria-live="polite">
+      <span id="run-state-chip" class="status-chip" data-kind="idle" role="status" aria-live="polite" tabindex="0">
         <svg class="chip-icon" width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="8" cy="8" r="4"></circle></svg>
         <span id="run-state-text">Idle</span>
       </span>
@@ -85,7 +85,7 @@
       <button class="seg-btn" type="button" data-mobile-tab="output" aria-pressed="false">Output</button>
     </nav>
 
-    <!-- Drawer Backdrop (<1000px) -->
+    <!-- Drawer Backdrop (<1100px) -->
     <div id="brain-backdrop" class="brain-backdrop" hidden></div>
 
     <!-- Top-Left: Agent 2 -->
@@ -207,9 +207,19 @@
 
       <div id="brain-status-bar" class="brain-status-bar" role="status" aria-live="polite">
         <span id="brain-status-text" class="brain-status-text">Idle</span>
-        <div class="btn-row">
-          <button id="auto-retry-btn" class="btn btn-xs" type="button" aria-pressed="false" title="Automatically retry an agent if Brain review requests it (max 2)">Auto-retry: Off</button>
+        <div class="btn-row brain-settings-anchor">
           <button id="brain-resend-btn" class="btn btn-xs btn-primary" type="button" hidden>Resend</button>
+          <button id="brain-settings-btn" class="btn btn-xs" type="button" aria-expanded="false" aria-controls="brain-settings-popover" title="Plan & retry automation settings">Settings</button>
+          <div id="brain-settings-popover" class="settings-popover" role="dialog" aria-label="Brain automation settings" hidden>
+            <button id="auto-approve-switch" class="settings-switch-row" type="button" role="switch" aria-checked="false">
+              <span>Auto-approve plans</span>
+              <span class="switch-pill">Off</span>
+            </button>
+            <button id="auto-retry-switch" class="settings-switch-row" type="button" role="switch" aria-checked="false" title="Automatically retry an agent if Brain review requests it">
+              <span>Auto-retry worker</span>
+              <span class="switch-pill">Off</span>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -342,11 +352,8 @@
   </div>
 </div>
 
-<!-- Non-blocking Inline Toast (supports 8s Undo) -->
-<div id="toast" class="toast" role="status" aria-live="polite" hidden>
-  <span id="toast-text"></span>
-  <button id="toast-undo-btn" class="btn btn-xs btn-primary" type="button" hidden>Undo</button>
-</div>
+<!-- Global Bottom-Center Toast Stack (auto-dismiss 8s, pause on hover) -->
+<div id="toast-container" class="toast-container" role="region" aria-label="Notifications" aria-live="polite" aria-atomic="false"></div>
 
 </body>
 </html>

@@ -318,20 +318,32 @@ class SessionStore:
                 return self._antigravity, link
             return self._standalone, link
 
-    def get_demo_state(self, mode: str = "split") -> dict:
-        """Return deterministic rich demo state for ?demo=1 (split w/ conflict or race) layout checks."""
+    def get_demo_state(self, mode: str = "split", final: bool = False) -> dict:
+        """Return deterministic rich demo state for ?demo=1|race|final|final_race layout checks."""
         long_model = "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning-super-long-enterprise-preview-v2.5"
         long_path = "src/services/authentication/providers/very_long_nested_directory_name/oauth2_pkce_token_refresh_handler_implementation.py"
         long_logs = [f"[{i:02d}:12] [opencode] Step {i}: inspecting workspace and validating {long_path}" for i in range(1, 56)]
+        long_subtask = (
+            f"Implement PKCE refresh flow in {long_path}.\n"
+            "Validate S256 code verifier hashes before minting refresh tokens.\n"
+            "Rotate signing keys on clock skew recovery.\n"
+            "Log sanitized audit events without exposing tokens."
+        )
+        all_passing = final or (mode == "race")
         rows = [
-            {"id": "agent-1", "title": "OAuth PKCE handler", "role": "Core", "agent_id": "agent-1", "model": long_model, "subtask": f"Implement PKCE refresh flow in {long_path}", "target_files": [long_path, "src/api/routes.py"], "verify_cmd": "python -m py_compile app.py", "depends_on": []},
+            {"id": "agent-1", "title": "OAuth PKCE handler", "role": "Core", "agent_id": "agent-1", "model": long_model, "subtask": long_subtask, "target_files": [long_path, "src/api/routes.py", "src/services/authentication/session_store.py"], "verify_cmd": "python -m py_compile app.py", "depends_on": []},
             {"id": "agent-2", "title": "Auth API routes", "role": "Implementer", "agent_id": "agent-2", "model": "google/gemini-3.6-flash", "subtask": "Wire /login and /refresh endpoints cleanly.", "target_files": ["src/api/routes.py"], "verify_cmd": "python -m compileall -q src", "depends_on": []},
             {"id": "agent-3", "title": "Integration auth tests", "role": "Verifier", "agent_id": "agent-3", "model": "nvidia/z-ai/glm-5.3-flash", "subtask": "Verify login & token refresh endpoints via unittest.", "target_files": ["tests/test_auth_flow.py"], "verify_cmd": "python -m unittest tests/test_auth_flow.py", "depends_on": ["agent-1", "agent-2"]},
         ]
+        ag3_logs = (
+            ["[00:01] Writing tests/test_auth_flow.py", "[00:12] Running python -m unittest tests/test_auth_flow.py", "[00:14] PASS: test_login_and_refresh OK (exit 0)"]
+            if all_passing
+            else ["[00:01] Writing tests/test_auth_flow.py", "[00:12] Running python -m unittest tests/test_auth_flow.py", "[00:14] FAIL: AssertionError: Expected 200 OK on /login, got 401"]
+        )
         agents = [
             {
                 "id": "agent-1", "slot": 1, "index": 1, "name": "Agent 1", "role": "Core", "model": long_model, "model_used": long_model,
-                "subtask": rows[0]["subtask"], "target_files": rows[0]["target_files"], "verify_cmd": rows[0]["verify_cmd"], "depends_on": [],
+                "subtask": long_subtask, "target_files": rows[0]["target_files"], "verify_cmd": rows[0]["verify_cmd"], "depends_on": [],
                 "assigned": True, "status": "pass", "task_id": "demo1111", "started_at": time.time() - 18.4, "duration_sec": 18.4,
                 "logs": long_logs, "log_count": len(long_logs), "files_changed": [long_path, "src/api/routes.py"], "out_of_scope_files": [],
                 "lines_added": 28, "lines_deleted": 4,
@@ -351,66 +363,132 @@ class SessionStore:
             {
                 "id": "agent-3", "slot": 3, "index": 3, "name": "Agent 3", "role": "Verifier", "model": "nvidia/z-ai/glm-5.3-flash", "model_used": "nvidia/z-ai/glm-5.3-flash",
                 "subtask": rows[2]["subtask"], "target_files": ["tests/test_auth_flow.py"], "verify_cmd": rows[2]["verify_cmd"], "depends_on": ["agent-1", "agent-2"],
-                "assigned": True, "status": "fail", "task_id": "demo3333", "started_at": time.time() - 25.0, "duration_sec": 14.2,
-                "logs": ["[00:01] Writing tests/test_auth_flow.py", "[00:12] Running python -m unittest tests/test_auth_flow.py", "[00:14] FAIL: AssertionError: Expected 200 OK on /login, got 401"],
-                "log_count": 3, "files_changed": ["tests/test_auth_flow.py"], "out_of_scope_files": [],
+                "assigned": True, "status": "pass" if all_passing else "fail", "task_id": "demo3333", "started_at": time.time() - 25.0, "duration_sec": 14.2,
+                "logs": ag3_logs, "log_count": len(ag3_logs), "files_changed": ["tests/test_auth_flow.py"], "out_of_scope_files": [],
                 "lines_added": 12, "lines_deleted": 1,
                 "diff": "diff --git a/tests/test_auth_flow.py b/tests/test_auth_flow.py\n+assert resp.status == 200",
-                "verify_exit_code": 1, "verify_error": "AssertionError: Expected 200 OK on /login, got 401", "retry_feedback": "Verify exited 1: Expected 200 OK on /login, got 401", "race_workdir": "",
+                "verify_exit_code": 0 if all_passing else 1,
+                "verify_error": "" if all_passing else "AssertionError: Expected 200 OK on /login, got 401",
+                "retry_feedback": "" if all_passing else "Verify exited 1: Expected 200 OK on /login, got 401",
+                "race_workdir": "",
             },
         ]
-        if mode == "race":
-            agents[2]["status"] = "pass"
-            agents[2]["verify_exit_code"] = 0
-            agents[2]["verify_error"] = ""
-            comp = comp_engine.compare_race(str(self.cwd), agents, winner_id="agent-2")
-            out_tab = "verdict"
-            review_status = "Brain reviewing..."
-            stage = "Review"
-        else:
-            demo_conflicts = [
-                {
-                    "path": "src/api/routes.py",
-                    "agent_a": "agent-1",
-                    "agent_a_name": "Agent 1",
-                    "agent_b": "agent-2",
-                    "agent_b_name": "Agent 2",
-                    "base": "def login():\n    return {}\n",
-                    "version_a": "def login():\n    return {'pkce': True}\n",
-                    "version_b": "def login():\n    return {'status': 'ok'}\n",
-                    "conflict_marked": "<<<<<<< Agent 1\nreturn {'pkce': True}\n=======\nreturn {'status': 'ok'}\n>>>>>>> Agent 2\n",
-                    "resolution": None,
-                    "resolved_content": None,
-                }
-            ]
-            comp = comp_engine._build_split_result(
-                agents,
-                demo_conflicts,
-                [{"path": long_path, "content": "# ok", "deleted": False, "size": 4}],
-                "",
-                ["[Agent 1] status=pass", "[Agent 2] status=pass", "[Agent 3] status=fail exit=1"],
-                False,
-                1,
-            )
-            comp["overall"] = "NEEDS ATTENTION"
-            comp["summary"] = "1 merge conflict requires resolution before applying."
-            out_tab = "verdict"
-            review_status = "Brain reviewing..."
-            stage = "Review"
 
-        comp_report = comp_engine.build_comp_report(comp, agents, "Implement OAuth2 PKCE refresh flow, routes, and auth integration tests.")
+        goal_prompt = "Implement OAuth2 PKCE refresh flow, routes, and auth integration tests."
+        msgs = [
+            {"id": "m1", "sender": "user", "text": goal_prompt, "kind": "text", "ts": "12:10:01"},
+            {"id": "m2", "sender": "brain", "text": "Split into 3 sections across Agent 1, Agent 2, and Agent 3.", "kind": "text", "engine": f"Brain (model {long_model})", "ts": "12:10:04"},
+        ]
+        demo_undo = None
+        banner_err = None
+
+        if mode == "race":
+            comp = comp_engine.compare_race(str(self.cwd), agents, winner_id="agent-2")
+            comp["prompt"] = goal_prompt
+            if final:
+                out_tab = "final"
+                review_status = "Final ready"
+                stage = "Final"
+                run_state = "Done"
+                final_txt = (
+                    "# Final Output (Race Winner: Agent 2)\n\n"
+                    "- Selected candidate: Agent 2 (`google/gemini-3.6-flash`, rank #1, rank metrics verified in 9.4s).\n"
+                    "- Files ready to apply: `src/api/routes.py`.\n"
+                    "- All integration checks passed with zero scope violations."
+                )
+            else:
+                out_tab = "verdict"
+                review_status = "Brain reviewing..."
+                stage = "Review"
+                run_state = "Reviewing"
+                final_txt = ""
+        else:
+            if final:
+                demo_conflicts = []
+                comp = comp_engine._build_split_result(
+                    agents,
+                    demo_conflicts,
+                    [
+                        {"path": long_path, "content": "# ok", "deleted": False, "size": 4},
+                        {"path": "src/api/routes.py", "content": "# merged", "deleted": False, "size": 8},
+                        {"path": "tests/test_auth_flow.py", "content": "# pass", "deleted": False, "size": 6},
+                    ],
+                    "",
+                    ["[Agent 1] status=pass", "[Agent 2] status=pass", "[Agent 3] status=pass", "[Integration Verify] Passed (exit 0)"],
+                    True,
+                    0,
+                )
+                out_tab = "final"
+                review_status = "Final ready"
+                stage = "Final"
+                run_state = "Done"
+                final_txt = (
+                    "# Final Output (Split Integrated)\n\n"
+                    "- Agent 1 (`PKCE`), Agent 2 (`routes.py`), and Agent 3 (`tests/test_auth_flow.py`) merged cleanly.\n"
+                    "- Integrated verify passed (exit 0).\n"
+                    "- Ready for workspace apply after confirmation."
+                )
+            else:
+                demo_conflicts = [
+                    {
+                        "path": "src/api/routes.py",
+                        "agent_a": "agent-1",
+                        "agent_a_name": "Agent 1",
+                        "agent_b": "agent-2",
+                        "agent_b_name": "Agent 2",
+                        "base": "def login():\n    return {}\n",
+                        "version_a": "def login():\n    return {'pkce': True}\n",
+                        "version_b": "def login():\n    return {'status': 'ok'}\n",
+                        "conflict_marked": "<<<<<<< Agent 1\nreturn {'pkce': True}\n=======\nreturn {'status': 'ok'}\n>>>>>>> Agent 2\n",
+                        "resolution": None,
+                        "resolved_content": None,
+                    }
+                ]
+                comp = comp_engine._build_split_result(
+                    agents,
+                    demo_conflicts,
+                    [{"path": long_path, "content": "# ok", "deleted": False, "size": 4}],
+                    "",
+                    ["[Agent 1] status=pass", "[Agent 2] status=pass", "[Agent 3] status=fail exit=1"],
+                    False,
+                    1,
+                )
+                comp["overall"] = "NEEDS ATTENTION"
+                comp["summary"] = "1 merge conflict and 1 failing agent require attention before applying."
+                out_tab = "verdict"
+                review_status = "Brain reviewing..."
+                stage = "Review"
+                run_state = "Needs attention"
+                final_txt = ""
+                demo_undo = {"agent_name": "Agent 4"}
+                banner_err = {"agent_id": "agent-3", "agent_name": "Agent 3", "reason": "Verify exited 1: Expected 200 OK on /login, got 401"}
+
+        comp_report = comp_engine.build_comp_report(comp, agents, goal_prompt)
+        msgs.append({"id": "m3", "sender": "brain", "text": comp["summary"], "kind": "comp_report", "comp_report": comp_report, "ts": "12:10:42"})
+        if final:
+            msgs.append({
+                "id": "m4",
+                "sender": "brain",
+                "text": f"Approved for workspace apply. {comp['summary']}",
+                "kind": "text",
+                "engine": f"Brain (model {long_model})",
+                "ts": "12:10:49",
+            })
+
         ctx_items = [
             {"path": "runner.py", "name": "runner.py", "kind": "file", "size": 12400, "approx_tokens": 3100},
             {"path": "ui_static/app.js", "name": "app.js", "kind": "file", "size": 24800, "approx_tokens": 6200},
         ]
-        ctx_stats = {"count": 2, "total_size": 37200, "total_tokens": 9300, "budget_tokens": fs_utils.CONTEXT_TOKEN_BUDGET, "over_budget": False}
+        ctx_stats = {"count": 2, "total_size": 37200, "total_tokens": 9300, "budget_tokens": fs_utils.get_context_token_budget(), "over_budget": False}
 
         return {
             "run_id": "demo0001",
             "project_name": self.cwd.name,
             "cwd": str(self.cwd),
             "is_git_repo": True,
-            "run_state": "Comparing" if mode == "race" else "Error",
+            "run_state": run_state,
+            "run_started_at": time.time() - 42,
+            "limits": {"max_total_run_sec": 1800, "max_parallel_agents": 3, "max_retries": 2, "max_context_tokens": 12000},
             "comp_mode": mode,
             "auto_approve": False,
             "auto_retry": False,
@@ -421,16 +499,12 @@ class SessionStore:
                 "stage": stage,
                 "review_status": review_status,
                 "review_error": "",
-                "messages": [
-                    {"id": "m1", "sender": "user", "text": "Implement OAuth2 PKCE refresh flow, routes, and auth integration tests.", "kind": "text", "ts": "12:10:01"},
-                    {"id": "m2", "sender": "brain", "text": "Split into 3 sections across Agent 1, Agent 2, and Agent 3.", "kind": "text", "ts": "12:10:04"},
-                    {"id": "m3", "sender": "brain", "text": comp["summary"], "kind": "comp_report", "comp_report": comp_report, "ts": "12:10:42"},
-                ],
+                "messages": msgs,
                 "choice_chips": [],
                 "context_files": ctx_items,
                 "context_stats": ctx_stats,
                 "plan": {"approved": True, "rows": rows},
-                "active_prompt": "Implement OAuth2 PKCE refresh flow, routes, and auth integration tests.",
+                "active_prompt": goal_prompt,
                 "link": self._antigravity.check_link(str(self.cwd)),
             },
             "agents": agents,
@@ -438,20 +512,22 @@ class SessionStore:
             "comp_report": comp_report,
             "output": {
                 "active_tab": out_tab,
-                "final_text": "# Demo Output (Partial)\nAgent 1 & Agent 2 edited src/api/routes.py; resolve conflict or review Race candidates.",
+                "final_text": final_txt,
                 "verdict": comp["summary"],
                 "diff": comp["diff"],
                 "verify_log": comp["verify_log"],
                 "staged_files": comp.get("staged_files") or [],
-                "apply_files": [long_path, "src/api/routes.py", "tests/test_auth_flow.py"],
+                "staged_unverified": bool(comp.get("staged_unverified", False)),
+                "apply_files": [s["path"] for s in (comp.get("staged_files") or [])] or [long_path, "src/api/routes.py", "tests/test_auth_flow.py"],
                 "applied": False,
             },
             "attention_pane": "output",
-            "banner_error": None if mode == "race" else {"agent_id": "agent-3", "agent_name": "Agent 3", "reason": "Verify exited 1: Expected 200 OK on /login, got 401"},
+            "banner_error": banner_err,
             "projects": _discover_projects(self.cwd),
             "models": model_config.list_models(refresh=False),
             "demo": True,
-            "demo_undo": {"agent_name": "Agent 4"},
+            "demo_final": bool(final),
+            "demo_undo": demo_undo,
         }
 
     def get_state(self, refresh_link: bool = False) -> dict:
@@ -633,6 +709,7 @@ class SessionStore:
         simulate_unlink: bool | None = None,
         auto_retry: bool | None = None,
         max_retries: int | None = None,
+        auto_approve: bool | None = None,
     ) -> dict:
         banner_msg = None
         with self._lock:
@@ -645,6 +722,8 @@ class SessionStore:
                 self._antigravity.force_unlink = bool(simulate_unlink)
             if auto_retry is not None:
                 self._state["auto_retry"] = bool(auto_retry)
+            if auto_approve is not None:
+                self._state["auto_approve"] = bool(auto_approve)
             if max_retries is not None:
                 self._state["max_retries"] = max(0, min(5, int(max_retries)))
             _, link = self._active_adapter(allow_cached=False)
@@ -653,6 +732,24 @@ class SessionStore:
             self._persist()
         if banner_msg:
             self._add_message("system", banner_msg, kind="banner")
+        self._emit_run_state()
+        return self.get_state()
+
+    def reopen_plan(self, tab_id: str | None = None) -> dict:
+        self.check_controller_tab(tab_id)
+        with self._lock:
+            if self._state.get("run_state") in ("Clarifying", "Planning", "Running", "Comparing"):
+                raise ValueError("Cannot edit plan while a run is active")
+            plan = self._state["brain"].get("plan")
+            if not plan:
+                raise ValueError("No plan to edit")
+            plan["approved"] = False
+            self._state["brain"]["stage"] = "Plan"
+            self._state["brain"]["review_status"] = "Editing plan"
+            self._state["run_state"] = "Planning"
+            self._persist()
+            plan_snap = json.loads(json.dumps(plan))
+        self._emit("plan.updated", {"plan": plan_snap, "choice_chips": []})
         self._emit_run_state()
         return self.get_state()
 
