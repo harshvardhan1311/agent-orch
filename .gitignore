@@ -1,0 +1,8 @@
+.venv/
+.agent-orch/
+__pycache__/
+.pytest_cache/
+agent_orch.egg-info/
+*.pyc
+_eval_sandbox/
+_smoke_test/

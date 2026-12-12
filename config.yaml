@@ -1,0 +1,37 @@
+opencode_bin: opencode
+attach_url: ''
+timeout_sec: 180
+max_diff_chars: 5000
+tiers:
+  brain: nvidia/z-ai/glm-5.3-flash
+  fast: google/gemini-3.6-flash
+  reasoning: nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
+model_presets:
+  brain:
+  - google/gemini-3.6-flash
+  - google/gemini-3-flash-preview
+  - google/gemini-3.1-pro-preview
+  - nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
+  - nvidia/mistralai/mistral-large-4-1t-a52b
+  - opencode/big-pickle
+  fast:
+  - google/gemini-3.6-flash
+  - nvidia/nvidia/nemotron-3.5-lightning-30b-a3b
+  - google/gemini-3.8-flash
+  - google/gemini-3-flash-preview
+  - google/gemini-3.5-flash-lite
+  - google/gemini-2.5-flash-lite
+  - google/gemini-flash-latest
+  - google/gemini-flash-lite-latest
+  - nvidia/z-ai/glm-5.3-flash
+  - opencode/deepseek-v4.1-flash-free
+  - ollama/qwen3.5:9b
+  reasoning:
+  - nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
+  - google/gemini-3.1-pro-preview
+  - google/gemini-3.1-pro-preview-customtools
+  - google/gemini-pro-latest
+  - google/gemini-4-hydrogen
+  - nvidia/mistralai/mistral-large-4-1t-a52b
+  - nvidia/moonshotai/kimi-k3.1-pro
+  - opencode/big-pickle

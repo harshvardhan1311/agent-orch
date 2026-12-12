@@ -1,0 +1,317 @@
+"""Headless Chrome CDP layout & overflow verification for agent-orch Mission Control."""
+
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+CHROME_CANDIDATES = [
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+]
+VIEWPORTS = [(1920, 1080), (1440, 900), (1280, 720), (1024, 768)]
+
+
+class CDPClient:
+    """Minimal stdlib RFC-6455 WebSocket client for Chrome DevTools Protocol."""
+
+    def __init__(self, ws_url: str) -> None:
+        rest = ws_url.replace("ws://", "", 1)
+        host_port, path = rest.split("/", 1)
+        host, port = host_port.split(":")
+        self.sock = socket.create_connection((host, int(port)), timeout=15)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            f"GET /{path} HTTP/1.1\r\n"
+            f"Host: {host_port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self.sock.sendall(req.encode("ascii"))
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("WebSocket handshake failed")
+            buf += chunk
+        self._extra = buf.split(b"\r\n\r\n", 1)[1]
+        self._seq = 0
+        self.events: list[dict] = []
+
+    def _recv_exact(self, n: int) -> bytes:
+        while len(self._extra) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise ConnectionError("WebSocket closed")
+            self._extra += chunk
+        out, self._extra = self._extra[:n], self._extra[n:]
+        return out
+
+    def _recv_frame(self) -> tuple[int, bytes]:
+        while True:
+            b1, b2 = self._recv_exact(2)
+            opcode = b1 & 0x0F
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._recv_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._recv_exact(8))[0]
+            if b2 & 0x80:
+                mask = self._recv_exact(4)
+                raw = bytearray(self._recv_exact(length))
+                for i in range(length):
+                    raw[i] ^= mask[i % 4]
+                payload = bytes(raw)
+            else:
+                payload = self._recv_exact(length)
+            if opcode == 0x9:  # ping -> pong
+                self._send_frame(payload, opcode=0xA)
+                continue
+            return opcode, payload
+
+    def _send_frame(self, data: bytes, opcode: int = 0x1) -> None:
+        mask = os.urandom(4)
+        header = bytearray([0x80 | opcode])
+        n = len(data)
+        if n < 126:
+            header.append(0x80 | n)
+        elif n < 65536:
+            header.extend([0x80 | 126, *struct.pack("!H", n)])
+        else:
+            header.extend([0x80 | 127, *struct.pack("!Q", n)])
+        header.extend(mask)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        self.sock.sendall(bytes(header) + masked)
+
+    def send(self, method: str, params: dict | None = None) -> dict:
+        self._seq += 1
+        mid = self._seq
+        self._send_frame(json.dumps({"id": mid, "method": method, "params": params or {}}).encode("utf-8"))
+        while True:
+            _, payload = self._recv_frame()
+            msg = json.loads(payload.decode("utf-8"))
+            if msg.get("id") == mid:
+                if "error" in msg:
+                    raise RuntimeError(f"CDP error on {method}: {msg['error']}")
+                return msg.get("result") or {}
+            self.events.append(msg)
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+CHECK_JS = r"""(() => {
+  const errs = [];
+  const panes = ['.pane-a2', '.pane-a1', '.pane-a3', '.pane-out', '.pane-brain'];
+  const rects = {};
+  for (const sel of panes) {
+    const el = document.querySelector(sel);
+    if (!el) { errs.push(`Missing pane ${sel}`); continue; }
+    const cs = getComputedStyle(el);
+    const r = el.getBoundingClientRect();
+    if (cs.display === 'none' || cs.visibility === 'hidden' || r.width < 100 || r.height < 100) {
+      errs.push(`Pane ${sel} not visible cleanly: ${JSON.stringify({display: cs.display, w: r.width, h: r.height})}`);
+    }
+    rects[sel] = r;
+  }
+
+  for (let i = 0; i < panes.length; i++) {
+    for (let j = i + 1; j < panes.length; j++) {
+      const a = rects[panes[i]], b = rects[panes[j]];
+      if (!a || !b) continue;
+      const sep = a.right <= b.left + 1 || b.right <= a.left + 1 || a.bottom <= b.top + 1 || b.bottom <= a.top + 1;
+      if (!sep) errs.push(`Panes overlap: ${panes[i]} vs ${panes[j]}`);
+    }
+  }
+
+  const ws = document.getElementById('workspace-grid');
+  const wsRect = ws.getBoundingClientRect();
+  const wsCs = getComputedStyle(ws);
+  const wsInnerH = wsRect.height - parseFloat(wsCs.paddingTop) - parseFloat(wsCs.paddingBottom);
+  const brainRect = rects['.pane-brain'];
+  if (!brainRect || Math.abs(brainRect.height - wsInnerH) > 2) {
+    errs.push(`Brain pane height ${brainRect?.height} != workspace inner height ${wsInnerH}`);
+  }
+  const threadH = document.getElementById('brain-scroll')?.getBoundingClientRect().height || 0;
+  if (threadH < 200) errs.push(`Brain thread height ${threadH}px < 200px`);
+
+  if (document.body.scrollHeight > window.innerHeight || document.documentElement.scrollHeight > window.innerHeight) {
+    errs.push(`Page scrolls vertically: body=${document.body.scrollHeight} doc=${document.documentElement.scrollHeight} win=${window.innerHeight}`);
+  }
+
+  const inputs = document.querySelectorAll('input, textarea');
+  if (inputs.length !== 1 || inputs[0].id !== 'brain-input') {
+    errs.push(`Expected strictly 1 input/textarea (#brain-input), got ${inputs.length}`);
+  }
+
+  const hydrated = document.body.dataset.hydrated || '';
+  if (!hydrated) errs.push('Page did not finish hydrating /api/state');
+  if ((document.getElementById('project-select')?.options.length || 0) < 1) errs.push('Project selector empty');
+  if ((document.getElementById('brain-messages')?.children.length || 0) < 1) errs.push('Brain messages empty');
+  if (location.search.includes('demo=1')) {
+    if (document.querySelectorAll('.agent-log').length !== 3) errs.push('Demo mode missing 3 agent logs');
+    if (!document.querySelector('.comp-table')) errs.push('Demo mode missing comp verdict table');
+    const applyBtn = document.getElementById('out-apply-btn');
+    if (!applyBtn || applyBtn.hidden) errs.push('Demo mode Apply to workspace button not visible');
+  }
+
+  for (const btn of document.querySelectorAll('button')) {
+    const cs = getComputedStyle(btn);
+    if (btn.hidden || cs.display === 'none' || cs.visibility === 'hidden') continue;
+    const r = btn.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+    const hit = document.elementFromPoint(cx, cy);
+    if (!hit || (hit !== btn && !btn.contains(hit))) {
+      errs.push(`Button overlapped at center (${btn.id || btn.textContent.trim()}): hit=${hit?.tagName}.${hit?.className}`);
+    }
+  }
+
+  const hasScrollAncestor = (node) => {
+    let cur = node;
+    while (cur && cur !== document.body) {
+      const s = getComputedStyle(cur);
+      if (['auto', 'scroll'].includes(s.overflowX) || ['auto', 'scroll'].includes(s.overflowY)) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  };
+  for (const el of document.querySelectorAll('h1,h2,h3,span,strong,button,select,a,td,th,li,p,div')) {
+    const cs = getComputedStyle(el);
+    if (el.hidden || cs.display === 'none' || cs.visibility === 'hidden') continue;
+    if (el.clientWidth === 0 || el.clientHeight === 0) continue;
+    if (el.scrollWidth > el.clientWidth + 2) {
+      const ell = cs.textOverflow === 'ellipsis' && cs.overflowX !== 'visible';
+      if (!ell && !hasScrollAncestor(el)) {
+        errs.push(`Clipped without ellipsis/scroll: <${el.tagName} class="${el.className}"> sw=${el.scrollWidth} cw=${el.clientWidth}`);
+      }
+    }
+  }
+  return { errs, threadH, brainH: brainRect?.height, wsInnerH, bodyScroll: document.body.scrollHeight, winH: window.innerHeight };
+})()"""
+
+
+def find_browser() -> str:
+    for c in CHROME_CANDIDATES:
+        if Path(c).is_file():
+            return c
+    raise RuntimeError("No Chrome or Edge executable found for layout verification")
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def run_checks(base_url: str = "http://127.0.0.1:7860", out_dir: Path | None = None) -> list[Path]:
+    browser = find_browser()
+    cdp_port = free_port()
+    ud = Path(tempfile.mkdtemp(prefix="orch_cdp_"))
+    save_dir = out_dir or (Path(__file__).resolve().parent.parent / ".agent-orch" / "screenshots")
+    save_dir.mkdir(parents=True, exist_ok=True)
+    saved: list[Path] = []
+
+    proc = subprocess.Popen(
+        [
+            browser,
+            "--headless=new",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            f"--remote-debugging-port={cdp_port}",
+            f"--user-data-dir={ud}",
+            "about:blank",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    cdp = None
+    try:
+        targets = None
+        for _ in range(40):
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{cdp_port}/json/list", timeout=1) as r:
+                    targets = json.loads(r.read().decode("utf-8"))
+                    if targets:
+                        break
+            except Exception:
+                time.sleep(0.15)
+        if not targets:
+            raise RuntimeError("Chrome CDP endpoint did not start")
+
+        page = next((t for t in targets if t.get("type") == "page"), targets[0])
+        cdp = CDPClient(page["webSocketDebuggerUrl"])
+        cdp.send("Page.enable")
+        cdp.send("Runtime.enable")
+        cdp.send("Network.enable")
+
+        for mode, query in [("empty", "/"), ("demo", "/?demo=1")]:
+            for w, h in VIEWPORTS:
+                cdp.events.clear()
+                cdp.send("Emulation.setDeviceMetricsOverride", {"width": w, "height": h, "deviceScaleFactor": 1, "mobile": False})
+                cdp.send("Page.navigate", {"url": f"{base_url}{query}"})
+                for _ in range(50):
+                    hres = cdp.send("Runtime.evaluate", {"expression": "document.body ? (document.body.dataset.hydrated || '') : ''", "returnByValue": True})
+                    if (hres.get("result") or {}).get("value"):
+                        break
+                    time.sleep(0.12)
+                time.sleep(0.25)
+
+                ev_errs = []
+                req_map = {}
+                for ev in cdp.events:
+                    m = ev.get("method")
+                    p = ev.get("params") or {}
+                    if m == "Runtime.exceptionThrown":
+                        ev_errs.append(f"JS exception: {p.get('exceptionDetails')}")
+                    elif m == "Runtime.consoleAPICalled" and p.get("type") == "error":
+                        ev_errs.append(f"Console error: {p.get('args')}")
+                    elif m == "Network.requestWillBeSent":
+                        req_map[p.get("requestId")] = (p.get("request") or {}).get("url")
+                    elif m == "Network.responseReceived" and (p.get("response") or {}).get("status", 0) >= 400:
+                        resp = p["response"]
+                        ev_errs.append(f"HTTP {resp['status']} {resp.get('url')}")
+                    elif m == "Network.loadingFailed":
+                        ev_errs.append(f"Network fail {req_map.get(p.get('requestId'))}: {p.get('errorText')}")
+
+                res = cdp.send("Runtime.evaluate", {"expression": CHECK_JS, "returnByValue": True})
+                val = (res.get("result") or {}).get("value") or {}
+                errs = ev_errs + (val.get("errs") or [])
+                if errs:
+                    raise AssertionError(f"[{mode} {w}x{h}] Layout/runtime assertions failed:\n" + "\n".join(errs))
+
+                shot = cdp.send("Page.captureScreenshot", {"format": "png"})
+                png_path = save_dir / f"ui_{w}x{h}_{mode}.png"
+                png_path.write_bytes(base64.b64decode(shot["data"]))
+                saved.append(png_path)
+                print(f"OK [{mode} {w}x{h}] threadH={val['threadH']:.1f}px brainH={val['brainH']:.1f}px bodyScroll={val['bodyScroll']}px")
+        return saved
+    finally:
+        if cdp:
+            cdp.close()
+        proc.kill()
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            pass
+        shutil.rmtree(ud, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    out_arg = Path(sys.argv[1]) if len(sys.argv) > 1 else None
+    run_checks(out_dir=out_arg)

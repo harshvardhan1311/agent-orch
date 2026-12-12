@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-orch"
+version = "0.1.0"
+description = "Local Master-Worker Agent Orchestrator via OpenCode CLI and MCP"
+requires-python = ">=3.10"
+dependencies = [
+    "mcp",
+    "typer",
+    "pyyaml",
+]
+
+[project.scripts]
+orch = "cli:app"
+
+[tool.setuptools]
+py-modules = ["brain_adapter", "cli", "comp_engine", "model_config", "plan_engine", "runner", "server", "session_store", "ui_server", "ui_store"]
