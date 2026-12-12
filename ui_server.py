@@ -1,6 +1,7 @@
 """Local 127.0.0.1 Starlette + SSE server for agent-orch Mission Control."""
 
 import asyncio
+import base64
 import json
 from pathlib import Path
 import shutil
@@ -18,6 +19,7 @@ from starlette.routing import Route
 import uvicorn
 
 import brain_adapter
+import fs_utils
 import model_config
 import session_store
 
@@ -25,6 +27,12 @@ STATIC_DIR = Path(__file__).resolve().parent / "ui_static"
 
 
 def _check_origin(request: Request) -> JSONResponse | None:
+    host_hdr = request.headers.get("host")
+    if host_hdr:
+        hp = urlparse(f"http://{host_hdr}")
+        if (hp.hostname or "").lower() not in ("127.0.0.1", "localhost", "[::1]", "::1"):
+            return JSONResponse({"error": "Host rejected"}, status_code=403)
+
     origin = request.headers.get("origin")
     if origin is None:
         return None
@@ -38,11 +46,13 @@ def _check_origin(request: Request) -> JSONResponse | None:
     return None
 
 
-async def _json_body(request: Request) -> tuple[dict | None, JSONResponse | None]:
+async def _json_body(request: Request, max_bytes: int = 1048576) -> tuple[dict | None, JSONResponse | None]:
     if denied := _check_origin(request):
         return None, denied
     try:
         raw = await request.body()
+        if len(raw) > max_bytes:
+            return None, JSONResponse({"error": "Request payload exceeds size limit"}, status_code=413)
         if not raw:
             return {}, None
         data = json.loads(raw.decode("utf-8"))
@@ -67,12 +77,17 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         return Response(status_code=204)
 
     async def get_state(request: Request):
-        if request.query_params.get("demo") == "1":
-            return JSONResponse(st.get_demo_state())
+        if denied := _check_origin(request):
+            return denied
+        demo_q = request.query_params.get("demo")
+        if demo_q in ("1", "split", "race"):
+            return JSONResponse(st.get_demo_state("race" if demo_q == "race" else "split"))
         refresh = request.query_params.get("refresh") == "1"
         return JSONResponse(st.get_state(refresh_link=refresh))
 
     async def events(request: Request):
+        if denied := _check_origin(request):
+            return denied
         loop = asyncio.get_running_loop()
         q = st.subscribe(loop)
 
@@ -84,8 +99,11 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
                     "data": json.dumps({
                         "run_state": cur["run_state"],
                         "brain_stage": cur["brain"]["stage"],
+                        "review_status": cur["brain"].get("review_status", ""),
+                        "review_error": cur["brain"].get("review_error", ""),
                         "attention_pane": cur["attention_pane"],
                         "brain_link": cur["brain"]["link"],
+                        "is_git_repo": cur.get("is_git_repo", False),
                     }),
                 }
                 while True:
@@ -102,6 +120,8 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         return EventSourceResponse(gen())
 
     async def models_get(request: Request):
+        if denied := _check_origin(request):
+            return denied
         return JSONResponse(model_config.list_models(refresh=request.query_params.get("refresh") == "1"))
 
     async def models_post(request: Request):
@@ -128,6 +148,15 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
+    async def post_plan_fix_overlap(request: Request):
+        body, err = await _json_body(request)
+        if err:
+            return err
+        try:
+            return JSONResponse(st.fix_plan_overlap(str(body.get("kind") or ""), str(body.get("agent_a") or ""), str(body.get("agent_b") or "")))
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
     async def post_agent_retry(request: Request):
         body, err = await _json_body(request)
         if err:
@@ -151,13 +180,61 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         a = st.set_agent_subtask(request.path_params["agent_id"], body.get("subtask"), body.get("role"))
         return JSONResponse({"agent": a}) if a else JSONResponse({"error": "Agent busy or not found"}, status_code=409)
 
-    async def post_agent_add(request: Request):
-        _, err = await _json_body(request)
+    async def post_agent_rename(request: Request):
+        body, err = await _json_body(request)
         if err:
             return err
-        return JSONResponse({"agent": st.add_agent()}, status_code=201)
+        try:
+            a = st.rename_agent(request.path_params["agent_id"], str(body.get("name") or ""))
+            return JSONResponse({"agent": a}) if a else JSONResponse({"error": "Agent not found"}, status_code=404)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def post_agent_scope(request: Request):
+        body, err = await _json_body(request)
+        if err:
+            return err
+        paths = body.get("target_files")
+        if not isinstance(paths, list):
+            return JSONResponse({"error": "target_files list required"}, status_code=400)
+        try:
+            a = st.set_agent_scope(request.path_params["agent_id"], [str(x) for x in paths])
+            return JSONResponse({"agent": a}) if a else JSONResponse({"error": "Agent not found"}, status_code=404)
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def post_agent_add(request: Request):
+        body, err = await _json_body(request)
+        if err:
+            return err
+        slot = body.get("slot")
+        return JSONResponse({"agent": st.add_agent(slot=int(slot) if slot else None)}, status_code=201)
+
+    async def delete_agent(request: Request):
+        if denied := _check_origin(request):
+            return denied
+        try:
+            return JSONResponse(st.remove_agent(request.path_params["agent_id"]))
+        except ValueError as exc:
+            msg = str(exc)
+            code = 404 if msg.startswith("Unknown agent") else 400
+            return JSONResponse({"error": msg}, status_code=code)
+
+    async def post_agent_restore(request: Request):
+        body, err = await _json_body(request)
+        if err:
+            return err
+        aid = request.path_params.get("agent_id") or body.get("agent_id")
+        try:
+            return JSONResponse(st.restore_agent(aid))
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
 
     async def get_agent_log(request: Request):
+        if denied := _check_origin(request):
+            return denied
         aid = request.path_params["agent_id"]
         txt = st.read_full_log(aid)
         return PlainTextResponse(txt, headers={"Content-Disposition": f'attachment; filename="agent-{aid}.log"'})
@@ -167,6 +244,15 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         if err:
             return err
         return JSONResponse(st.set_comp_mode(str(body.get("mode") or "split"), body.get("select_winner")))
+
+    async def post_comp_resolve(request: Request):
+        body, err = await _json_body(request)
+        if err:
+            return err
+        try:
+            return JSONResponse(st.resolve_conflict(str(body.get("path") or ""), str(body.get("choice") or "")))
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
 
     async def post_output_apply(request: Request):
         body, err = await _json_body(request)
@@ -195,7 +281,24 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
             return err
         if body.get("action") == "handoff":
             return JSONResponse(st.handoff_to_antigravity())
-        return JSONResponse(st.set_brain_config(body.get("mode"), body.get("model"), body.get("simulate_unlink")))
+        return JSONResponse(
+            st.set_brain_config(
+                body.get("mode"),
+                body.get("model"),
+                body.get("simulate_unlink"),
+                body.get("auto_retry"),
+                body.get("max_retries"),
+            )
+        )
+
+    async def post_brain_resend(request: Request):
+        _, err = await _json_body(request)
+        if err:
+            return err
+        try:
+            return JSONResponse(st.resend_brain_review(), status_code=202)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
 
     async def post_project(request: Request):
         body, err = await _json_body(request)
@@ -205,6 +308,107 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
             return JSONResponse(st.set_project(str(body.get("cwd") or "")))
         except ValueError as exc:
             return JSONResponse({"error": brain_adapter.redact_secrets(str(exc))}, status_code=400)
+
+    async def post_project_init_git(request: Request):
+        body, err = await _json_body(request)
+        if err:
+            return err
+        try:
+            return JSONResponse(st.init_project_git(str(body.get("cwd") or st.cwd)))
+        except (ValueError, RuntimeError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def post_project_remove_recent(request: Request):
+        body, err = await _json_body(request)
+        if err:
+            return err
+        return JSONResponse(st.remove_recent_project(str(body.get("cwd") or "")))
+
+    async def get_fs_browse(request: Request):
+        if denied := _check_origin(request):
+            return denied
+        return JSONResponse(fs_utils.browse_directory(request.query_params.get("path")))
+
+    async def get_fs_validate(request: Request):
+        if denied := _check_origin(request):
+            return denied
+        return JSONResponse(fs_utils.validate_directory(request.query_params.get("path") or ""))
+
+    async def get_fs_tree(request: Request):
+        if denied := _check_origin(request):
+            return denied
+        rel_dir = request.query_params.get("path") or ""
+        q = request.query_params.get("q") or ""
+        try:
+            return JSONResponse(fs_utils.list_tree(st.cwd, rel_dir=rel_dir, query=q))
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        except FileNotFoundError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+
+    async def get_fs_read(request: Request):
+        if denied := _check_origin(request):
+            return denied
+        rel = request.query_params.get("path") or ""
+        try:
+            fp = fs_utils.resolve_safe_path(st.cwd, rel)
+            if not fp.is_file():
+                return JSONResponse({"error": "File not found"}, status_code=404)
+            if fs_utils.is_binary_file(fp):
+                return JSONResponse({"error": "Binary file preview disabled"}, status_code=400)
+            sz = fp.stat().st_size
+            raw = fp.read_text(encoding="utf-8", errors="replace")[: fs_utils.MAX_CONTEXT_FILE_BYTES]
+            return JSONResponse({
+                "path": fp.relative_to(st.cwd).as_posix(),
+                "size": sz,
+                "approx_tokens": fs_utils.approx_tokens(min(sz, fs_utils.MAX_CONTEXT_FILE_BYTES)),
+                "content": brain_adapter.redact_secrets(raw),
+            })
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        except FileNotFoundError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+
+    async def post_context_attach(request: Request):
+        body, err = await _json_body(request)
+        if err:
+            return err
+        paths = body.get("paths")
+        if not isinstance(paths, list):
+            return JSONResponse({"error": "paths list required"}, status_code=400)
+        try:
+            return JSONResponse(st.attach_context([str(p) for p in paths]))
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        except FileNotFoundError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def post_context_detach(request: Request):
+        body, err = await _json_body(request)
+        if err:
+            return err
+        return JSONResponse(st.detach_context(str(body.get("path") or "")))
+
+    async def post_context_upload(request: Request):
+        body, err = await _json_body(request, max_bytes=fs_utils.MAX_UPLOAD_BYTES * 2)
+        if err:
+            return err
+        filename = str(body.get("filename") or "")
+        if "content_b64" in body:
+            try:
+                data = base64.b64decode(str(body.get("content_b64") or ""), validate=True)
+            except Exception:
+                return JSONResponse({"error": "Invalid base64 payload"}, status_code=400)
+        else:
+            data = str(body.get("content") or "").encode("utf-8")
+        try:
+            return JSONResponse(st.upload_attachment(filename, data), status_code=201)
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
 
     return Starlette(routes=[
         Route("/", index),
@@ -216,17 +420,34 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         Route("/api/models", models_post, methods=["POST"]),
         Route("/api/task", post_task, methods=["POST"]),
         Route("/api/plan/approve", post_plan_approve, methods=["POST"]),
+        Route("/api/plan/fix-overlap", post_plan_fix_overlap, methods=["POST"]),
         Route("/api/agent/add", post_agent_add, methods=["POST"]),
+        Route("/api/agents/{agent_id}", delete_agent, methods=["DELETE"]),
+        Route("/api/agents/restore", post_agent_restore, methods=["POST"]),
+        Route("/api/agents/{agent_id}/restore", post_agent_restore, methods=["POST"]),
+        Route("/api/agent/{agent_id}/rename", post_agent_rename, methods=["POST"]),
+        Route("/api/agent/{agent_id}/scope", post_agent_scope, methods=["POST"]),
         Route("/api/agent/{agent_id}/retry", post_agent_retry, methods=["POST"]),
         Route("/api/agent/{agent_id}/model", post_agent_model, methods=["POST"]),
         Route("/api/agent/{agent_id}/subtask", post_agent_subtask, methods=["POST"]),
         Route("/api/agent/{agent_id}/log", get_agent_log, methods=["GET"]),
         Route("/api/comp/mode", post_comp_mode, methods=["POST"]),
+        Route("/api/comp/resolve", post_comp_resolve, methods=["POST"]),
         Route("/api/output/apply", post_output_apply, methods=["POST"]),
         Route("/api/output/save", post_output_save, methods=["POST"]),
         Route("/api/stop", post_stop, methods=["POST"]),
         Route("/api/brain/config", post_brain_config, methods=["POST"]),
+        Route("/api/brain/resend", post_brain_resend, methods=["POST"]),
         Route("/api/project", post_project, methods=["POST"]),
+        Route("/api/project/init-git", post_project_init_git, methods=["POST"]),
+        Route("/api/project/remove-recent", post_project_remove_recent, methods=["POST"]),
+        Route("/api/fs/browse", get_fs_browse, methods=["GET"]),
+        Route("/api/fs/validate", get_fs_validate, methods=["GET"]),
+        Route("/api/fs/tree", get_fs_tree, methods=["GET"]),
+        Route("/api/fs/read", get_fs_read, methods=["GET"]),
+        Route("/api/context/attach", post_context_attach, methods=["POST"]),
+        Route("/api/context/detach", post_context_detach, methods=["POST"]),
+        Route("/api/context/upload", post_context_upload, methods=["POST"]),
     ])
 
 

@@ -1,7 +1,6 @@
-"""Server-side session state, SSE event publisher, and Brain->Agents->comp orchestrator."""
+"""Server-side session state, SSE event publisher, and Brain->Agents->comp->Brain orchestrator."""
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 from pathlib import Path
 import threading
@@ -10,23 +9,29 @@ import uuid
 
 import brain_adapter
 import comp_engine
+import fs_utils
 import model_config
+import plan_engine
 import runner
+import sandbox
 
 MAX_UI_LOG_LINES = 2000
+APP_ROOT = Path(__file__).resolve().parent
 
 
 def _now_iso() -> str:
     return time.strftime("%H:%M:%S")
 
 
-def _default_agent(idx: int) -> dict:
+def _default_agent(slot: int, agent_id: str | None = None) -> dict:
     roles = {1: "Core", 2: "Implementer", 3: "Verifier"}
+    aid = agent_id or f"agent-{slot}"
     return {
-        "id": f"agent-{idx}",
-        "index": idx,
-        "name": f"Agent {idx}",
-        "role": roles.get(idx, "Worker"),
+        "id": aid,
+        "slot": slot,
+        "index": slot,
+        "name": f"Agent {slot}",
+        "role": roles.get(slot, "Worker"),
         "model": "Auto",
         "model_used": "",
         "subtask": "",
@@ -41,42 +46,73 @@ def _default_agent(idx: int) -> dict:
         "logs": [],
         "log_count": 0,
         "files_changed": [],
+        "deleted_files": [],
         "out_of_scope_files": [],
         "diff": "",
+        "lines_added": 0,
+        "lines_deleted": 0,
         "verify_exit_code": None,
         "verify_error": "",
         "retry_feedback": "",
         "race_workdir": "",
+        "branch": "",
+        "commit": "",
     }
 
 
 def _discover_projects(default_cwd: Path) -> list[dict]:
-    items = [{"name": default_cwd.name, "path": str(default_cwd)}]
+    items: list[dict] = []
+    seen: set[str] = set()
+
+    def _add(p: Path) -> None:
+        rp = str(p.resolve())
+        if rp in seen or not p.is_dir():
+            return
+        seen.add(rp)
+        info = fs_utils.validate_directory(rp)
+        items.append({"name": p.name or rp, "path": rp, "is_git_repo": info.get("is_git_repo", False)})
+
+    _add(default_cwd)
+    for rec in fs_utils.load_recent_projects(APP_ROOT):
+        _add(Path(rec["path"]))
+
     parent = default_cwd.parent
     if parent.is_dir():
         try:
             for p in sorted(parent.iterdir(), key=lambda x: x.name.lower()):
-                if p.is_dir() and not p.name.startswith(".") and p != default_cwd:
-                    if any((p / mark).exists() for mark in (".git", "pyproject.toml", "package.json", "index.html", ".agent-orch")):
-                        items.append({"name": p.name, "path": str(p)})
-                if len(items) >= 12:
+                if len(items) >= 16:
                     break
+                if p.is_dir() and not p.name.startswith("."):
+                    if any((p / mark).exists() for mark in (".git", "pyproject.toml", "package.json", "index.html", ".agent-orch", ".orch")):
+                        _add(p)
         except OSError:
             pass
     return items
 
 
+def _strip_transient_agent(a: dict) -> dict:
+    """Copy an agent dict without heavy internal snapshot blobs."""
+    return {k: v for k, v in a.items() if k != "snapshots"}
+
+
 class SessionStore:
-    """Thread-safe workspace state store driving Brain -> Agents -> comp -> Output + SSE."""
+    """Thread-safe workspace state store driving Brain -> Agents -> comp -> Brain -> Output + SSE."""
 
     def __init__(self, default_cwd: str = ".") -> None:
         self.cwd = Path(default_cwd).expanduser().resolve()
         self._lock = threading.RLock()
         self._listeners: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = set()
         self._cancel_events: dict[str, threading.Event] = {}
+        self._active_sandboxes: dict[str, sandbox.Sandbox] = {}
+        self._agent_snapshots: dict[str, dict[str, str | None]] = {}
+        self._undo_stack: list[dict] = []
         self._global_cancel = threading.Event()
         self._standalone = brain_adapter.StandaloneBrainAdapter()
         self._antigravity = brain_adapter.AntigravityBrainAdapter(self._standalone)
+        self._run_base_commit = ""
+        self._run_repo_root: Path | None = None
+        self._run_base_manifest: dict[str, bytes] = {}
+        sandbox.cleanup_orphaned_worktrees(self.cwd)
         self._state = self._load_or_init()
 
     def _state_file(self) -> Path:
@@ -87,23 +123,32 @@ class SessionStore:
         tiers = cfg.get("tiers") or {}
         return {
             "run_id": uuid.uuid4().hex[:8],
-            "project_name": self.cwd.name,
+            "project_name": self.cwd.name or str(self.cwd),
             "cwd": str(self.cwd),
+            "is_git_repo": fs_utils.validate_directory(str(self.cwd)).get("is_git_repo", False),
             "run_state": "Idle",
             "comp_mode": "split",
             "auto_approve": False,
+            "auto_retry": False,
+            "max_retries": 2,
+            "retry_counts": {},
             "brain": {
                 "adapter_pref": "auto",
                 "model": tiers.get("brain") or tiers.get("reasoning") or "google/gemini-3.6-flash",
                 "stage": "Clarify",
+                "review_status": "Idle",
+                "review_error": "",
                 "messages": [],
                 "choice_chips": [],
+                "context_files": [],
+                "context_stats": {"count": 0, "total_size": 0, "total_tokens": 0, "budget_tokens": fs_utils.CONTEXT_TOKEN_BUDGET, "over_budget": False},
                 "plan": None,
                 "active_prompt": "",
                 "link": {"available": False, "mode": "standalone", "fallback": False, "reason": "Checking..."},
             },
             "agents": [_default_agent(1), _default_agent(2), _default_agent(3)],
             "comp_result": None,
+            "comp_report": None,
             "output": {
                 "active_tab": "final",
                 "final_text": "",
@@ -123,7 +168,23 @@ class SessionStore:
         if fp.is_file():
             try:
                 data = json.loads(fp.read_text(encoding="utf-8"))
-                if isinstance(data, dict) and data.get("agents"):
+                if isinstance(data, dict) and isinstance(data.get("agents"), list):
+                    fresh = self._fresh_state()
+                    for k, v in fresh.items():
+                        if k not in data:
+                            data[k] = v
+                    for k, v in fresh["brain"].items():
+                        if k not in data["brain"]:
+                            data["brain"][k] = v
+                    for k, v in fresh["output"].items():
+                        if k not in data["output"]:
+                            data["output"][k] = v
+                    # Ensure slot/name defaults for older sessions
+                    for idx, ag in enumerate(data.get("agents") or []):
+                        ag.setdefault("slot", ag.get("index") or (idx + 1))
+                        ag.setdefault("name", f"Agent {ag['slot']}")
+                        ag.setdefault("lines_added", 0)
+                        ag.setdefault("lines_deleted", 0)
                     # Recover gracefully if server restarted mid-run
                     if data.get("run_state") in ("Running", "Planning", "Comparing", "Clarifying"):
                         for a in data.get("agents") or []:
@@ -131,8 +192,9 @@ class SessionStore:
                                 a["status"] = "stopped"
                                 a["verify_error"] = "Interrupted by server restart"
                         data["run_state"] = "Idle"
+                    data["is_git_repo"] = fs_utils.validate_directory(str(self.cwd)).get("is_git_repo", False)
                     return data
-            except Exception:
+            except (OSError, ValueError, TypeError):
                 pass
         return self._fresh_state()
 
@@ -155,6 +217,19 @@ class SessionStore:
             for item in dead:
                 self._listeners.discard(item)
 
+    def _emit_run_state(self) -> None:
+        with self._lock:
+            payload = {
+                "run_state": self._state["run_state"],
+                "brain_stage": self._state["brain"]["stage"],
+                "review_status": self._state["brain"].get("review_status", ""),
+                "review_error": self._state["brain"].get("review_error", ""),
+                "attention_pane": self._state["attention_pane"],
+                "brain_link": dict(self._state["brain"]["link"]),
+                "is_git_repo": self._state.get("is_git_repo", False),
+            }
+        self._emit("run.state", payload)
+
     def subscribe(self, loop: asyncio.AbstractEventLoop) -> asyncio.Queue:
         q: asyncio.Queue = asyncio.Queue(maxsize=256)
         with self._lock:
@@ -165,94 +240,153 @@ class SessionStore:
         with self._lock:
             self._listeners.discard((loop, q))
 
-    def _active_adapter(self) -> tuple[brain_adapter.BrainAdapter, dict]:
-        pref = self._state["brain"].get("adapter_pref") or "auto"
-        link = self._antigravity.check_link(str(self.cwd))
-        if pref == "standalone":
-            info = {"available": False, "mode": "standalone", "fallback": False, "reason": "Standalone Brain selected"}
-            self._state["brain"]["link"] = info
-            return self._standalone, info
-        self._state["brain"]["link"] = link
-        if link.get("available"):
-            return self._antigravity, link
-        return self._standalone, link
+    def _active_adapter(self, allow_cached: bool = True) -> tuple[brain_adapter.BrainAdapter, dict]:
+        with self._lock:
+            pref = self._state["brain"].get("adapter_pref") or "auto"
+            link = self._antigravity.check_link(str(self.cwd), allow_cached=allow_cached)
+            if pref == "standalone":
+                info = {"available": False, "mode": "standalone", "fallback": False, "last_verified_ts": 0.0, "reason": "Standalone Brain selected"}
+                self._state["brain"]["link"] = info
+                return self._standalone, info
+            self._state["brain"]["link"] = link
+            if link.get("available"):
+                return self._antigravity, link
+            return self._standalone, link
 
-    def get_demo_state(self) -> dict:
-        """Return deterministic rich demo state for ?demo=1 layout and overflow testing."""
+    def get_demo_state(self, mode: str = "split") -> dict:
+        """Return deterministic rich demo state for ?demo=1 (split w/ conflict or race) layout checks."""
         long_model = "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning-super-long-enterprise-preview-v2.5"
         long_path = "src/services/authentication/providers/very_long_nested_directory_name/oauth2_pkce_token_refresh_handler_implementation.py"
         long_logs = [f"[{i:02d}:12] [opencode] Step {i}: inspecting workspace and validating {long_path}" for i in range(1, 56)]
         rows = [
-            {"id": "agent-1", "title": "OAuth PKCE handler", "role": "Core", "agent_id": "agent-1", "model": long_model, "subtask": f"Implement PKCE refresh flow in {long_path}", "target_files": [long_path], "verify_cmd": "python -m py_compile app.py", "depends_on": []},
+            {"id": "agent-1", "title": "OAuth PKCE handler", "role": "Core", "agent_id": "agent-1", "model": long_model, "subtask": f"Implement PKCE refresh flow in {long_path}", "target_files": [long_path, "src/api/routes.py"], "verify_cmd": "python -m py_compile app.py", "depends_on": []},
             {"id": "agent-2", "title": "Auth API routes", "role": "Implementer", "agent_id": "agent-2", "model": "google/gemini-3.6-flash", "subtask": "Wire /login and /refresh endpoints cleanly.", "target_files": ["src/api/routes.py"], "verify_cmd": "python -m compileall -q src", "depends_on": []},
             {"id": "agent-3", "title": "Integration auth tests", "role": "Verifier", "agent_id": "agent-3", "model": "nvidia/z-ai/glm-5.3-flash", "subtask": "Verify login & token refresh endpoints via unittest.", "target_files": ["tests/test_auth_flow.py"], "verify_cmd": "python -m unittest tests/test_auth_flow.py", "depends_on": ["agent-1", "agent-2"]},
         ]
         agents = [
             {
-                "id": "agent-1", "index": 1, "name": "Agent 1", "role": "Core", "model": long_model, "model_used": long_model,
-                "subtask": rows[0]["subtask"], "target_files": [long_path], "verify_cmd": rows[0]["verify_cmd"], "depends_on": [],
-                "assigned": True, "status": "running", "task_id": "demo1111", "started_at": time.time() - 18.4, "duration_sec": 18.4,
-                "logs": long_logs, "log_count": len(long_logs), "files_changed": [long_path], "out_of_scope_files": [],
+                "id": "agent-1", "slot": 1, "index": 1, "name": "Agent 1", "role": "Core", "model": long_model, "model_used": long_model,
+                "subtask": rows[0]["subtask"], "target_files": rows[0]["target_files"], "verify_cmd": rows[0]["verify_cmd"], "depends_on": [],
+                "assigned": True, "status": "pass", "task_id": "demo1111", "started_at": time.time() - 18.4, "duration_sec": 18.4,
+                "logs": long_logs, "log_count": len(long_logs), "files_changed": [long_path, "src/api/routes.py"], "out_of_scope_files": [],
+                "lines_added": 28, "lines_deleted": 4,
                 "diff": f"diff --git a/{long_path} b/{long_path}\n--- /dev/null\n+++ b/{long_path}\n@@ -0,0 +1,4 @@\n+def refresh_pkce(token: str) -> dict:\n+    return {{'token': token, 'ok': True}}",
-                "verify_exit_code": None, "verify_error": "", "retry_feedback": "", "race_workdir": "",
+                "verify_exit_code": 0, "verify_error": "", "retry_feedback": "", "race_workdir": "",
             },
             {
-                "id": "agent-2", "index": 2, "name": "Agent 2", "role": "Implementer", "model": "google/gemini-3.6-flash", "model_used": "google/gemini-3.6-flash",
+                "id": "agent-2", "slot": 2, "index": 2, "name": "Agent 2", "role": "Implementer", "model": "google/gemini-3.6-flash", "model_used": "google/gemini-3.6-flash",
                 "subtask": rows[1]["subtask"], "target_files": ["src/api/routes.py"], "verify_cmd": rows[1]["verify_cmd"], "depends_on": [],
                 "assigned": True, "status": "pass", "task_id": "demo2222", "started_at": time.time() - 12.0, "duration_sec": 9.4,
                 "logs": ["[00:01] Reading src/api/routes.py", "[00:05] Added /login and /refresh handlers", "[00:09] Verify compileall passed (exit 0)"],
                 "log_count": 3, "files_changed": ["src/api/routes.py"], "out_of_scope_files": [],
+                "lines_added": 16, "lines_deleted": 2,
                 "diff": "diff --git a/src/api/routes.py b/src/api/routes.py\n+def login():\n+    return {'status': 'ok'}",
                 "verify_exit_code": 0, "verify_error": "", "retry_feedback": "", "race_workdir": "",
             },
             {
-                "id": "agent-3", "index": 3, "name": "Agent 3", "role": "Verifier", "model": "nvidia/z-ai/glm-5.3-flash", "model_used": "nvidia/z-ai/glm-5.3-flash",
+                "id": "agent-3", "slot": 3, "index": 3, "name": "Agent 3", "role": "Verifier", "model": "nvidia/z-ai/glm-5.3-flash", "model_used": "nvidia/z-ai/glm-5.3-flash",
                 "subtask": rows[2]["subtask"], "target_files": ["tests/test_auth_flow.py"], "verify_cmd": rows[2]["verify_cmd"], "depends_on": ["agent-1", "agent-2"],
                 "assigned": True, "status": "fail", "task_id": "demo3333", "started_at": time.time() - 25.0, "duration_sec": 14.2,
                 "logs": ["[00:01] Writing tests/test_auth_flow.py", "[00:12] Running python -m unittest tests/test_auth_flow.py", "[00:14] FAIL: AssertionError: Expected 200 OK on /login, got 401"],
                 "log_count": 3, "files_changed": ["tests/test_auth_flow.py"], "out_of_scope_files": [],
+                "lines_added": 12, "lines_deleted": 1,
                 "diff": "diff --git a/tests/test_auth_flow.py b/tests/test_auth_flow.py\n+assert resp.status == 200",
                 "verify_exit_code": 1, "verify_error": "AssertionError: Expected 200 OK on /login, got 401", "retry_feedback": "Verify exited 1: Expected 200 OK on /login, got 401", "race_workdir": "",
             },
         ]
-        comp = comp_engine.compare_split(str(self.cwd), agents)
+        if mode == "race":
+            agents[2]["status"] = "pass"
+            agents[2]["verify_exit_code"] = 0
+            agents[2]["verify_error"] = ""
+            comp = comp_engine.compare_race(str(self.cwd), agents, winner_id="agent-2")
+            out_tab = "verdict"
+            review_status = "Brain reviewing..."
+            stage = "Review"
+        else:
+            comp = comp_engine.compare_split(str(self.cwd), agents)
+            comp["overall"] = "NEEDS ATTENTION"
+            comp["summary"] = "1 merge conflict requires resolution before applying."
+            comp["conflicts"] = [
+                {
+                    "path": "src/api/routes.py",
+                    "agent_a": "agent-1",
+                    "agent_a_name": "Agent 1",
+                    "agent_b": "agent-2",
+                    "agent_b_name": "Agent 2",
+                    "base": "def login():\n    return {}\n",
+                    "version_a": "def login():\n    return {'pkce': True}\n",
+                    "version_b": "def login():\n    return {'status': 'ok'}\n",
+                    "conflict_marked": "<<<<<<< Agent 1\nreturn {'pkce': True}\n=======\nreturn {'status': 'ok'}\n>>>>>>> Agent 2\n",
+                    "resolution": None,
+                    "resolved_content": None,
+                }
+            ]
+            out_tab = "verdict"
+            review_status = "Brain reviewing..."
+            stage = "Review"
+
+        comp_report = comp_engine.build_comp_report(comp, agents, "Implement OAuth2 PKCE refresh flow, routes, and auth integration tests.")
+        ctx_items = [
+            {"path": "runner.py", "name": "runner.py", "kind": "file", "size": 12400, "approx_tokens": 3100},
+            {"path": "ui_static/app.js", "name": "app.js", "kind": "file", "size": 24800, "approx_tokens": 6200},
+        ]
+        ctx_stats = {"count": 2, "total_size": 37200, "total_tokens": 9300, "budget_tokens": fs_utils.CONTEXT_TOKEN_BUDGET, "over_budget": False}
+
         return {
-            "run_id": "demo0001", "project_name": self.cwd.name, "cwd": str(self.cwd), "run_state": "Error", "comp_mode": "split", "auto_approve": False,
+            "run_id": "demo0001",
+            "project_name": self.cwd.name,
+            "cwd": str(self.cwd),
+            "is_git_repo": True,
+            "run_state": "Comparing" if mode == "race" else "Error",
+            "comp_mode": mode,
+            "auto_approve": False,
+            "auto_retry": False,
+            "max_retries": 2,
             "brain": {
-                "adapter_pref": "auto", "model": long_model, "stage": "Review",
+                "adapter_pref": "auto",
+                "model": long_model,
+                "stage": stage,
+                "review_status": review_status,
+                "review_error": "",
                 "messages": [
                     {"id": "m1", "sender": "user", "text": "Implement OAuth2 PKCE refresh flow, routes, and auth integration tests.", "kind": "text", "ts": "12:10:01"},
-                    {"id": "m2", "sender": "brain", "text": "Split into 3 parallel/dependent sections across Agent 1, Agent 2, and Agent 3.", "kind": "text", "ts": "12:10:04"},
-                    {"id": "m3", "sender": "brain", "text": "Retry Agent 3 because: Verify exited 1: Expected 200 OK on /login, got 401", "kind": "text", "ts": "12:10:42"},
+                    {"id": "m2", "sender": "brain", "text": "Split into 3 sections across Agent 1, Agent 2, and Agent 3.", "kind": "text", "ts": "12:10:04"},
+                    {"id": "m3", "sender": "brain", "text": comp["summary"], "kind": "comp_report", "comp_report": comp_report, "ts": "12:10:42"},
                 ],
                 "choice_chips": [],
+                "context_files": ctx_items,
+                "context_stats": ctx_stats,
                 "plan": {"approved": True, "rows": rows},
                 "active_prompt": "Implement OAuth2 PKCE refresh flow, routes, and auth integration tests.",
                 "link": self._antigravity.check_link(str(self.cwd)),
             },
             "agents": agents,
             "comp_result": comp,
+            "comp_report": comp_report,
             "output": {
-                "active_tab": "verdict",
-                "final_text": "# Demo Output (Partial)\nAgent 2 passed; Agent 1 running; Agent 3 failed verify (401 on /login).\nUse Retry Agent 3 after verifying auth middleware.",
+                "active_tab": out_tab,
+                "final_text": "# Demo Output (Partial)\nAgent 1 & Agent 2 edited src/api/routes.py; resolve conflict or review Race candidates.",
                 "verdict": comp["summary"],
                 "diff": comp["diff"],
                 "verify_log": comp["verify_log"],
-                "staged_files": [],
+                "staged_files": comp.get("staged_files") or [],
                 "apply_files": [long_path, "src/api/routes.py", "tests/test_auth_flow.py"],
                 "applied": False,
             },
-            "attention_pane": "agent-3",
-            "banner_error": {"agent_id": "agent-3", "agent_name": "Agent 3", "reason": "Verify exited 1: Expected 200 OK on /login, got 401"},
+            "attention_pane": "output",
+            "banner_error": None if mode == "race" else {"agent_id": "agent-3", "agent_name": "Agent 3", "reason": "Verify exited 1: Expected 200 OK on /login, got 401"},
             "projects": _discover_projects(self.cwd),
             "models": model_config.list_models(refresh=False),
             "demo": True,
+            "demo_undo": {"agent_name": "Agent 4"},
         }
 
     def get_state(self, refresh_link: bool = False) -> dict:
         with self._lock:
             if refresh_link or self._state["brain"]["link"].get("reason") == "Checking...":
-                self._active_adapter()
+                self._active_adapter(allow_cached=not refresh_link)
+            else:
+                self._active_adapter(allow_cached=True)
             snap = json.loads(json.dumps(self._state))
             now = time.time()
             for a in snap["agents"]:
@@ -260,30 +394,119 @@ class SessionStore:
                     a["duration_sec"] = round(max(0.0, now - float(a["started_at"])), 1)
             snap["projects"] = _discover_projects(self.cwd)
             snap["models"] = model_config.list_models(refresh=False)
+            snap["undo_available"] = bool(self._undo_stack)
             return snap
 
-    def _add_message(self, sender: str, text: str, kind: str = "text") -> dict:
-        msg = {"id": uuid.uuid4().hex[:8], "sender": sender, "text": brain_adapter.redact_secrets(text), "kind": kind, "ts": _now_iso()}
-        self._state["brain"]["messages"].append(msg)
-        self._state["brain"]["messages"] = self._state["brain"]["messages"][-60:]
-        self._persist()
-        self._emit("brain.message", {"message": msg, "link": self._state["brain"]["link"]})
+    def _add_message(self, sender: str, text: str, kind: str = "text", extra: dict | None = None) -> dict:
+        msg = {
+            "id": uuid.uuid4().hex[:8],
+            "sender": sender,
+            "text": brain_adapter.redact_secrets(text),
+            "kind": kind,
+            "ts": _now_iso(),
+        }
+        if extra:
+            msg.update(extra)
+        with self._lock:
+            self._state["brain"]["messages"].append(msg)
+            self._state["brain"]["messages"] = self._state["brain"]["messages"][-60:]
+            link_snap = dict(self._state["brain"]["link"])
+            self._persist()
+        self._emit("brain.message", {"message": msg, "link": link_snap})
         return msg
 
     def set_project(self, path_str: str) -> dict:
-        target = Path(path_str).expanduser().resolve()
-        if not target.is_dir():
-            raise ValueError("Selected workspace directory does not exist")
+        info = fs_utils.validate_directory(path_str)
+        if not info["exists"] or not info["is_dir"] or not info["readable"]:
+            raise ValueError(info.get("error") or "Selected workspace directory is invalid or unreadable")
+        target = Path(info["path"])
+        fs_utils.add_recent_project(APP_ROOT, str(target))
         with self._lock:
             self.cwd = target
+            sandbox.cleanup_orphaned_worktrees(self.cwd)
             self._state = self._load_or_init()
-            self._active_adapter()
+            self._state["is_git_repo"] = info["is_git_repo"]
+            self._active_adapter(allow_cached=False)
             self._persist()
-        st = self.get_state()
-        self._emit("run.state", {"run_state": st["run_state"], "brain_stage": st["brain"]["stage"], "brain_link": st["brain"]["link"]})
-        return st
+        self._emit_run_state()
+        return self.get_state()
 
-    def set_brain_config(self, mode: str | None = None, model: str | None = None, simulate_unlink: bool | None = None) -> dict:
+    def init_project_git(self, path_str: str) -> dict:
+        info = fs_utils.init_git_repo(path_str)
+        with self._lock:
+            if Path(info["path"]) == self.cwd:
+                self._state["is_git_repo"] = True
+                self._persist()
+        self._emit_run_state()
+        return {"directory": info, "state": self.get_state()}
+
+    def remove_recent_project(self, path_str: str) -> dict:
+        rec = fs_utils.remove_recent_project(APP_ROOT, path_str)
+        return {"recent": rec, "projects": _discover_projects(self.cwd)}
+
+    def _refresh_context_stats(self) -> None:
+        items = self._state["brain"].get("context_files") or []
+        _, stats = fs_utils.read_context_snippets(self.cwd, items, redact_fn=brain_adapter.redact_secrets)
+        self._state["brain"]["context_stats"] = stats
+
+    def attach_context(self, paths: list[str]) -> dict:
+        added: list[dict] = []
+        for raw_p in paths:
+            info = fs_utils.inspect_context_item(self.cwd, raw_p)
+            added.append(info)
+        with self._lock:
+            cur = list(self._state["brain"].get("context_files") or [])
+            by_path = {c["path"]: c for c in cur}
+            for item in added:
+                by_path[item["path"]] = item
+            self._state["brain"]["context_files"] = list(by_path.values())
+            self._refresh_context_stats()
+            ctx_snap = list(self._state["brain"]["context_files"])
+            stats_snap = dict(self._state["brain"]["context_stats"])
+            self._persist()
+        self._emit("context.updated", {"context_files": ctx_snap, "context_stats": stats_snap})
+        return self.get_state()
+
+    def detach_context(self, path_str: str) -> dict:
+        norm = (path_str or "").replace("\\", "/").strip()
+        while norm.startswith("./"):
+            norm = norm[2:]
+        with self._lock:
+            self._state["brain"]["context_files"] = [
+                c for c in (self._state["brain"].get("context_files") or []) if c.get("path") != norm
+            ]
+            self._refresh_context_stats()
+            ctx_snap = list(self._state["brain"]["context_files"])
+            stats_snap = dict(self._state["brain"]["context_stats"])
+            self._persist()
+        self._emit("context.updated", {"context_files": ctx_snap, "context_stats": stats_snap})
+        return self.get_state()
+
+    def upload_attachment(self, filename: str, data: bytes) -> dict:
+        with self._lock:
+            sess_id = self._state.get("run_id") or "default"
+        info = fs_utils.save_attachment(self.cwd, sess_id, filename, data)
+        with self._lock:
+            cur = list(self._state["brain"].get("context_files") or [])
+            by_path = {c["path"]: c for c in cur}
+            by_path[info["path"]] = info
+            self._state["brain"]["context_files"] = list(by_path.values())
+            self._refresh_context_stats()
+            ctx_snap = list(self._state["brain"]["context_files"])
+            stats_snap = dict(self._state["brain"]["context_stats"])
+            self._persist()
+        self._emit("context.updated", {"context_files": ctx_snap, "context_stats": stats_snap})
+        return {"attachment": info, "state": self.get_state()}
+
+    def set_brain_config(
+        self,
+        mode: str | None = None,
+        model: str | None = None,
+        simulate_unlink: bool | None = None,
+        auto_retry: bool | None = None,
+        max_retries: int | None = None,
+    ) -> dict:
+        banner_msg = None
         with self._lock:
             if mode in ("auto", "antigravity", "standalone"):
                 self._state["brain"]["adapter_pref"] = mode
@@ -292,37 +515,76 @@ class SessionStore:
                 model_config.set_tiers(brain=model.strip())
             if simulate_unlink is not None:
                 self._antigravity.force_unlink = bool(simulate_unlink)
-            _, link = self._active_adapter()
+            if auto_retry is not None:
+                self._state["auto_retry"] = bool(auto_retry)
+            if max_retries is not None:
+                self._state["max_retries"] = max(0, min(5, int(max_retries)))
+            _, link = self._active_adapter(allow_cached=False)
             if link.get("fallback") and mode != "standalone":
-                self._add_message("system", f"Antigravity link unavailable ({link.get('reason')}). Switched to Standalone Brain ({self._state['brain']['model']}).", kind="banner")
+                banner_msg = f"Antigravity link unavailable ({link.get('reason')}). Switched to Standalone Brain ({self._state['brain']['model']})."
             self._persist()
-        self._emit("run.state", {"run_state": self._state["run_state"], "brain_stage": self._state["brain"]["stage"], "brain_link": link})
+        if banner_msg:
+            self._add_message("system", banner_msg, kind="banner")
+        self._emit_run_state()
         return self.get_state()
 
     def handoff_to_antigravity(self) -> dict:
         with self._lock:
             prompt = self._state["brain"].get("active_prompt") or "Review current agent-orch run"
             comp = self._state.get("comp_result") or {}
-            text = f"agent-orch workspace: {self.cwd}\nGoal: {prompt}\nVerdict: {comp.get('summary') or 'Pending'}"
-        res = self._antigravity.handoff_conversation(f"agent-orch: {prompt[:40]}", text)
-        with self._lock:
-            if res.get("ok"):
-                self._add_message("brain", f"Handed off to Antigravity conversation {res.get('conversation_id')}.", kind="info")
-            else:
+            pkg = {
+                "cwd": str(self.cwd),
+                "prompt": prompt,
+                "mode": self._state.get("comp_mode", "split"),
+                "verdict": comp.get("summary") or "Pending",
+                "context_files": [c.get("path") for c in (self._state["brain"].get("context_files") or [])],
+                "comp_report": self._state.get("comp_report"),
+            }
+        res = self._antigravity.handoff_conversation(f"agent-orch: {prompt[:40]}", pkg)
+        if res.get("ok"):
+            self._add_message("brain", f"Handed off to Antigravity conversation {res.get('conversation_id')}.", kind="info")
+        else:
+            with self._lock:
                 self._antigravity.force_unlink = True
-                _, link = self._active_adapter()
-                self._add_message("system", f"Antigravity handoff failed ({res.get('error')}); staying in Standalone Brain.", kind="banner")
-                self._emit("run.state", {"run_state": self._state["run_state"], "brain_stage": self._state["brain"]["stage"], "brain_link": link})
+                self._active_adapter(allow_cached=False)
+            self._add_message("system", f"Antigravity handoff failed ({res.get('error')}); staying in Standalone Brain.", kind="banner")
+            self._emit_run_state()
         return res
 
-    def add_agent(self) -> dict:
+    def add_agent(self, slot: int | None = None) -> dict:
         with self._lock:
-            nxt = len(self._state["agents"]) + 1
-            agent = _default_agent(nxt)
-            self._state["agents"].append(agent)
+            agents = self._state["agents"]
+            used_slots = {int(a.get("slot") or 0) for a in agents}
+            if slot and slot in (1, 2, 3) and slot not in used_slots:
+                chosen_slot = slot
+            else:
+                chosen_slot = next((s for s in (1, 2, 3) if s not in used_slots), None)
+                if chosen_slot is None:
+                    chosen_slot = max([0, *used_slots]) + 1
+            existing_ids = {a["id"] for a in agents}
+            cand_id = f"agent-{chosen_slot}"
+            aid = cand_id if cand_id not in existing_ids else f"agent-{uuid.uuid4().hex[:6]}"
+            agent = _default_agent(chosen_slot, agent_id=aid)
+            agents.append(agent)
+            agents.sort(key=lambda x: int(x.get("slot") or x.get("index") or 99))
             self._persist()
-        self._emit("agent.update", {"agent": agent})
-        return agent
+            ag_snap = _strip_transient_agent(agent)
+        self._emit("agent.update", {"agent": ag_snap})
+        return ag_snap
+
+    def rename_agent(self, agent_id: str, name: str) -> dict | None:
+        clean = (name or "").strip()[:32]
+        if not clean:
+            raise ValueError("Agent name cannot be empty")
+        with self._lock:
+            a = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
+            if not a:
+                return None
+            a["name"] = clean
+            self._persist()
+            ag_snap = _strip_transient_agent(a)
+        self._emit("agent.update", {"agent": ag_snap})
+        return ag_snap
 
     def set_agent_model(self, agent_id: str, model: str) -> dict | None:
         with self._lock:
@@ -335,8 +597,9 @@ class SessionStore:
                     if r.get("agent_id") == agent_id:
                         r["model"] = a["model"]
             self._persist()
-        self._emit("agent.update", {"agent": a})
-        return a
+            ag_snap = _strip_transient_agent(a)
+        self._emit("agent.update", {"agent": ag_snap})
+        return ag_snap
 
     def set_agent_subtask(self, agent_id: str, subtask: str | None = None, title: str | None = None) -> dict | None:
         with self._lock:
@@ -348,22 +611,234 @@ class SessionStore:
             if title is not None and title.strip():
                 a["role"] = title.strip()[:24]
             self._persist()
-        self._emit("agent.update", {"agent": a})
-        return a
+            ag_snap = _strip_transient_agent(a)
+        self._emit("agent.update", {"agent": ag_snap})
+        return ag_snap
+
+    def set_agent_scope(self, agent_id: str, target_files: list[str]) -> dict | None:
+        validated: list[str] = []
+        for raw_p in target_files:
+            clean = str(raw_p or "").replace("\\", "/").strip()
+            while clean.startswith("./"):
+                clean = clean[2:]
+            if not clean:
+                continue
+            fs_utils.resolve_safe_path(self.cwd, clean)
+            if clean not in validated:
+                validated.append(clean)
+        with self._lock:
+            a = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
+            if not a:
+                return None
+            a["target_files"] = validated
+            if self._state["brain"].get("plan"):
+                for r in self._state["brain"]["plan"].get("rows") or []:
+                    if r.get("agent_id") == agent_id:
+                        r["target_files"] = list(validated)
+            self._persist()
+            ag_snap = _strip_transient_agent(a)
+        self._emit("agent.update", {"agent": ag_snap})
+        return ag_snap
+
+    def remove_agent(self, agent_id: str) -> dict:
+        sb_to_clean: sandbox.Sandbox | None = None
+        cancel_ev: threading.Event | None = None
+        with self._lock:
+            agents = self._state["agents"]
+            idx = next((i for i, a in enumerate(agents) if a["id"] == agent_id), -1)
+            if idx < 0:
+                raise ValueError(f"Unknown agent {agent_id}")
+            if len(agents) <= 1:
+                raise ValueError("Cannot remove the last remaining agent")
+
+            target = agents[idx]
+            was_running = target.get("status") == "running"
+            cancel_ev = self._cancel_events.get(agent_id)
+            sb_to_clean = self._active_sandboxes.pop(agent_id, None)
+
+            # Save undo snapshot
+            removed_deps = list(target.get("depends_on") or [])
+            plan = self._state["brain"].get("plan")
+            plan_assignments: list[dict] = []
+            plan_deps_before: dict[str, list[str]] = {}
+            agent_deps_before: dict[str, list[str]] = {}
+
+            if plan and plan.get("rows"):
+                for r_idx, row in enumerate(plan["rows"]):
+                    rid = row.get("id") or f"row-{r_idx}"
+                    plan_deps_before[rid] = list(row.get("depends_on") or [])
+                    if row.get("agent_id") == agent_id:
+                        plan_assignments.append({"row_index": r_idx, "row_id": rid, "agent_id": agent_id})
+                        row["agent_id"] = ""
+
+                # Re-point DAG dependents in plan rows
+                removed_row_ids = {p["row_id"] for p in plan_assignments} | {agent_id}
+                for row in plan["rows"]:
+                    deps = list(row.get("depends_on") or [])
+                    if any(d in removed_row_ids for d in deps):
+                        new_deps: list[str] = []
+                        for d in deps:
+                            if d in removed_row_ids:
+                                for rep in removed_deps:
+                                    if rep != row.get("id") and rep != row.get("agent_id") and rep not in new_deps:
+                                        new_deps.append(rep)
+                            elif d not in new_deps:
+                                new_deps.append(d)
+                        row["depends_on"] = new_deps
+
+            for other in agents:
+                if other["id"] == agent_id:
+                    continue
+                agent_deps_before[other["id"]] = list(other.get("depends_on") or [])
+                if agent_id in (other.get("depends_on") or []):
+                    new_deps = []
+                    for d in other.get("depends_on") or []:
+                        if d == agent_id:
+                            for rep in removed_deps:
+                                if rep != other["id"] and rep not in new_deps:
+                                    new_deps.append(rep)
+                        elif d not in new_deps:
+                            new_deps.append(d)
+                    other["depends_on"] = new_deps
+
+            undo_entry = {
+                "agent": json.loads(json.dumps(target)),
+                "index": idx,
+                "plan_assignments": plan_assignments,
+                "plan_deps_before": plan_deps_before,
+                "agent_deps_before": agent_deps_before,
+                "was_running": was_running,
+                "ts": time.time(),
+            }
+            if was_running:
+                undo_entry["agent"]["status"] = "stopped"
+                undo_entry["agent"]["verify_error"] = "Stopped and removed by user"
+            self._undo_stack.append(undo_entry)
+            self._undo_stack = self._undo_stack[-5:]
+
+            agents.pop(idx)
+            plan_snap = json.loads(json.dumps(plan)) if plan else None
+            slot_removed = target.get("slot")
+            self._persist()
+
+        if cancel_ev:
+            cancel_ev.set()
+            # Give worker thread a moment to kill subprocess before removing worktree
+            time.sleep(0.2)
+        if sb_to_clean:
+            sb_to_clean.cleanup(delete_branch=True)
+
+        self._emit("agent.removed", {"agent_id": agent_id, "slot": slot_removed, "undo_available": True})
+        self._emit("plan.updated", {"plan": plan_snap})
+        return {"removed": agent_id, "undo_available": True, "state": self.get_state()}
+
+    def restore_agent(self, agent_id: str | None = None) -> dict:
+        with self._lock:
+            if not self._undo_stack:
+                raise ValueError("Nothing to undo")
+            entry = None
+            if agent_id:
+                for i in range(len(self._undo_stack) - 1, -1, -1):
+                    if self._undo_stack[i]["agent"]["id"] == agent_id:
+                        entry = self._undo_stack.pop(i)
+                        break
+            if entry is None:
+                entry = self._undo_stack.pop()
+
+            restored = entry["agent"]
+            agents = self._state["agents"]
+            if any(a["id"] == restored["id"] for a in agents):
+                restored["id"] = f"agent-{uuid.uuid4().hex[:6]}"
+            used_slots = {int(a.get("slot") or 0) for a in agents}
+            if int(restored.get("slot") or 0) in used_slots:
+                restored["slot"] = next((s for s in (1, 2, 3) if s not in used_slots), max([0, *used_slots]) + 1)
+            agents.append(restored)
+            agents.sort(key=lambda x: int(x.get("slot") or x.get("index") or 99))
+
+            plan = self._state["brain"].get("plan")
+            if plan and plan.get("rows"):
+                for assign in entry.get("plan_assignments") or []:
+                    r_idx = assign.get("row_index", -1)
+                    if 0 <= r_idx < len(plan["rows"]) and not plan["rows"][r_idx].get("agent_id"):
+                        plan["rows"][r_idx]["agent_id"] = restored["id"]
+                for row in plan["rows"]:
+                    rid = row.get("id")
+                    if rid in (entry.get("plan_deps_before") or {}):
+                        row["depends_on"] = list(entry["plan_deps_before"][rid])
+
+            for other in agents:
+                if other["id"] in (entry.get("agent_deps_before") or {}):
+                    other["depends_on"] = list(entry["agent_deps_before"][other["id"]])
+
+            plan_snap = json.loads(json.dumps(plan)) if plan else None
+            ag_snap = _strip_transient_agent(restored)
+            self._persist()
+
+        self._emit("agent.update", {"agent": ag_snap})
+        self._emit("plan.updated", {"plan": plan_snap})
+        return {"restored": ag_snap, "state": self.get_state()}
+
+    def fix_plan_overlap(self, kind: str, agent_a: str, agent_b: str) -> dict:
+        with self._lock:
+            plan = self._state["brain"].get("plan")
+            if not plan or not plan.get("rows"):
+                raise ValueError("No proposed plan to update")
+            rows = plan["rows"]
+            ra = next((r for r in rows if r.get("agent_id") == agent_a), None)
+            rb = next((r for r in rows if r.get("agent_id") == agent_b), None)
+            if not ra or not rb:
+                raise ValueError("Target plan rows not found")
+            if kind == "sequence":
+                deps = list(rb.get("depends_on") or [])
+                if agent_a not in deps:
+                    deps.append(agent_a)
+                rb["depends_on"] = deps
+            elif kind == "merge":
+                ra["subtask"] = f"{ra.get('subtask', '')}\n{rb.get('subtask', '')}".strip()
+                tfiles = list(ra.get("target_files") or [])
+                for f in rb.get("target_files") or []:
+                    if f not in tfiles:
+                        tfiles.append(f)
+                ra["target_files"] = tfiles
+                if rb.get("verify_cmd") and rb["verify_cmd"] not in (ra.get("verify_cmd") or ""):
+                    ra["verify_cmd"] = f"{ra.get('verify_cmd')} && {rb['verify_cmd']}".strip(" &")
+                rows[:] = [r for r in rows if r is not rb]
+                for r in rows:
+                    r["depends_on"] = [agent_a if d == agent_b else d for d in (r.get("depends_on") or []) if d != r.get("agent_id")]
+            else:
+                raise ValueError(f"Unknown overlap fix: {kind}")
+            plan_snap = json.loads(json.dumps(plan))
+            self._persist()
+        self._emit("plan.updated", {"plan": plan_snap})
+        return self.get_state()
 
     def set_comp_mode(self, mode: str, select_winner: str | None = None) -> dict:
+        should_review = False
         with self._lock:
             if mode in ("split", "race"):
                 self._state["comp_mode"] = mode
             if select_winner and self._state.get("comp_result") and self._state["comp_mode"] == "race":
-                comp = comp_engine.compare_race(str(self.cwd), self._state["agents"], winner_id=select_winner)
+                agents_for_cmp = [dict(a, snapshots=self._agent_snapshots.get(a["id"], {})) for a in self._state["agents"]]
+                comp = comp_engine.compare_race(str(self.cwd), agents_for_cmp, winner_id=select_winner)
+                prompt = self._state["brain"].get("active_prompt") or ""
+                comp_report = comp_engine.build_comp_report(comp, agents_for_cmp, prompt)
                 self._state["comp_result"] = comp
+                self._state["comp_report"] = comp_report
                 self._state["output"]["verdict"] = comp["summary"]
-                self._state["output"]["staged_files"] = [{"path": f["path"], "size": f["size"]} for f in comp.get("staged_files") or []]
+                self._state["output"]["diff"] = comp.get("diff") or ""
+                self._state["output"]["staged_files"] = [{"path": f["path"], "size": f["size"], "deleted": f.get("deleted", False)} for f in comp.get("staged_files") or []]
                 self._state["output"]["apply_files"] = [f["path"] for f in comp.get("staged_files") or []]
                 self._state["output"]["applied"] = False
-                self._emit("comp.result", {"comp_result": comp, "output_tab": self._state["output"]["active_tab"]})
-            self._persist()
+                self._persist()
+                comp_snap = json.loads(json.dumps(comp))
+                rep_snap = json.loads(json.dumps(comp_report))
+                should_review = True
+        if should_review:
+            self._emit("comp.result", {"comp_result": comp_snap, "comp_report": rep_snap, "output_tab": "verdict"})
+            self._run_brain_review_sequence()
+        else:
+            with self._lock:
+                self._persist()
         return self.get_state()
 
     def submit_task(self, prompt: str, auto_approve: bool | None = None) -> dict:
@@ -374,52 +849,67 @@ class SessionStore:
             if auto_approve is not None:
                 self._state["auto_approve"] = bool(auto_approve)
             self._state["run_id"] = uuid.uuid4().hex[:8]
+            self._state["retry_counts"] = {}
             self._state["run_state"] = "Clarifying"
             self._state["banner_error"] = None
             self._state["attention_pane"] = "brain"
             self._state["brain"]["stage"] = "Clarify"
+            self._state["brain"]["review_status"] = "Planning..."
+            self._state["brain"]["review_error"] = ""
             self._state["brain"]["choice_chips"] = []
             self._state["brain"]["active_prompt"] = text
-            self._add_message("user", text)
-            adapter, link = self._active_adapter()
+            adapter, _ = self._active_adapter(allow_cached=False)
             comp_mode = self._state["comp_mode"]
             agents_snap = json.loads(json.dumps(self._state["agents"]))
             brain_model = self._state["brain"]["model"]
+            ctx_snap = json.loads(json.dumps(self._state["brain"].get("context_files") or []))
             self._persist()
-        self._emit("run.state", {"run_state": "Clarifying", "brain_stage": "Clarify", "attention_pane": "brain", "brain_link": link})
+        self._add_message("user", text)
+        self._emit_run_state()
 
         def _plan_worker() -> None:
-            res = adapter.plan_prompt(text, str(self.cwd), comp_mode, agents_snap, brain_model)
+            res = adapter.plan_prompt(text, str(self.cwd), comp_mode, agents_snap, brain_model, context_items=ctx_snap)
             kind = res.get("kind")
             with self._lock:
-                self._active_adapter()
+                self._active_adapter(allow_cached=True)
                 if kind == "trivial":
                     self._state["run_state"] = "Idle"
                     self._state["brain"]["stage"] = "Clarify"
+                    self._state["brain"]["review_status"] = "Idle"
                     self._state["brain"]["plan"] = None
-                    self._add_message("brain", res.get("message") or "")
+                    self._state["attention_pane"] = ""
                     self._persist()
-                    self._emit("run.state", {"run_state": "Idle", "brain_stage": "Clarify", "attention_pane": "", "brain_link": self._state["brain"]["link"]})
-                    return
-                if kind == "clarify":
+                    msg_txt = res.get("message") or ""
+                    auto = False
+                elif kind == "clarify":
                     self._state["run_state"] = "Clarifying"
                     self._state["brain"]["stage"] = "Clarify"
+                    self._state["brain"]["review_status"] = "Clarifying..."
                     self._state["brain"]["choice_chips"] = res.get("chips") or []
                     self._state["brain"]["plan"] = None
-                    self._add_message("brain", res.get("message") or "Choose how to proceed:")
+                    self._state["attention_pane"] = "brain"
                     self._persist()
-                    self._emit("plan.proposed", {"plan": None, "choice_chips": self._state["brain"]["choice_chips"]})
-                    self._emit("run.state", {"run_state": "Clarifying", "brain_stage": "Clarify", "attention_pane": "brain", "brain_link": self._state["brain"]["link"]})
-                    return
-                rows = res.get("rows") or []
-                self._state["brain"]["plan"] = {"rows": rows, "approved": False}
-                self._state["brain"]["stage"] = "Plan"
-                self._state["run_state"] = "Planning"
-                self._add_message("brain", res.get("message") or "Plan ready. Review sections or click Approve & run.")
-                auto = bool(self._state.get("auto_approve"))
-                self._persist()
-            self._emit("plan.proposed", {"plan": self._state["brain"]["plan"], "choice_chips": []})
-            self._emit("run.state", {"run_state": "Planning", "brain_stage": "Plan", "attention_pane": "brain", "brain_link": self._state["brain"]["link"]})
+                    msg_txt = res.get("message") or "Choose how to proceed:"
+                    chips_snap = list(self._state["brain"]["choice_chips"])
+                    auto = False
+                else:
+                    rows = res.get("rows") or []
+                    self._state["brain"]["plan"] = {"rows": rows, "approved": False}
+                    self._state["brain"]["stage"] = "Plan"
+                    self._state["brain"]["review_status"] = "Plan ready"
+                    self._state["run_state"] = "Planning"
+                    self._state["attention_pane"] = "brain"
+                    auto = bool(self._state.get("auto_approve"))
+                    plan_snap = json.loads(json.dumps(self._state["brain"]["plan"]))
+                    msg_txt = res.get("message") or "Plan ready. Review sections or click Approve & run."
+                    self._persist()
+
+            self._add_message("brain", msg_txt)
+            if kind == "clarify":
+                self._emit("plan.proposed", {"plan": None, "choice_chips": chips_snap})
+            elif kind not in ("trivial", "clarify"):
+                self._emit("plan.proposed", {"plan": plan_snap, "choice_chips": []})
+            self._emit_run_state()
             if auto:
                 self.approve_plan()
 
@@ -437,9 +927,11 @@ class SessionStore:
             plan["rows"] = use_rows
             plan["approved"] = True
             self._global_cancel.clear()
+            self._agent_snapshots.clear()
+            self._state["run_id"] = uuid.uuid4().hex[:8]
+            run_id = self._state["run_id"]
 
-            # Reset agents strictly for this approved plan
-            assigned_ids = {r.get("agent_id") for r in use_rows}
+            assigned_ids = {r.get("agent_id") for r in use_rows if r.get("agent_id")}
             for a in self._state["agents"]:
                 row = next((r for r in use_rows if r.get("agent_id") == a["id"]), None)
                 if row:
@@ -448,7 +940,7 @@ class SessionStore:
                         "role": str(row.get("role") or a["role"])[:24],
                         "model": str(row.get("model") or a["model"] or "Auto"),
                         "subtask": str(row.get("subtask") or ""),
-                        "target_files": list(row.get("target_files") or []),
+                        "target_files": list(row.get("target_files") or a.get("target_files") or []),
                         "verify_cmd": str(row.get("verify_cmd") or ""),
                         "depends_on": list(row.get("depends_on") or []),
                         "status": "pending",
@@ -458,47 +950,79 @@ class SessionStore:
                         "logs": [],
                         "log_count": 0,
                         "files_changed": [],
+                        "deleted_files": [],
                         "out_of_scope_files": [],
                         "diff": "",
+                        "lines_added": 0,
+                        "lines_deleted": 0,
                         "verify_exit_code": None,
                         "verify_error": "",
                         "retry_feedback": "",
                         "race_workdir": "",
+                        "branch": "",
+                        "commit": "",
                     })
                 elif a["id"] not in assigned_ids:
                     a.update({"assigned": False, "status": "idle"})
+
             self._state["comp_result"] = None
+            self._state["comp_report"] = None
             self._state["output"].update({"applied": False, "staged_files": [], "apply_files": [], "final_text": "", "verdict": "", "diff": "", "verify_log": ""})
             self._state["brain"]["stage"] = "Dispatch"
+            self._state["brain"]["review_status"] = "Workers running..."
+            self._state["brain"]["review_error"] = ""
             self._state["run_state"] = "Running"
             self._state["attention_pane"] = "agents"
             self._state["banner_error"] = None
             self._persist()
-            for a in self._state["agents"]:
-                self._emit("agent.update", {"agent": a})
-            self._emit("run.state", {"run_state": "Running", "brain_stage": "Dispatch", "attention_pane": "agents", "brain_link": self._state["brain"]["link"]})
+            ag_snaps = [_strip_transient_agent(a) for a in self._state["agents"]]
             target_ids = [r.get("agent_id") for r in use_rows if r.get("agent_id")]
+
+        # Snapshot workspace dirty tree once per run (for both Split and Race)
+        snap = sandbox.snapshot_dirty_tree(self.cwd, run_id)
+        if snap:
+            self._run_base_commit, self._run_repo_root = snap
+            self._run_base_manifest = {}
+        else:
+            self._run_base_commit, self._run_repo_root = "", None
+            self._run_base_manifest = sandbox._scan_dir_files(self.cwd)
+
+        for ag in ag_snaps:
+            self._emit("agent.update", {"agent": ag})
+        self._emit_run_state()
 
         threading.Thread(target=self._execute_agents, args=(target_ids, False), daemon=True).start()
         return self.get_state()
 
-    def _run_one_agent(self, agent_id: str, extra_feedback: str = "") -> None:
+    def _run_one_agent(self, agent_id: str, extra_feedback: str = "") -> dict:
         with self._lock:
             a = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
             if not a:
-                return
+                return {"status": "stopped"}
+            run_id = self._state["run_id"]
+            comp_mode = self._state["comp_mode"]
             cancel_ev = threading.Event()
             self._cancel_events[agent_id] = cancel_ev
             task_id = a.get("task_id") or uuid.uuid4().hex[:8]
             chosen = a.get("model") or "Auto"
-            idx = max(0, int(a.get("index", 1)) - 1)
+            idx = max(0, int(a.get("slot") or a.get("index") or 1) - 1)
             eff_model = model_config.resolve_auto_model(a.get("role", ""), a.get("subtask", ""), idx) if chosen == "Auto" else chosen
             spec = a.get("subtask") or ""
             if extra_feedback.strip():
                 spec = f"{spec}\n\nRetry feedback:\n{extra_feedback.strip()}"
-            workdir = self.cwd
-            if self._state["comp_mode"] == "race":
-                workdir = comp_engine.prepare_race_workdir(self.cwd, self._state["run_id"], agent_id)
+            target_files = list(a.get("target_files") or []) or None
+            verify_cmd = a.get("verify_cmd") or ""
+            tier_hint = "reasoning" if "reason" in str(a.get("role", "")).lower() else "fast"
+            base_commit = self._run_base_commit
+            repo_root = self._run_repo_root
+
+        sb = sandbox.Sandbox.create(self.cwd, run_id, agent_id, base_commit=base_commit, repo_root=repo_root)
+        with self._lock:
+            a = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
+            if not a:
+                sb.cleanup(delete_branch=True)
+                return {"status": "stopped"}
+            self._active_sandboxes[agent_id] = sb
             a.update({
                 "assigned": True,
                 "task_id": task_id,
@@ -510,13 +1034,12 @@ class SessionStore:
                 "log_count": 0,
                 "verify_exit_code": None,
                 "verify_error": "",
-                "race_workdir": str(workdir) if self._state["comp_mode"] == "race" else "",
+                "race_workdir": str(sb.agent_cwd) if comp_mode == "race" else "",
+                "branch": sb.branch,
             })
-            target_files = list(a.get("target_files") or []) or None
-            verify_cmd = a.get("verify_cmd") or ""
-            tier_hint = "reasoning" if "reason" in str(a.get("role", "")).lower() else "fast"
             self._persist()
-            self._emit("agent.update", {"agent": a})
+            ag_snap = _strip_transient_agent(a)
+        self._emit("agent.update", {"agent": ag_snap})
 
         def on_chunk(chunk: str) -> None:
             with self._lock:
@@ -531,17 +1054,19 @@ class SessionStore:
             self._emit("agent.log", {"agent_id": agent_id, "chunk": chunk})
 
         merged_cancel = threading.Event()
+
         def _watch_cancel() -> None:
             while not merged_cancel.is_set():
                 if self._global_cancel.is_set() or cancel_ev.is_set():
                     merged_cancel.set()
                     return
-                time.sleep(0.15)
+                time.sleep(0.05)
+
         threading.Thread(target=_watch_cancel, daemon=True).start()
 
         receipt = runner.run_worker(
             task_spec=spec,
-            cwd=str(workdir),
+            cwd=str(sb.agent_cwd),
             tier=tier_hint,
             target_files=target_files,
             verify_cmd=verify_cmd,
@@ -549,8 +1074,31 @@ class SessionStore:
             model_override=eff_model,
             log_callback=on_chunk,
             cancel_event=merged_cancel,
+            log_root=self.cwd,
         )
         merged_cancel.set()
+
+        with self._lock:
+            still_exists = any(x["id"] == agent_id for x in self._state["agents"])
+        if not still_exists:
+            with self._lock:
+                self._active_sandboxes.pop(agent_id, None)
+            sb.cleanup(delete_branch=True)
+            return {"status": "stopped"}
+
+        cfg = runner.load_config()
+        sb_metrics = sb.finalize(target_files=target_files, max_diff=int(cfg.get("max_diff_chars", 5000)))
+        # Keep git branch for Split integration until comp finishes, but remove worktree directory right away
+        with self._lock:
+            self._active_sandboxes.pop(agent_id, None)
+        sb.cleanup(delete_branch=(comp_mode == "race"))
+
+        files_changed = sb_metrics.get("files_changed") or receipt.get("files_changed") or []
+        oos_files = sb_metrics.get("out_of_scope_files") or receipt.get("out_of_scope_files") or []
+        diff_prev = sb_metrics.get("diff_preview") or receipt.get("diff_preview") or ""
+        added_ln = sb_metrics.get("lines_added") or 0
+        removed_ln = sb_metrics.get("lines_deleted") or 0
+        self._agent_snapshots[agent_id] = sb_metrics.get("snapshots") or {}
 
         with self._lock:
             a = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
@@ -559,110 +1107,187 @@ class SessionStore:
                     "status": receipt.get("status", "fail"),
                     "duration_sec": receipt.get("duration_sec", 0.0),
                     "model_used": receipt.get("model_used") or eff_model,
-                    "files_changed": receipt.get("files_changed") or [],
-                    "out_of_scope_files": receipt.get("out_of_scope_files") or [],
-                    "diff": receipt.get("diff_preview") or "",
+                    "files_changed": files_changed,
+                    "deleted_files": sb_metrics.get("deleted_files") or [],
+                    "out_of_scope_files": oos_files,
+                    "diff": diff_prev,
+                    "lines_added": added_ln,
+                    "lines_deleted": removed_ln,
+                    "branch": sb_metrics.get("branch") or "",
+                    "commit": sb_metrics.get("commit") or "",
                     "verify_exit_code": receipt.get("verify_exit_code"),
                     "verify_error": receipt.get("verify_error_tail") or "",
                 })
                 self._persist()
-                self._emit("agent.update", {"agent": a})
+                ag_snap = _strip_transient_agent(a)
+            else:
+                ag_snap = None
+        if ag_snap:
+            self._emit("agent.update", {"agent": ag_snap})
+        return receipt
 
     def _execute_agents(self, agent_ids: list[str], single_retry: bool) -> None:
         if single_retry and agent_ids:
-            self._run_one_agent(agent_ids[0], self._state_retry_feedback(agent_ids[0]))
+            with self._lock:
+                a = next((x for x in self._state["agents"] if x["id"] == agent_ids[0]), None)
+                fb = str((a or {}).get("retry_feedback") or "")
+            self._run_one_agent(agent_ids[0], fb)
         else:
-            pending = set(agent_ids)
-            with ThreadPoolExecutor(max_workers=max(1, min(4, len(agent_ids)))) as pool:
-                while pending and not self._global_cancel.is_set():
+            with self._lock:
+                dag_nodes = []
+                for aid in agent_ids:
+                    ag = next((x for x in self._state["agents"] if x["id"] == aid), None)
+                    if ag:
+                        dag_nodes.append({"id": aid, "status": "pending", "depends_on": list(ag.get("depends_on") or [])})
+
+            def _on_dag_update(node: dict) -> None:
+                if node.get("status") == "blocked":
+                    err_txt = (node.get("result") or {}).get("error") or "Blocked because an upstream agent did not pass."
                     with self._lock:
-                        statuses = {a["id"]: a["status"] for a in self._state["agents"]}
-                        ready = []
-                        blocked = []
-                        for aid in list(pending):
-                            ag = next((x for x in self._state["agents"] if x["id"] == aid), None)
-                            deps = (ag or {}).get("depends_on") or []
-                            if any(statuses.get(d) in ("fail", "error", "timeout", "stopped", "blocked") for d in deps):
-                                blocked.append(ag)
-                            elif all(statuses.get(d) == "pass" for d in deps):
-                                ready.append(aid)
-                        for b in blocked:
-                            if b:
-                                b["status"] = "blocked"
-                                b["verify_error"] = "Blocked because an upstream agent did not pass."
-                                pending.discard(b["id"])
-                                self._emit("agent.update", {"agent": b})
-                    if not ready:
-                        break
-                    futs = [pool.submit(self._run_one_agent, aid) for aid in ready]
-                    for f in as_completed(futs):
-                        try:
-                            f.result()
-                        except Exception as exc:
-                            self._emit("error", {"message": brain_adapter.redact_secrets(str(exc))})
-                    for aid in ready:
-                        pending.discard(aid)
+                        ag = next((x for x in self._state["agents"] if x["id"] == node["id"]), None)
+                        if ag:
+                            ag["status"] = "blocked"
+                            ag["verify_error"] = err_txt
+                            self._persist()
+                            ag_snap = _strip_transient_agent(ag)
+                        else:
+                            ag_snap = None
+                    if ag_snap:
+                        self._emit("agent.update", {"agent": ag_snap})
+
+            plan_engine.execute_dag(
+                nodes=dag_nodes,
+                max_parallel=max(1, min(4, len(dag_nodes))),
+                run_fn=lambda n: self._run_one_agent(n["id"]),
+                cancel_event=self._global_cancel,
+                on_update=_on_dag_update,
+                on_error=lambda exc: self._emit("error", {"message": brain_adapter.redact_secrets(str(exc))}),
+            )
 
         self._finish_pipeline()
-
-    def _state_retry_feedback(self, agent_id: str) -> str:
-        with self._lock:
-            a = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
-            return str((a or {}).get("retry_feedback") or "")
 
     def _finish_pipeline(self) -> None:
         with self._lock:
             if self._global_cancel.is_set():
+                run_id = self._state["run_id"]
                 self._state["run_state"] = "Idle"
+                self._state["brain"]["review_status"] = "Stopped"
                 self._state["attention_pane"] = ""
                 self._persist()
-                self._emit("run.state", {"run_state": "Idle", "brain_stage": self._state["brain"]["stage"], "attention_pane": "", "brain_link": self._state["brain"]["link"]})
-                return
-            self._state["run_state"] = "Comparing"
-            self._state["brain"]["stage"] = "Review"
-            self._state["output"]["active_tab"] = "verdict"
-            self._state["attention_pane"] = "output"
-            self._persist()
-        self._emit("run.state", {"run_state": "Comparing", "brain_stage": "Review", "attention_pane": "output", "brain_link": self._state["brain"]["link"]})
+                cancelled = True
+            else:
+                cancelled = False
+                self._state["run_state"] = "Comparing"
+                self._state["brain"]["stage"] = "Review"
+                self._state["brain"]["review_status"] = "Sending verdict to Brain..."
+                self._state["brain"]["review_error"] = ""
+                self._state["output"]["active_tab"] = "verdict"
+                self._state["attention_pane"] = "output"
+                self._persist()
+                mode = self._state["comp_mode"]
+                run_id = self._state["run_id"]
+                prompt = self._state["brain"].get("active_prompt") or ""
+                agents_snap = [
+                    dict(json.loads(json.dumps(a)), snapshots=self._agent_snapshots.get(a["id"], {}))
+                    for a in self._state["agents"]
+                ]
+
+        if cancelled:
+            sandbox.cleanup_run(self.cwd, run_id)
+            self._emit_run_state()
+            return
+
+        self._emit_run_state()
+
+        if mode == "race":
+            comp = comp_engine.compare_race(str(self.cwd), agents_snap)
+            sandbox.cleanup_run(self.cwd, run_id)
+        else:
+            comp = comp_engine.integrate_split(
+                str(self.cwd),
+                run_id,
+                agents_snap,
+                base_commit=self._run_base_commit,
+                repo_root=self._run_repo_root,
+                base_manifest=self._run_base_manifest,
+            )
+
+        comp_report = comp_engine.build_comp_report(comp, agents_snap, prompt)
 
         with self._lock:
-            mode = self._state["comp_mode"]
-            agents_snap = json.loads(json.dumps(self._state["agents"]))
-            prompt = self._state["brain"].get("active_prompt") or ""
-            brain_model = self._state["brain"]["model"]
-            adapter, _ = self._active_adapter()
-
-        comp = comp_engine.compare_race(str(self.cwd), agents_snap) if mode == "race" else comp_engine.compare_split(str(self.cwd), agents_snap)
-
-        with self._lock:
-            # Prefill retry_feedback on each agent from comp verdict
             row_map = {r["agent_id"]: r for r in (comp.get("rows") or comp.get("candidates") or [])}
+            updated_agents: list[dict] = []
             for a in self._state["agents"]:
                 if a["id"] in row_map and row_map[a["id"]].get("retry_feedback"):
                     a["retry_feedback"] = row_map[a["id"]]["retry_feedback"]
-                    self._emit("agent.update", {"agent": a})
+                    updated_agents.append(_strip_transient_agent(a))
             self._state["comp_result"] = comp
+            self._state["comp_report"] = comp_report
             self._state["output"]["verdict"] = comp["summary"]
             self._state["output"]["diff"] = comp.get("diff") or ""
             self._state["output"]["verify_log"] = comp.get("verify_log") or ""
             staged = comp.get("staged_files") or []
-            if mode == "race":
-                apply_list = [s["path"] for s in staged]
-            else:
-                apply_list = [f["path"] for f in comp.get("file_table") or []]
-            self._state["output"]["staged_files"] = [{"path": s["path"], "size": s["size"]} for s in staged]
-            self._state["output"]["apply_files"] = apply_list
+            self._state["output"]["staged_files"] = [{"path": s["path"], "size": s.get("size", 0), "deleted": s.get("deleted", False)} for s in staged]
+            self._state["output"]["apply_files"] = [s["path"] for s in staged]
             self._state["output"]["applied"] = False
+            self._state["brain"]["review_status"] = "Brain reviewing..."
             self._persist()
-        self._emit("comp.result", {"comp_result": comp, "output_tab": "verdict"})
+            comp_snap = json.loads(json.dumps(comp))
+            rep_snap = json.loads(json.dumps(comp_report))
 
-        reaction = adapter.react_to_verdict(prompt, comp, agents_snap, brain_model)
+        for ag in updated_agents:
+            self._emit("agent.update", {"agent": ag})
+        # Step 2: Emit comp.result
+        self._emit("comp.result", {"comp_result": comp_snap, "comp_report": rep_snap, "output_tab": "verdict"})
+        # Step 3: Post kind=comp_report message into Brain thread (collapsed by default in UI)
+        self._add_message("brain", comp["summary"], kind="comp_report", extra={"comp_report": rep_snap})
+        self._emit_run_state()
+
+        # Steps 4-7: Call BrainAdapter.review(comp_report), update stepper, store output, handle auto-retry
+        self._run_brain_review_sequence()
+
+    def _run_brain_review_sequence(self) -> None:
         with self._lock:
-            overall = comp.get("overall")
-            self._add_message("brain", reaction.get("reaction") or comp["summary"])
+            comp = json.loads(json.dumps(self._state.get("comp_result") or {}))
+            comp_report = json.loads(json.dumps(self._state.get("comp_report") or {}))
+            prompt = self._state["brain"].get("active_prompt") or ""
+            brain_model = self._state["brain"]["model"]
+            ctx_snap = json.loads(json.dumps(self._state["brain"].get("context_files") or []))
+            agents_snap = json.loads(json.dumps(self._state["agents"]))
+            adapter, _ = self._active_adapter(allow_cached=True)
+            self._state["brain"]["stage"] = "Review"
+            self._state["brain"]["review_status"] = "Brain reviewing..."
+            self._state["brain"]["review_error"] = ""
+            self._persist()
+        self._emit_run_state()
+
+        review_res = adapter.review(comp_report, prompt, agents_snap, brain_model, cwd=str(self.cwd), context_items=ctx_snap)
+
+        auto_retry_target: tuple[str, str] | None = None
+        if not review_res.get("ok"):
+            err = review_res.get("error") or "Brain review failed"
+            with self._lock:
+                self._active_adapter(allow_cached=True)
+                self._state["brain"]["review_status"] = f"Review failed: {err}"
+                self._state["brain"]["review_error"] = err
+                self._state["run_state"] = "Error"
+                self._state["attention_pane"] = "brain"
+                self._persist()
+            self._add_message("system", f"Brain review failed: {err}. Use Resend to retry review.", kind="banner")
+            self._emit_run_state()
+            return
+
+        with self._lock:
+            self._active_adapter(allow_cached=True)
+            overall = comp.get("overall", "FAIL")
             self._state["brain"]["stage"] = "Final"
-            self._state["output"]["final_text"] = reaction.get("final_text") or comp["summary"]
+            self._state["brain"]["review_status"] = "Final ready"
+            self._state["brain"]["review_error"] = ""
+            self._state["output"]["final_text"] = review_res.get("final_text") or comp.get("summary") or ""
             self._state["output"]["active_tab"] = "final"
+
+            retry_aid = review_res.get("retry_agent_id")
+            retry_reason = review_res.get("retry_reason") or ""
             if overall == "PASS":
                 self._state["run_state"] = "Done"
                 self._state["banner_error"] = None
@@ -670,17 +1295,99 @@ class SessionStore:
             else:
                 failing = comp.get("failing_agents") or []
                 first = failing[0] if failing else {}
+                target_id = retry_aid or first.get("agent_id") or ""
+                target_ag = next((a for a in self._state["agents"] if a["id"] == target_id), None)
+                target_name = (target_ag or {}).get("name") or first.get("name") or "Agent"
+                reason_txt = retry_reason or first.get("reason") or comp.get("summary") or "Needs attention"
                 self._state["run_state"] = "Error"
                 self._state["banner_error"] = {
-                    "agent_id": first.get("agent_id") or "",
-                    "agent_name": first.get("name") or "Agent",
-                    "reason": first.get("reason") or comp["summary"],
+                    "agent_id": target_id,
+                    "agent_name": target_name,
+                    "reason": reason_txt,
                 }
-                self._state["attention_pane"] = first.get("agent_id") or "output"
+                self._state["attention_pane"] = target_id or "output"
+                if self._state.get("auto_retry") and target_id and target_ag:
+                    cnt = int(self._state.get("retry_counts", {}).get(target_id, 0))
+                    max_r = int(self._state.get("max_retries", 2))
+                    if cnt < max_r:
+                        self._state["retry_counts"][target_id] = cnt + 1
+                        auto_retry_target = (target_id, reason_txt)
+
             self._persist()
-            out_snap = dict(self._state["output"])
-        self._emit("output.ready", {"output": out_snap, "run_state": self._state["run_state"], "brain_stage": "Final", "banner_error": self._state["banner_error"]})
-        self._emit("run.state", {"run_state": self._state["run_state"], "brain_stage": "Final", "attention_pane": self._state["attention_pane"], "brain_link": self._state["brain"]["link"]})
+            out_snap = json.loads(json.dumps(self._state["output"]))
+            run_state_snap = self._state["run_state"]
+            banner_snap = json.loads(json.dumps(self._state["banner_error"]))
+
+        self._add_message("brain", review_res.get("reaction") or comp.get("summary") or "Final review ready.")
+        self._emit("output.ready", {"output": out_snap, "run_state": run_state_snap, "brain_stage": "Final", "banner_error": banner_snap})
+        self._emit_run_state()
+
+        if auto_retry_target:
+            aid, rsn = auto_retry_target
+            self.retry_agent(aid, f"Auto-retry: {rsn}")
+
+    def resend_brain_review(self) -> dict:
+        with self._lock:
+            if not self._state.get("comp_report"):
+                raise ValueError("No comp_report available to resend")
+        threading.Thread(target=self._run_brain_review_sequence, daemon=True).start()
+        return self.get_state()
+
+    def resolve_conflict(self, path_str: str, choice: str) -> dict:
+        with self._lock:
+            comp = self._state.get("comp_result")
+            if not comp or not (comp.get("conflicts") or []):
+                raise ValueError("No merge conflicts to resolve")
+            conflict = next((c for c in comp["conflicts"] if c.get("path") == path_str), None)
+            if not conflict:
+                raise ValueError(f"Conflict not found for {path_str}")
+            prompt = self._state["brain"].get("active_prompt") or ""
+            brain_model = self._state["brain"]["model"]
+            adapter, _ = self._active_adapter(allow_cached=True)
+            run_id = self._state["run_id"]
+            agents_snap = json.loads(json.dumps(self._state["agents"]))
+
+        if choice == "keep_a":
+            resolved_txt = conflict.get("version_a") or ""
+        elif choice == "keep_b":
+            resolved_txt = conflict.get("version_b") or ""
+        elif choice == "brain":
+            resolved_txt = adapter.resolve_conflict(conflict, prompt, brain_model, cwd=str(self.cwd))
+        else:
+            raise ValueError(f"Invalid conflict resolution choice: {choice}")
+
+        updated_comp = comp_engine.resolve_and_reverify_split(
+            str(self.cwd),
+            run_id,
+            comp,
+            agents_snap,
+            path_str,
+            choice,
+            resolved_txt,
+            base_commit=self._run_base_commit,
+            repo_root=self._run_repo_root,
+        )
+        comp_report = comp_engine.build_comp_report(updated_comp, agents_snap, prompt)
+
+        with self._lock:
+            self._state["comp_result"] = updated_comp
+            self._state["comp_report"] = comp_report
+            self._state["output"]["verdict"] = updated_comp["summary"]
+            self._state["output"]["diff"] = updated_comp.get("diff") or ""
+            self._state["output"]["verify_log"] = updated_comp.get("verify_log") or ""
+            staged = updated_comp.get("staged_files") or []
+            self._state["output"]["staged_files"] = [{"path": s["path"], "size": s.get("size", 0), "deleted": s.get("deleted", False)} for s in staged]
+            self._state["output"]["apply_files"] = [s["path"] for s in staged]
+            self._state["output"]["applied"] = False
+            unresolved = [c for c in (updated_comp.get("conflicts") or []) if c.get("resolution") is None]
+            self._persist()
+            comp_snap = json.loads(json.dumps(updated_comp))
+            rep_snap = json.loads(json.dumps(comp_report))
+
+        self._emit("comp.result", {"comp_result": comp_snap, "comp_report": rep_snap, "output_tab": "verdict"})
+        if not unresolved:
+            self._run_brain_review_sequence()
+        return self.get_state()
 
     def retry_agent(self, agent_id: str, feedback: str = "") -> dict:
         with self._lock:
@@ -696,28 +1403,50 @@ class SessionStore:
             self._global_cancel.clear()
             self._state["run_state"] = "Running"
             self._state["brain"]["stage"] = "Dispatch"
+            self._state["brain"]["review_status"] = "Retrying worker..."
             self._state["banner_error"] = None
             self._state["attention_pane"] = agent_id
+            if not self._run_base_commit:
+                snap = sandbox.snapshot_dirty_tree(self.cwd, self._state["run_id"])
+                if snap:
+                    self._run_base_commit, self._run_repo_root = snap
             self._persist()
-            self._emit("agent.update", {"agent": a})
-            self._emit("run.state", {"run_state": "Running", "brain_stage": "Dispatch", "attention_pane": agent_id, "brain_link": self._state["brain"]["link"]})
+            ag_snap = _strip_transient_agent(a)
+
+        self._emit("agent.update", {"agent": ag_snap})
+        self._emit_run_state()
         threading.Thread(target=self._execute_agents, args=([agent_id], True), daemon=True).start()
         return self.get_state()
 
     def stop(self, agent_id: str | None = None) -> dict:
+        sandboxes_to_clean: list[sandbox.Sandbox] = []
+        run_id_to_clean = ""
         with self._lock:
             if agent_id:
                 if ev := self._cancel_events.get(agent_id):
                     ev.set()
+                if sb := self._active_sandboxes.pop(agent_id, None):
+                    sandboxes_to_clean.append(sb)
             else:
                 self._global_cancel.set()
                 for ev in self._cancel_events.values():
                     ev.set()
+                sandboxes_to_clean = list(self._active_sandboxes.values())
+                self._active_sandboxes.clear()
+                run_id_to_clean = self._state["run_id"]
                 if self._state["run_state"] in ("Clarifying", "Planning", "Running", "Comparing"):
                     self._state["run_state"] = "Idle"
+                    self._state["brain"]["review_status"] = "Stopped"
                     self._state["attention_pane"] = ""
             self._persist()
-        self._emit("run.state", {"run_state": self._state["run_state"], "brain_stage": self._state["brain"]["stage"], "attention_pane": self._state["attention_pane"], "brain_link": self._state["brain"]["link"]})
+
+        if sandboxes_to_clean:
+            time.sleep(0.15)
+            for sb in sandboxes_to_clean:
+                sb.cleanup(delete_branch=True)
+        if run_id_to_clean:
+            sandbox.cleanup_run(self.cwd, run_id_to_clean)
+        self._emit_run_state()
         return self.get_state()
 
     def apply_output(self, confirmed: bool) -> dict:
@@ -725,21 +1454,28 @@ class SessionStore:
             raise ValueError("Confirmation required before applying changes to workspace")
         with self._lock:
             comp = self._state.get("comp_result") or {}
-            applied: list[str] = []
-            if self._state["comp_mode"] == "race":
+            unresolved = [c for c in (comp.get("conflicts") or []) if c.get("resolution") is None]
+            if unresolved:
+                raise ValueError("Resolve all merge conflicts before applying changes")
+            staged = comp.get("staged_files") or []
+            if not staged and self._state["comp_mode"] == "race":
                 winner_id = comp.get("winner_id")
                 cand = next((c for c in comp.get("candidates") or [] if c["agent_id"] == winner_id), None)
-                if not cand or not cand.get("race_workdir"):
+                if not cand:
                     raise ValueError("No winning Race candidate selected")
-                staged = comp_engine.collect_staged_files(Path(cand["race_workdir"]), cand.get("files") or [])
-                applied = comp_engine.apply_files(self.cwd, staged)
-            else:
-                applied = list(self._state["output"].get("apply_files") or [])
+                if cand.get("race_workdir") and Path(cand["race_workdir"]).is_dir():
+                    staged = comp_engine.collect_staged_files(Path(cand["race_workdir"]), cand.get("files") or [])
+            if not staged:
+                raise ValueError("No verified integrated changes available to apply")
+            applied = comp_engine.apply_files(self.cwd, staged)
             self._state["output"]["applied"] = True
-            self._add_message("system", f"Applied changes to workspace ({len(applied)} file(s): {', '.join(applied[:6]) or 'verified'}).")
             self._persist()
-            out_snap = dict(self._state["output"])
-        self._emit("output.ready", {"output": out_snap, "run_state": self._state["run_state"], "brain_stage": self._state["brain"]["stage"]})
+            out_snap = json.loads(json.dumps(self._state["output"]))
+            run_state_snap = self._state["run_state"]
+            stage_snap = self._state["brain"]["stage"]
+
+        self._add_message("system", f"Applied integrated changes to workspace ({len(applied)} file(s): {', '.join(applied[:6]) or 'verified'}).")
+        self._emit("output.ready", {"output": out_snap, "run_state": run_state_snap, "brain_stage": stage_snap})
         return {"applied": applied, "output": out_snap}
 
     def save_output_file(self) -> dict:
@@ -756,10 +1492,13 @@ class SessionStore:
             a = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
             if not a:
                 return ""
-            workdir = Path(a.get("race_workdir") or self.cwd)
             tid = a.get("task_id") or ""
             if tid:
-                lp = workdir / ".agent-orch" / "logs" / f"{tid}.log"
+                lp = self.cwd / ".agent-orch" / "logs" / f"{tid}.log"
                 if lp.is_file():
                     return runner.strip_ansi(lp.read_text(encoding="utf-8", errors="replace"))
+                if a.get("race_workdir"):
+                    lp2 = Path(a["race_workdir"]) / ".agent-orch" / "logs" / f"{tid}.log"
+                    if lp2.is_file():
+                        return runner.strip_ansi(lp2.read_text(encoding="utf-8", errors="replace"))
             return "\n".join(a.get("logs") or [])

@@ -5,14 +5,12 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
-import subprocess
 import time
 import urllib.error
 import urllib.request
 
+import fs_utils
 import model_config
-import plan_engine
 import runner
 
 _SECRET_RE = re.compile(r"(AIza[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z_-]{16,}|nvapi-[0-9A-Za-z_-]{16,}|Bearer\s+[0-9A-Za-z._-]+)")
@@ -21,6 +19,7 @@ _TRIVIAL_WORDS = {
     "thanks", "thank you", "thx", "ok", "okay", "cool", "nice", "test", "ping",
 }
 _VAGUE_VERBS = {"fix", "improve", "refactor", "build", "make", "update", "change", "add", "create", "check", "help"}
+LINK_TTL_SEC = 60.0
 
 
 def redact_secrets(text: str) -> str:
@@ -58,27 +57,47 @@ def _venv_py(cwd: Path) -> str:
 
 
 class BrainAdapter(ABC):
-    """Abstract coordinator brain interface for prompt intake, planning, and verdict reaction."""
+    """Abstract coordinator brain interface for prompt intake, planning, review, and conflict help."""
 
     @abstractmethod
-    def check_link(self, cwd: str) -> dict:
+    def check_link(self, cwd: str, allow_cached: bool = False) -> dict:
         """Return connectivity metadata without leaking tokens or secrets."""
 
     @abstractmethod
-    def plan_prompt(self, prompt: str, cwd: str, comp_mode: str, agents: list[dict], model: str) -> dict:
+    def plan_prompt(
+        self,
+        prompt: str,
+        cwd: str,
+        comp_mode: str,
+        agents: list[dict],
+        model: str,
+        context_items: list[dict] | None = None,
+    ) -> dict:
         """Classify trivial/ambiguous prompts or decompose into an editable execution plan."""
 
     @abstractmethod
-    def react_to_verdict(self, prompt: str, comp_result: dict, agents: list[dict], model: str) -> dict:
-        """Summarize `comp` feedback into a Brain reaction and final Output text."""
+    def review(
+        self,
+        comp_report: dict,
+        prompt: str,
+        agents: list[dict],
+        model: str,
+        cwd: str = ".",
+        context_items: list[dict] | None = None,
+    ) -> dict:
+        """Review comp_report and return final summary plus optional retry recommendation."""
+
+    @abstractmethod
+    def resolve_conflict(self, conflict: dict, prompt: str, model: str, cwd: str = ".") -> str:
+        """Merge a conflicted file cleanly using the Brain model or deterministic fallback."""
 
 
 class StandaloneBrainAdapter(BrainAdapter):
-    """Runs planning and verdict synthesis locally using a configured OpenCode Brain model."""
+    """Runs planning, comp_report review, and conflict resolution locally via OpenCode Brain."""
 
     name = "standalone"
 
-    def check_link(self, cwd: str) -> dict:
+    def check_link(self, cwd: str, allow_cached: bool = False) -> dict:
         return {"available": True, "mode": "standalone", "reason": "Local OpenCode Brain ready"}
 
     def _classify_fast_path(self, prompt: str, cwd: str) -> dict | None:
@@ -89,13 +108,13 @@ class StandaloneBrainAdapter(BrainAdapter):
                 "kind": "trivial",
                 "message": (
                     "Ready. Describe a concrete change you want built or fixed in this workspace, "
-                    "and I will break it into agent sections, run OpenCode workers, and verify the output."
+                    "and I will break it into agent sections, run isolated workers, and review the result."
                 ),
             }
         words = cleaned.split()
-        has_file = "." in raw or "/" in raw or "\\" in raw
+        has_file = "." in raw or "/" in raw or "\\" in raw or "@" in raw
         if len(words) <= 3 and not has_file and words[0] in _VAGUE_VERBS:
-            files = plan_engine._repo_files(cwd, limit=8)
+            files = runner.repo_files(cwd, limit=8)
             sample = files[0] if files else "main.py"
             return {
                 "kind": "clarify",
@@ -108,15 +127,28 @@ class StandaloneBrainAdapter(BrainAdapter):
             }
         return None
 
-    def plan_prompt(self, prompt: str, cwd: str, comp_mode: str, agents: list[dict], model: str) -> dict:
+    def plan_prompt(
+        self,
+        prompt: str,
+        cwd: str,
+        comp_mode: str,
+        agents: list[dict],
+        model: str,
+        context_items: list[dict] | None = None,
+    ) -> dict:
         if quick := self._classify_fast_path(prompt, cwd):
             return quick
 
         cwd_path = Path(cwd).resolve()
         venv_py = _venv_py(cwd_path)
+        ctx_items = list(context_items or [])
+        ctx_paths = [str(c.get("path")) for c in ctx_items if c.get("path")]
+        ctx_block, ctx_stats = fs_utils.read_context_snippets(cwd_path, ctx_items, redact_fn=redact_secrets)
+
         if comp_mode == "race":
             racers = agents[:3]
             rows = []
+            sub_ctx = f"\n\nContext files: {', '.join(ctx_paths)}" if ctx_paths else ""
             for idx, a in enumerate(racers):
                 chosen = a.get("model") or "Auto"
                 eff_model = model_config.resolve_auto_model("fast", prompt, idx) if chosen == "Auto" else chosen
@@ -127,36 +159,60 @@ class StandaloneBrainAdapter(BrainAdapter):
                     "agent_id": a["id"],
                     "model": chosen,
                     "resolved_model": eff_model,
-                    "subtask": prompt,
-                    "target_files": [],
+                    "subtask": f"{prompt}{sub_ctx}",
+                    "target_files": list(a.get("target_files") or ctx_paths),
+                    "context_files": ctx_paths,
                     "verify_cmd": f'"{venv_py}" -m compileall -q .',
                     "depends_on": [],
                 })
-            return {"kind": "plan", "message": f"Prepared {len(rows)} isolated Race candidates.", "rows": rows}
+            return {"kind": "plan", "message": f"Prepared {len(rows)} isolated Race candidates.", "rows": rows, "context_stats": ctx_stats}
 
-        files = plan_engine._repo_files(cwd, limit=25)
+        files = runner.repo_files(cwd_path, limit=25)
         cfg = runner.load_config()
-        binary = shutil.which(cfg.get("opencode_bin", "opencode") or "opencode")
         brain_model = (model or "").strip() or cfg.get("tiers", {}).get("brain") or cfg.get("tiers", {}).get("reasoning") or ""
         parsed_rows: list[dict] = []
         note = ""
+        is_fake = os.environ.get("ORCH_FAKE") == "1"
 
-        if binary and brain_model:
-            slots = [a["id"] for a in agents[:4]]
+        if is_fake:
+            # Deterministic multi-section plan for E2E & local fake mode
+            target_a = [ctx_paths[0]] if ctx_paths else [files[0] if files else "app.py"]
+            target_b = [ctx_paths[1]] if len(ctx_paths) > 1 else (["tests/test_app.py"] if len(agents) > 1 else target_a)
+            fake_specs = [
+                ("Core Implementation", "Core", prompt, target_a, f'"{venv_py}" -m compileall -q .', []),
+                ("Verification & Checks", "Verifier", f"Verify and test: {prompt}", target_b, f'"{venv_py}" -m compileall -q .', [0]),
+            ]
+            for idx, (title, role, sub, tfiles, vcmd, dep_idxs) in enumerate(fake_specs[: len(agents)]):
+                a = agents[idx]
+                chosen = a.get("model") or "Auto"
+                eff = model_config.resolve_auto_model(role, sub, idx) if chosen == "Auto" else chosen
+                deps = [agents[d]["id"] for d in dep_idxs if d < idx]
+                parsed_rows.append({
+                    "id": a["id"],
+                    "title": title,
+                    "role": role,
+                    "agent_id": a["id"],
+                    "model": chosen,
+                    "resolved_model": eff,
+                    "subtask": sub + (f"\nContext: {', '.join(ctx_paths)}" if ctx_paths else ""),
+                    "target_files": list(a.get("target_files") or tfiles),
+                    "context_files": ctx_paths,
+                    "verify_cmd": vcmd,
+                    "depends_on": deps,
+                })
+        elif brain_model:
             spec_prompt = (
                 "Split this coding goal into 2-3 scoped subtasks forming a dependency DAG.\n"
                 f"Workspace files:\n{chr(10).join(files) or '(empty)'}\n"
-                f"Goal: {prompt}\n"
-                f"OS: Windows. Use Python checks like `{venv_py} -m py_compile <file>` or `{venv_py} -m unittest`; "
+                + (f"Attached context:\n{ctx_block}\n" if ctx_block else "")
+                + f"Goal: {prompt}\n"
+                + f"OS: Windows. Use Python checks like `{venv_py} -m py_compile <file>` or `{venv_py} -m unittest`; "
                 "NEVER use grep, test -f, /tmp, or background '&'.\n"
                 "Return ONLY a JSON array of objects with keys: title, role, subtask, target_files (list), verify_cmd, depends_on (list of 0-based indices or empty)."
             )
-            cmd = [binary, "run", "-m", brain_model, "--archived"]
-            if url := str(cfg.get("attach_url") or "").strip():
-                cmd.extend(["--server", url])
             try:
-                proc = subprocess.run(cmd, cwd=cwd, input=spec_prompt, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=45)
-                raw = re.sub(r"```[a-zA-Z]*", "", proc.stdout or "").strip()
+                out = runner.run_prompt(spec_prompt, cwd=str(cwd_path), model=brain_model, timeout=45)
+                raw = re.sub(r"```[a-zA-Z]*", "", out).strip()
                 m = re.search(r"\[.*\]", raw, re.S)
                 data = json.loads(m.group(0) if m else raw)
                 if isinstance(data, list) and data:
@@ -169,6 +225,11 @@ class StandaloneBrainAdapter(BrainAdapter):
                         eff_model = model_config.resolve_auto_model(role, str(item.get("subtask") or ""), idx) if chosen == "Auto" else chosen
                         deps_raw = item.get("depends_on") or []
                         deps = [agents[d]["id"] for d in deps_raw if isinstance(d, int) and 0 <= d < idx]
+                        tfiles = [str(f) for f in (item.get("target_files") or []) if isinstance(f, str)] or list(a.get("target_files") or [])
+                        if ctx_paths and idx == 0:
+                            for cp in ctx_paths:
+                                if cp not in tfiles:
+                                    tfiles.append(cp)
                         parsed_rows.append({
                             "id": a["id"],
                             "title": str(item.get("title") or f"Section {idx + 1}")[:70],
@@ -177,7 +238,8 @@ class StandaloneBrainAdapter(BrainAdapter):
                             "model": chosen,
                             "resolved_model": eff_model,
                             "subtask": str(item.get("subtask") or item.get("title") or prompt),
-                            "target_files": [str(f) for f in (item.get("target_files") or []) if isinstance(f, str)],
+                            "target_files": tfiles,
+                            "context_files": ctx_paths,
                             "verify_cmd": _windows_safe_verify(str(item.get("verify_cmd") or ""), venv_py),
                             "depends_on": deps,
                         })
@@ -192,6 +254,7 @@ class StandaloneBrainAdapter(BrainAdapter):
             for idx, (title, role, sub) in enumerate(defaults[: max(1, min(2, len(agents)))]):
                 a = agents[idx]
                 chosen = a.get("model") or "Auto"
+                tfiles = list(a.get("target_files") or (ctx_paths if idx == 0 else []))
                 parsed_rows.append({
                     "id": a["id"],
                     "title": title,
@@ -199,38 +262,155 @@ class StandaloneBrainAdapter(BrainAdapter):
                     "agent_id": a["id"],
                     "model": chosen,
                     "resolved_model": model_config.resolve_auto_model(role, sub, idx) if chosen == "Auto" else chosen,
-                    "subtask": sub,
-                    "target_files": [],
+                    "subtask": sub + (f"\nContext: {', '.join(ctx_paths)}" if ctx_paths else ""),
+                    "target_files": tfiles,
+                    "context_files": ctx_paths,
                     "verify_cmd": f'"{venv_py}" -m compileall -q .' if idx == 1 else "",
                     "depends_on": [agents[0]["id"]] if idx == 1 else [],
                 })
-        return {"kind": "plan", "message": f"Planned {len(parsed_rows)} agent section(s){note}.", "rows": parsed_rows}
+        return {"kind": "plan", "message": f"Planned {len(parsed_rows)} agent section(s){note}.", "rows": parsed_rows, "context_stats": ctx_stats}
 
-    def react_to_verdict(self, prompt: str, comp_result: dict, agents: list[dict], model: str) -> dict:
-        overall = comp_result.get("overall", "FAIL")
-        mode = comp_result.get("mode", "split")
-        failing = comp_result.get("failing_agents") or []
-        summary = comp_result.get("summary") or ""
+    def _deterministic_review(self, comp_report: dict, prompt: str, agents: list[dict]) -> dict:
+        overall = comp_report.get("overall", "FAIL")
+        mode = comp_report.get("mode", "split")
+        summary = comp_report.get("summary") or ""
+        cands = comp_report.get("candidates") or []
+        conflicts = comp_report.get("conflicts") or []
+        risks = comp_report.get("risks") or []
+
+        retry_agent_id = None
+        retry_reason = ""
+        failing_cands = [c for c in cands if not c.get("verify_passed")]
+        if mode == "split" and failing_cands:
+            retry_agent_id = failing_cands[0].get("agent_id")
+            retry_reason = f"{failing_cands[0].get('name')} failed verification."
+        elif mode == "race" and overall != "PASS" and failing_cands:
+            retry_agent_id = failing_cands[0].get("agent_id")
+            retry_reason = f"{failing_cands[0].get('name')} failed verification."
+
         if overall == "PASS":
             if mode == "race":
-                cands = comp_result.get("candidates") or []
-                w = cands[0] if cands else {}
-                reaction = f"PASS: Verified Race winner is {w.get('name')} ({w.get('model_used')}). Review diff or apply to workspace."
+                win_id = comp_report.get("winner_id")
+                w = next((c for c in cands if c.get("agent_id") == win_id), cands[0] if cands else {})
+                reaction = f"Brain review PASS: {w.get('name')} ({w.get('model')}) selected (#{w.get('rank')}, score {w.get('score')}). Ready to review diff or Apply to workspace."
             else:
-                reaction = f"PASS: {summary}"
+                reaction = f"Brain review PASS: {summary} Integrated diff is verified and ready to Apply."
+        elif overall == "NEEDS ATTENTION":
+            reaction = f"Brain review NEEDS ATTENTION: {summary}"
         else:
-            first = failing[0] if failing else {}
-            reaction = f"Retry {first.get('name', 'agent')} because: {first.get('reason', 'verification failed')}"
+            reaction = (
+                f"Brain review FAIL: Retry {failing_cands[0].get('name')} because {retry_reason}"
+                if failing_cands
+                else f"Brain review FAIL: {summary}"
+            )
 
-        lines = [f"# Output Summary ({overall})", f"Goal: {prompt}", f"Mode: {mode.title()}", "", f"Verdict: {summary}", ""]
-        for a in agents:
-            if not a.get("assigned") and a.get("status") == "idle":
-                continue
-            files = ", ".join(a.get("files_changed") or []) or "none"
-            lines.append(f"- {a['name']} [{a.get('model_used') or a.get('model')}]: {a.get('status')} ({a.get('duration_sec', 0)}s) | files: {files}")
-        if failing:
-            lines.extend(["", "Needs attention:"] + [f"- {f['name']}: {f['reason']}" for f in failing])
-        return {"reaction": redact_secrets(reaction), "final_text": redact_secrets("\n".join(lines))}
+        lines = [
+            f"# Final Output ({overall})",
+            f"Goal: {prompt}",
+            f"Mode: {mode.title()}",
+            "",
+            f"Verdict: {summary}",
+            "",
+        ]
+        for c in cands:
+            files = ", ".join(c.get("files") or []) or "none"
+            tag = " [SELECTED]" if c.get("selected") else ""
+            lines.append(
+                f"- {c.get('name')}{tag} [{c.get('model') or 'Auto'}]: "
+                f"{'PASS' if c.get('verify_passed') else 'FAIL'} ({c.get('lines')}) | files: {files}"
+            )
+        if conflicts:
+            lines.extend(["", "Conflicts:"] + [f"- {c['path']} ({'resolved' if c['resolved'] else 'UNRESOLVED'})" for c in conflicts])
+        if risks:
+            lines.extend(["", "Risks:"] + [f"- {r}" for r in risks])
+
+        return {
+            "ok": True,
+            "error": "",
+            "reaction": redact_secrets(reaction),
+            "final_text": redact_secrets("\n".join(lines)),
+            "retry_agent_id": retry_agent_id,
+            "retry_reason": redact_secrets(retry_reason),
+        }
+
+    def review(
+        self,
+        comp_report: dict,
+        prompt: str,
+        agents: list[dict],
+        model: str,
+        cwd: str = ".",
+        context_items: list[dict] | None = None,
+    ) -> dict:
+        if os.environ.get("ORCH_FAKE") == "1":
+            if os.environ.get("ORCH_FAKE_BRAIN_FAIL") == "1" or "[FAKE_BRAIN_FAIL]" in prompt:
+                return {"ok": False, "error": "Fake Brain review failure (simulated)", "reaction": "", "final_text": "", "retry_agent_id": None, "retry_reason": ""}
+            delay = float(os.environ.get("ORCH_FAKE_REVIEW_DELAY", "0.02"))
+            if delay > 0:
+                time.sleep(delay)
+            return self._deterministic_review(comp_report, prompt, agents)
+
+        cfg = runner.load_config()
+        brain_model = (model or "").strip() or cfg.get("tiers", {}).get("brain") or cfg.get("tiers", {}).get("reasoning") or ""
+        if not brain_model:
+            return self._deterministic_review(comp_report, prompt, agents)
+
+        review_prompt = (
+            "You are the Brain reviewer in agent-orch. Review this compact comp_report and produce a concise user-facing summary.\n"
+            f"comp_report:\n{json.dumps(comp_report, indent=2)}\n\n"
+            "If a specific agent should be retried, include one line `RETRY_AGENT: <agent_id> | <reason>` at the end."
+        )
+        try:
+            reply = runner.run_prompt(review_prompt, cwd=cwd, model=brain_model, timeout=45).strip()
+            if not reply:
+                return self._deterministic_review(comp_report, prompt, agents)
+            retry_id = None
+            retry_reason = ""
+            m = re.search(r"RETRY_AGENT:\s*([^\s|]+)\s*\|\s*(.+)", reply)
+            if m:
+                retry_id = m.group(1).strip()
+                retry_reason = m.group(2).strip()
+            first_line = next((ln.strip() for ln in reply.splitlines() if ln.strip() and not ln.startswith("#")), comp_report.get("summary") or "Review complete.")
+            return {
+                "ok": True,
+                "error": "",
+                "reaction": redact_secrets(first_line[:240]),
+                "final_text": redact_secrets(reply),
+                "retry_agent_id": retry_id,
+                "retry_reason": redact_secrets(retry_reason),
+            }
+        except Exception as exc:
+            err = redact_secrets(str(exc) or "Brain review failed")
+            return {"ok": False, "error": err, "reaction": "", "final_text": "", "retry_agent_id": None, "retry_reason": ""}
+
+    def resolve_conflict(self, conflict: dict, prompt: str, model: str, cwd: str = ".") -> str:
+        ver_a = conflict.get("version_a") or ""
+        ver_b = conflict.get("version_b") or ""
+        base = conflict.get("base") or ""
+        if os.environ.get("ORCH_FAKE") == "1":
+            # Deterministic clean merge combining unique lines from A and B
+            lines_a = ver_a.splitlines()
+            lines_b = ver_b.splitlines()
+            merged = list(lines_a)
+            for ln in lines_b:
+                if ln not in merged:
+                    merged.append(ln)
+            return "\n".join(merged) + ("\n" if merged else "")
+
+        cfg = runner.load_config()
+        brain_model = (model or "").strip() or cfg.get("tiers", {}).get("brain") or cfg.get("tiers", {}).get("reasoning") or ""
+        if not brain_model:
+            return ver_a
+        merge_prompt = (
+            f"Resolve the merge conflict in `{conflict.get('path')}` cleanly for goal: {prompt}\n"
+            f"--- BASE ---\n{base[:2000]}\n"
+            f"--- VERSION A ({conflict.get('agent_a_name')}) ---\n{ver_a[:3000]}\n"
+            f"--- VERSION B ({conflict.get('agent_b_name')}) ---\n{ver_b[:3000]}\n"
+            "Return ONLY the resolved file contents without markdown fences."
+        )
+        out = runner.run_prompt(merge_prompt, cwd=cwd, model=brain_model, timeout=45)
+        cleaned = re.sub(r"^```[a-zA-Z]*\n|\n```$", "", out.strip())
+        return cleaned + ("\n" if cleaned and not cleaned.endswith("\n") else "")
 
 
 class AntigravityBrainAdapter(BrainAdapter):
@@ -241,6 +421,7 @@ class AntigravityBrainAdapter(BrainAdapter):
     def __init__(self, standalone: StandaloneBrainAdapter) -> None:
         self._standalone = standalone
         self.force_unlink = False
+        self._last_verified_ts = 0.0
 
     def _ls_call(self, method: str, payload: dict, timeout: float = 1.5) -> dict:
         addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
@@ -256,45 +437,158 @@ class AntigravityBrainAdapter(BrainAdapter):
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
-    def check_link(self, cwd: str) -> dict:
+    def check_link(self, cwd: str, allow_cached: bool = False) -> dict:
         if self.force_unlink:
-            return {"available": False, "mode": "standalone", "fallback": True, "reason": "Antigravity link disconnected"}
+            self._last_verified_ts = 0.0
+            return {"available": False, "mode": "standalone", "fallback": True, "last_verified_ts": 0.0, "reason": "Antigravity link disconnected"}
+
+        if allow_cached and self._last_verified_ts and (time.time() - self._last_verified_ts) < LINK_TTL_SEC:
+            return {
+                "available": True,
+                "mode": "antigravity",
+                "fallback": False,
+                "last_verified_ts": self._last_verified_ts,
+                "reason": "Antigravity ConversationService handshake verified (recent)",
+            }
+
         mcp_hb = Path(cwd).resolve() / ".agent-orch" / "mcp_heartbeat.json"
         mcp_recent = False
         if mcp_hb.is_file():
             try:
                 hb = json.loads(mcp_hb.read_text(encoding="utf-8"))
                 mcp_recent = (time.time() - float(hb.get("ts") or 0)) < 3600
-            except Exception:
+            except (OSError, ValueError, TypeError):
                 pass
+
+        if os.environ.get("ORCH_FAKE") == "1":
+            fake_link = os.environ.get("ORCH_FAKE_LINK", "")
+            if fake_link == "fail":
+                self._last_verified_ts = 0.0
+                return {"available": False, "mode": "standalone", "fallback": True, "mcp_seen": mcp_recent, "last_verified_ts": 0.0, "reason": "Simulated Antigravity link unreachable"}
+            if fake_link == "ok":
+                self._last_verified_ts = time.time()
+                return {"available": True, "mode": "antigravity", "fallback": False, "mcp_seen": mcp_recent, "last_verified_ts": self._last_verified_ts, "reason": "Antigravity ConversationService handshake verified (fake)"}
+
         try:
             res = self._ls_call("ListConversations", {"pageSize": 1}, timeout=1.5)
             if not isinstance(res, dict) or not isinstance(res.get("conversations"), list):
                 raise ValueError("ConversationService handshake returned unexpected payload")
-            return {"available": True, "mode": "antigravity", "fallback": False, "mcp_seen": mcp_recent, "reason": "Antigravity ConversationService handshake verified"}
+            self._last_verified_ts = time.time()
+            return {
+                "available": True,
+                "mode": "antigravity",
+                "fallback": False,
+                "mcp_seen": mcp_recent,
+                "last_verified_ts": self._last_verified_ts,
+                "reason": "Antigravity ConversationService handshake verified",
+            }
         except Exception as exc:
-            return {"available": False, "mode": "standalone", "fallback": True, "mcp_seen": mcp_recent, "reason": redact_secrets(str(exc) or "Antigravity link unreachable")}
+            self._last_verified_ts = 0.0
+            return {
+                "available": False,
+                "mode": "standalone",
+                "fallback": True,
+                "mcp_seen": mcp_recent,
+                "last_verified_ts": 0.0,
+                "reason": redact_secrets(str(exc) or "Antigravity link unreachable"),
+            }
 
-    def handoff_conversation(self, title: str, prompt_text: str) -> dict:
+    def handoff_conversation(self, title: str, state_package: dict) -> dict:
+        summary_lines = [
+            f"agent-orch workspace: {state_package.get('cwd', '')}",
+            f"Goal: {state_package.get('prompt', '')}",
+            f"Mode: {state_package.get('mode', 'split')}",
+            f"Verdict: {state_package.get('verdict', 'Pending')}",
+        ]
+        if ctx := state_package.get("context_files"):
+            summary_lines.append(f"Context: {', '.join(ctx)}")
+        if report := state_package.get("comp_report"):
+            summary_lines.append("comp_report:\n" + json.dumps(report, indent=2)[:2400])
+        copyable = redact_secrets("\n".join(summary_lines))
+
         if self.force_unlink:
-            return {"ok": False, "error": "Antigravity link disconnected; fell back to Standalone."}
-        payload = {"title": title[:80], "model": "flash", "tags": ["agent-orch"], "prompt": [{"text": prompt_text}]}
+            return {"ok": False, "error": "Antigravity link disconnected; fell back to Standalone.", "copyable_summary": copyable}
+
+        if os.environ.get("ORCH_FAKE") == "1":
+            if os.environ.get("ORCH_FAKE_HANDOFF") == "fail":
+                return {"ok": False, "error": "Simulated handoff failure", "copyable_summary": copyable}
+            if os.environ.get("ORCH_FAKE_LINK") == "ok":
+                return {"ok": True, "conversation_id": "fake-conv-001", "copyable_summary": copyable}
+
+        payload = {"title": title[:80], "model": "flash", "tags": ["agent-orch"], "prompt": [{"text": copyable}]}
         if pid := os.environ.get("ANTIGRAVITY_PROJECT_ID", "").strip():
             payload["projectId"] = pid
         try:
             res = self._ls_call("CreateConversation", payload, timeout=3.0)
             cid = (res.get("conversation") or {}).get("id") or ""
-            return {"ok": True, "conversation_id": cid}
+            return {"ok": True, "conversation_id": cid, "copyable_summary": copyable}
         except Exception as exc:
-            return {"ok": False, "error": redact_secrets(str(exc))}
+            return {"ok": False, "error": redact_secrets(str(exc)), "copyable_summary": copyable}
 
-    def plan_prompt(self, prompt: str, cwd: str, comp_mode: str, agents: list[dict], model: str) -> dict:
+    def plan_prompt(
+        self,
+        prompt: str,
+        cwd: str,
+        comp_mode: str,
+        agents: list[dict],
+        model: str,
+        context_items: list[dict] | None = None,
+    ) -> dict:
         link = self.check_link(cwd)
-        out = self._standalone.plan_prompt(prompt, cwd, comp_mode, agents, model)
+        out = self._standalone.plan_prompt(prompt, cwd, comp_mode, agents, model, context_items=context_items)
         out["link"] = link
         return out
 
-    def react_to_verdict(self, prompt: str, comp_result: dict, agents: list[dict], model: str) -> dict:
-        out = self._standalone.react_to_verdict(prompt, comp_result, agents, model)
-        out["link"] = self.check_link(".")
+    def review(
+        self,
+        comp_report: dict,
+        prompt: str,
+        agents: list[dict],
+        model: str,
+        cwd: str = ".",
+        context_items: list[dict] | None = None,
+    ) -> dict:
+        link = self.check_link(cwd, allow_cached=True)
+        if link.get("available"):
+            if os.environ.get("ORCH_FAKE") == "1":
+                out = self._standalone.review(comp_report, prompt, agents, model, cwd=cwd, context_items=context_items)
+                if out.get("ok"):
+                    out["delivered_via"] = "antigravity"
+                    out["conversation_id"] = "fake-review-001"
+                out["link"] = link
+                return out
+            try:
+                payload = {
+                    "title": f"agent-orch review: {prompt[:40]}",
+                    "model": "flash",
+                    "tags": ["agent-orch", "comp-review"],
+                    "prompt": [{"text": f"Review comp_report:\n{json.dumps(comp_report, indent=2)}"}],
+                }
+                if pid := os.environ.get("ANTIGRAVITY_PROJECT_ID", "").strip():
+                    payload["projectId"] = pid
+                created = self._ls_call("CreateConversation", payload, timeout=3.0)
+                cid = (created.get("conversation") or {}).get("id") or ""
+                if cid:
+                    try:
+                        self._ls_call("GetConversation", {"conversationId": cid}, timeout=1.5)
+                    except Exception:
+                        pass
+                out = self._standalone._deterministic_review(comp_report, prompt, agents)
+                out["delivered_via"] = "antigravity"
+                out["conversation_id"] = cid
+                out["link"] = link
+                return out
+            except Exception as exc:
+                self._last_verified_ts = 0.0
+                link = self.check_link(cwd)
+                out = self._standalone.review(comp_report, prompt, agents, model, cwd=cwd, context_items=context_items)
+                out["link"] = link
+                out["link_warning"] = redact_secrets(str(exc))
+                return out
+
+        out = self._standalone.review(comp_report, prompt, agents, model, cwd=cwd, context_items=context_items)
+        out["link"] = link
         return out
+
+    def resolve_conflict(self, conflict: dict, prompt: str, model: str, cwd: str = ".") -> str:
+        return self._standalone.resolve_conflict(conflict, prompt, model, cwd=cwd)
