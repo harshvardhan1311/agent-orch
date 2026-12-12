@@ -26,7 +26,7 @@
       </div>
 
       <label class="sr-only" for="project-select">Project workspace</label>
-      <select id="project-select" class="select-ctrl project-select" title="Switch target workspace"></select>
+      <select id="project-select" class="select-ctrl project-select" title="Switch target workspace or add directory"></select>
 
       <span id="run-state-chip" class="status-chip" data-kind="idle" role="status" aria-live="polite">
         <svg class="chip-icon" width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="8" cy="8" r="4"></circle></svg>
@@ -87,82 +87,46 @@
     <div id="brain-backdrop" class="brain-backdrop" hidden></div>
 
     <!-- Top-Left: Agent 2 -->
-    <section id="slot-a2" class="pane pane-a2 agent-pane" tabindex="-1" aria-label="Agent 2">
+    <section id="slot-a2" class="pane pane-a2 agent-pane" tabindex="-1" aria-label="Agent slot 2">
       <header class="pane-head">
-        <div class="pane-head-left">
-          <h2 class="pane-title">Agent 2</h2>
-          <span class="role-badge">Implementer</span>
-        </div>
-        <div class="pane-head-left">
-          <span class="status-chip" data-kind="idle"><span>IDLE</span></span>
-          <span class="elapsed">0.0s</span>
-        </div>
+        <div class="pane-head-left"><h2 class="pane-title">Agent 2</h2></div>
+        <div class="pane-head-left"><span class="status-chip" data-kind="idle"><span>IDLE</span></span></div>
       </header>
       <div class="pane-body">
-        <div class="agent-empty">
-          <strong>Waiting for a plan</strong>
-          <span>Send a goal in the Brain pane on the right to assign work here.</span>
-        </div>
+        <div class="agent-empty"><strong>Waiting for a plan</strong><span>Send a goal in the Brain pane.</span></div>
       </div>
       <footer class="pane-foot">
-        <div class="btn-row">
-          <button class="btn btn-sm" type="button" disabled>Run</button>
-          <button class="btn btn-sm btn-danger" type="button" disabled>Stop</button>
-        </div>
+        <div class="btn-row"><button class="btn btn-sm" type="button" disabled>Run</button></div>
         <button class="btn btn-sm" type="button">Maximize</button>
       </footer>
     </section>
 
     <!-- Top-Middle: Agent 1 -->
-    <section id="slot-a1" class="pane pane-a1 agent-pane" tabindex="-1" aria-label="Agent 1">
+    <section id="slot-a1" class="pane pane-a1 agent-pane" tabindex="-1" aria-label="Agent slot 1">
       <header class="pane-head">
-        <div class="pane-head-left">
-          <h2 class="pane-title">Agent 1</h2>
-          <span class="role-badge">Core</span>
-        </div>
-        <div class="pane-head-left">
-          <span class="status-chip" data-kind="idle"><span>IDLE</span></span>
-          <span class="elapsed">0.0s</span>
-        </div>
+        <div class="pane-head-left"><h2 class="pane-title">Agent 1</h2></div>
+        <div class="pane-head-left"><span class="status-chip" data-kind="idle"><span>IDLE</span></span></div>
       </header>
       <div class="pane-body">
-        <div class="agent-empty">
-          <strong>Waiting for a plan</strong>
-          <span>Send a goal in the Brain pane on the right to assign work here.</span>
-        </div>
+        <div class="agent-empty"><strong>Waiting for a plan</strong><span>Send a goal in the Brain pane.</span></div>
       </div>
       <footer class="pane-foot">
-        <div class="btn-row">
-          <button class="btn btn-sm" type="button" disabled>Run</button>
-          <button class="btn btn-sm btn-danger" type="button" disabled>Stop</button>
-        </div>
+        <div class="btn-row"><button class="btn btn-sm" type="button" disabled>Run</button></div>
         <button class="btn btn-sm" type="button">Maximize</button>
       </footer>
     </section>
 
     <!-- Bottom-Left: Agent 3 -->
-    <section id="slot-a3" class="pane pane-a3 agent-pane" tabindex="-1" aria-label="Agent 3">
+    <section id="slot-a3" class="pane pane-a3 agent-pane" tabindex="-1" aria-label="Agent slot 3">
       <header class="pane-head">
-        <div class="pane-head-left">
-          <h2 class="pane-title">Agent 3</h2>
-          <span class="role-badge">Verifier</span>
-        </div>
-        <div class="pane-head-left">
-          <span class="status-chip" data-kind="idle"><span>IDLE</span></span>
-          <span class="elapsed">0.0s</span>
-        </div>
+        <div class="pane-head-left"><h2 class="pane-title">Agent 3</h2></div>
+        <div class="pane-head-left"><span class="status-chip" data-kind="idle"><span>IDLE</span></span></div>
       </header>
       <div class="pane-body">
-        <div class="agent-empty">
-          <strong>Waiting for a plan</strong>
-          <span>Send a goal in the Brain pane on the right to assign work here.</span>
-        </div>
+        <div class="agent-empty"><strong>Waiting for a plan</strong><span>Send a goal in the Brain pane.</span></div>
       </div>
       <footer class="pane-foot">
-        <div class="btn-row">
-          <button class="btn btn-sm" type="button" disabled>Run</button>
-          <button class="btn btn-sm btn-danger" type="button" disabled>Stop</button>
-        </div>
+        <div class="btn-row"><button class="btn btn-sm" type="button" disabled>Run</button></div>
         <button class="btn btn-sm" type="button">Maximize</button>
       </footer>
     </section>
@@ -224,7 +188,7 @@
           <select id="brain-model-select" class="select-ctrl select-sm" aria-label="Standalone Brain model"></select>
         </div>
         <div class="btn-row">
-          <button id="brain-handoff-btn" class="btn btn-sm" type="button" title="Send current prompt/verdict to a new Antigravity conversation">Handoff</button>
+          <button id="brain-handoff-btn" class="btn btn-sm" type="button" title="Send current workspace, prompt, and comp_report to Antigravity conversation" aria-label="Handoff run package to Antigravity">Handoff</button>
           <button id="brain-drawer-close" class="icon-btn brain-drawer-close" type="button" aria-label="Close Brain drawer">
             <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" stroke-linecap="round"></path></svg>
           </button>
@@ -238,6 +202,14 @@
         <li class="step-item" data-step="Review">Review</li>
         <li class="step-item" data-step="Final">Final</li>
       </ol>
+
+      <div id="brain-status-bar" class="brain-status-bar" role="status" aria-live="polite">
+        <span id="brain-status-text" class="brain-status-text">Idle</span>
+        <div class="btn-row">
+          <button id="auto-retry-btn" class="btn btn-xs" type="button" aria-pressed="false" title="Automatically retry an agent if Brain review requests it (max 2)">Auto-retry: Off</button>
+          <button id="brain-resend-btn" class="btn btn-xs btn-primary" type="button" hidden>Resend</button>
+        </div>
+      </div>
 
       <div id="brain-fallback-banner" class="inline-banner is-warn" role="status" hidden>
         <div class="banner-text">
@@ -253,13 +225,24 @@
         <section id="brain-plan-card" class="plan-card" aria-label="Proposed execution plan" hidden></section>
       </div>
 
+      <!-- Context Tray above composer -->
+      <section id="brain-context-tray" class="context-tray" aria-label="Attached context files">
+        <div class="context-tray-head">
+          <span class="context-label">Context</span>
+          <span id="context-budget-label" class="context-budget">0 tok</span>
+          <button id="context-add-btn" class="btn btn-xs" type="button" aria-haspopup="dialog" title="Attach project files or folders (+ Add)">+ Add</button>
+        </div>
+        <div id="context-chips" class="context-chips"></div>
+      </section>
+
       <!-- Single Text Input Composer on Entire Page -->
       <form id="brain-form" class="brain-composer" autocomplete="off">
+        <div id="at-autocomplete" class="at-autocomplete" role="listbox" aria-label="Mention file" hidden></div>
         <label class="sr-only" for="brain-input">Task prompt for Brain</label>
         <textarea id="brain-input" class="composer-input" rows="2" spellcheck="false"
-                  placeholder="Describe a coding task or goal... (Ctrl+Enter sends)"></textarea>
+                  placeholder="Describe a coding task, drop files, or type @file... (Ctrl+Enter sends)"></textarea>
         <div class="composer-bar">
-          <span class="composer-hint" title="Ctrl+Enter send · Ctrl+1/2/3 agents · Ctrl+O output · Ctrl+. stop">Ctrl+Enter send · Ctrl+1/2/3/O/.</span>
+          <span class="composer-hint" title="Ctrl+Enter send · @ file · Drop file · Ctrl+1/2/3/O/.">Ctrl+Enter send · @ file · Drop file</span>
           <button id="brain-send-btn" class="btn btn-sm btn-primary" type="submit">Send</button>
         </div>
       </form>
@@ -285,9 +268,71 @@
   </div>
 </div>
 
-<!-- Non-blocking Inline Toast -->
+<!-- Generic In-Page Confirm Dialog (e.g. Stop & remove running agent) -->
+<div id="confirm-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title" hidden>
+  <div class="modal-card">
+    <header class="modal-head">
+      <h2 id="confirm-modal-title" class="pane-title">Confirm action</h2>
+      <button id="confirm-close-btn" class="icon-btn" type="button" aria-label="Close confirmation dialog">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" stroke-linecap="round"></path></svg>
+      </button>
+    </header>
+    <p id="confirm-modal-desc" class="modal-desc"></p>
+    <footer class="modal-foot">
+      <button id="confirm-cancel-btn" class="btn btn-sm" type="button">Cancel</button>
+      <button id="confirm-ok-btn" class="btn btn-sm btn-danger" type="button">Stop &amp; remove</button>
+    </footer>
+  </div>
+</div>
+
+<!-- Project Directory Browser Modal (contents built dynamically when open) -->
+<div id="dir-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="dir-modal-title" hidden>
+  <div class="modal-card modal-wide">
+    <header class="modal-head">
+      <h2 id="dir-modal-title" class="pane-title">Select Project Directory</h2>
+      <button id="dir-close-btn" class="icon-btn" type="button" aria-label="Close directory dialog">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" stroke-linecap="round"></path></svg>
+      </button>
+    </header>
+    <div id="dir-modal-body" class="modal-body"></div>
+  </div>
+</div>
+
+<!-- Workspace File Picker Modal / Popover (Context & Agent Scope; built dynamically when open) -->
+<div id="fs-picker-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="fs-picker-title" hidden>
+  <div class="modal-card modal-wide">
+    <header class="modal-head">
+      <h2 id="fs-picker-title" class="pane-title">Select Workspace Files</h2>
+      <button id="fs-picker-close-btn" class="icon-btn" type="button" aria-label="Close file picker">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" stroke-linecap="round"></path></svg>
+      </button>
+    </header>
+    <div id="fs-picker-body" class="modal-body"></div>
+  </div>
+</div>
+
+<!-- Copyable Handoff Fallback Modal -->
+<div id="handoff-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="handoff-modal-title" hidden>
+  <div class="modal-card modal-wide">
+    <header class="modal-head">
+      <h2 id="handoff-modal-title" class="pane-title">Antigravity Handoff Package</h2>
+      <button id="handoff-close-btn" class="icon-btn" type="button" aria-label="Close handoff dialog">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" stroke-linecap="round"></path></svg>
+      </button>
+    </header>
+    <p id="handoff-modal-desc" class="modal-desc"></p>
+    <pre id="handoff-summary-pre" class="pre-block handoff-pre"></pre>
+    <footer class="modal-foot">
+      <button id="handoff-dismiss-btn" class="btn btn-sm" type="button">Close</button>
+      <button id="handoff-copy-btn" class="btn btn-sm btn-primary" type="button">Copy summary</button>
+    </footer>
+  </div>
+</div>
+
+<!-- Non-blocking Inline Toast (supports 8s Undo) -->
 <div id="toast" class="toast" role="status" aria-live="polite" hidden>
   <span id="toast-text"></span>
+  <button id="toast-undo-btn" class="btn btn-xs btn-primary" type="button" hidden>Undo</button>
 </div>
 
 </body>

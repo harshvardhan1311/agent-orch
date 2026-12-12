@@ -8,7 +8,8 @@
   const LAYOUT_KEY = 'agent-orch-split-v2';
   const THEME_KEY = 'agent-orch-theme-v1';
   const STEPS = ['Clarify', 'Plan', 'Dispatch', 'Review', 'Final'];
-  const IS_DEMO = new URLSearchParams(window.location.search).get('demo') === '1';
+  const DEMO_PARAM = new URLSearchParams(window.location.search).get('demo') || '';
+  const IS_DEMO = DEMO_PARAM === '1' || DEMO_PARAM === 'split' || DEMO_PARAM === 'race';
 
   const app = {
     state: null,
@@ -24,6 +25,10 @@
     elapsedTimer: 0,
     busy: false,
     toastTimer: 0,
+    atMatches: [],
+    atIndex: 0,
+    atTokenStart: -1,
+    confirmCallback: null,
   };
 
   function lsGet(key) {
@@ -34,24 +39,49 @@
     try { window.localStorage.setItem(key, val); } catch (_) {}
   }
 
-  function toast(msg) {
+  function toast(msg, opts) {
     const el = $('toast');
     const txt = $('toast-text');
+    const undoBtn = $('toast-undo-btn');
     if (!el || !txt) return;
     txt.textContent = String(msg || '');
+    if (undoBtn) {
+      if (opts && typeof opts.onUndo === 'function') {
+        undoBtn.hidden = false;
+        undoBtn.disabled = false;
+        undoBtn.onclick = async () => {
+          undoBtn.disabled = true;
+          try {
+            await opts.onUndo();
+            el.hidden = true;
+          } catch (err) {
+            undoBtn.disabled = false;
+            showError(err.message, 'Undo expired');
+          }
+        };
+      } else {
+        undoBtn.hidden = true;
+        undoBtn.onclick = null;
+      }
+    }
     el.hidden = false;
     window.clearTimeout(app.toastTimer);
-    app.toastTimer = window.setTimeout(() => { el.hidden = true; }, 3200);
+    const ms = (opts && opts.duration) ? opts.duration : 3200;
+    app.toastTimer = window.setTimeout(() => { el.hidden = true; }, ms);
   }
 
-  async function postJson(url, payload, triggerBtn) {
+  async function apiJson(method, url, payload, triggerBtn) {
     if (triggerBtn) triggerBtn.disabled = true;
     try {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify(payload || {}),
-      });
+      const init = {
+        method,
+        headers: { Accept: 'application/json' },
+      };
+      if (payload !== undefined && method !== 'GET') {
+        init.headers['Content-Type'] = 'application/json';
+        init.body = JSON.stringify(payload || {});
+      }
+      const res = await fetch(url, init);
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         throw new Error(data.error || `Request failed (${res.status})`);
@@ -62,8 +92,18 @@
     }
   }
 
+  const postJson = (url, payload, btn) => apiJson('POST', url, payload, btn);
+  const deleteJson = (url, btn) => apiJson('DELETE', url, undefined, btn);
+  const getJson = (url) => apiJson('GET', url);
+
   function showError(msg, nextAction) {
-    toast(nextAction ? `${msg} — ${nextAction}` : msg);
+    toast(nextAction ? `${msg} — ${nextAction}` : msg, { duration: 4500 });
+  }
+
+  function formatBytes(bytes) {
+    const n = Number(bytes || 0);
+    if (n < 1024) return `${n}B`;
+    return `${(n / 1024).toFixed(1)}KB`;
   }
 
   // ---------- Theme & Splitters ----------
@@ -200,6 +240,345 @@
     sel.title = sel.value;
   }
 
+  // ---------- Modals: Confirm, Dir Browser, File Picker, Handoff ----------
+  function openConfirmModal(title, desc, okLabel, onConfirm) {
+    $('confirm-modal-title').textContent = title;
+    $('confirm-modal-desc').textContent = desc;
+    const okBtn = $('confirm-ok-btn');
+    okBtn.textContent = okLabel || 'Confirm';
+    app.confirmCallback = onConfirm;
+    $('confirm-modal').hidden = false;
+    okBtn.focus();
+  }
+
+  function closeConfirmModal() {
+    $('confirm-modal').hidden = true;
+    app.confirmCallback = null;
+  }
+
+  function closeDirModal() {
+    $('dir-modal').hidden = true;
+    C.clearEl($('dir-modal-body'));
+  }
+
+  async function openDirModal(initialPath) {
+    const modal = $('dir-modal');
+    const body = $('dir-modal-body');
+    C.clearEl(body);
+    modal.hidden = false;
+
+    const pathRow = C.make('div', 'dir-path-row');
+    const pathInput = C.make('input', 'modal-input');
+    pathInput.type = 'text';
+    pathInput.placeholder = 'Enter absolute path (e.g. C:\\Users\\...\\project)';
+    pathInput.setAttribute('aria-label', 'Project absolute directory path');
+    pathInput.value = initialPath || app.state?.cwd || '';
+
+    const goBtn = C.make('button', 'btn btn-sm', 'Browse');
+    goBtn.type = 'button';
+    const openBtn = C.make('button', 'btn btn-sm btn-primary', 'Open');
+    openBtn.type = 'button';
+
+    pathRow.appendChild(pathInput);
+    pathRow.appendChild(goBtn);
+    pathRow.appendChild(openBtn);
+    body.appendChild(pathRow);
+
+    const statusRow = C.make('div', 'pane-head-left');
+    const crumbsRow = C.make('div', 'dir-crumbs');
+    const folderList = C.make('div', 'dir-list');
+    const recentHdr = C.make('strong', '', 'Recent directories');
+    const recentList = C.make('div', 'dir-list');
+
+    body.appendChild(statusRow);
+    body.appendChild(crumbsRow);
+    body.appendChild(folderList);
+    body.appendChild(recentHdr);
+    body.appendChild(recentList);
+
+    async function loadDir(targetPath) {
+      C.clearEl(statusRow);
+      statusRow.appendChild(C.make('span', 'fs-meta', 'Checking directory...'));
+      try {
+        const data = await getJson(`/api/fs/browse?path=${encodeURIComponent(targetPath || '')}`);
+        pathInput.value = data.path || targetPath || '';
+        C.clearEl(statusRow);
+        if (!data.exists || !data.is_dir || !data.readable) {
+          statusRow.appendChild(C.makeStatusChip('fail', data.error || 'Invalid directory'));
+          openBtn.disabled = true;
+        } else {
+          openBtn.disabled = false;
+          statusRow.appendChild(C.makeStatusChip(data.is_git_repo ? 'ok' : 'warn', data.is_git_repo ? 'Git repo' : 'Not a git repo (copy sandbox)'));
+          if (!data.is_git_repo) {
+            const initBtn = C.make('button', 'btn btn-xs btn-primary', 'Initialize git');
+            initBtn.type = 'button';
+            initBtn.addEventListener('click', async () => {
+              try {
+                const res = await postJson('/api/project/init-git', { cwd: data.path }, initBtn);
+                if (res.state) { app.state = res.state; renderAll(); }
+                toast('Initialized git repository');
+                loadDir(data.path);
+              } catch (err) {
+                showError(err.message, 'Check git installation');
+              }
+            });
+            statusRow.appendChild(initBtn);
+          }
+        }
+
+        C.clearEl(crumbsRow);
+        (data.drives || []).forEach((drv) => {
+          const dBtn = C.make('button', 'btn btn-xs', drv);
+          dBtn.type = 'button';
+          dBtn.addEventListener('click', () => loadDir(drv));
+          crumbsRow.appendChild(dBtn);
+        });
+        (data.breadcrumbs || []).forEach((bc) => {
+          const bBtn = C.make('button', 'btn btn-xs', bc.name);
+          bBtn.type = 'button';
+          bBtn.addEventListener('click', () => loadDir(bc.path));
+          crumbsRow.appendChild(bBtn);
+        });
+
+        C.clearEl(folderList);
+        if (data.parent) {
+          const upRow = C.make('div', 'dir-row');
+          const upBtn = C.make('button', 'btn btn-xs', '.. (Parent folder)');
+          upBtn.type = 'button';
+          upBtn.addEventListener('click', () => loadDir(data.parent));
+          upRow.appendChild(upBtn);
+          folderList.appendChild(upRow);
+        }
+        if (!(data.folders || []).length) {
+          folderList.appendChild(C.make('div', 'dir-row', 'No subdirectories'));
+        } else {
+          data.folders.forEach((f) => {
+            const row = C.make('div', 'dir-row');
+            const left = C.make('div', 'fs-row-left');
+            const openSub = C.make('button', 'btn btn-xs', f.name);
+            openSub.type = 'button';
+            openSub.addEventListener('click', () => loadDir(f.path));
+            left.appendChild(openSub);
+            if (f.is_git_repo) left.appendChild(C.make('span', 'pill', 'git'));
+            const pick = C.make('button', 'btn btn-xs btn-primary', 'Select');
+            pick.type = 'button';
+            pick.addEventListener('click', () => switchProject(f.path, pick));
+            row.appendChild(left);
+            row.appendChild(pick);
+            folderList.appendChild(row);
+          });
+        }
+      } catch (err) {
+        C.clearEl(statusRow);
+        statusRow.appendChild(C.makeStatusChip('fail', err.message));
+      }
+    }
+
+    function renderRecent() {
+      C.clearEl(recentList);
+      const list = app.state?.projects || [];
+      if (!list.length) {
+        recentList.appendChild(C.make('div', 'dir-row', 'No recent directories'));
+        return;
+      }
+      list.forEach((p) => {
+        const row = C.make('div', 'dir-row');
+        const lbl = C.make('span', 'fs-name mono', p.path);
+        lbl.title = p.path;
+        const btns = C.make('div', 'btn-row');
+        const op = C.make('button', 'btn btn-xs', 'Open');
+        op.type = 'button';
+        op.addEventListener('click', () => switchProject(p.path, op));
+        const rem = C.make('button', 'btn btn-xs', 'Remove from list');
+        rem.type = 'button';
+        rem.title = 'Remove from recent list (never deletes files on disk)';
+        rem.addEventListener('click', async () => {
+          try {
+            const res = await postJson('/api/project/remove-recent', { cwd: p.path }, rem);
+            app.state.projects = res.projects || [];
+            renderTopbar();
+            renderRecent();
+            toast('Removed from recent list (files untouched)');
+          } catch (err) {
+            showError(err.message);
+          }
+        });
+        btns.appendChild(op);
+        btns.appendChild(rem);
+        row.appendChild(lbl);
+        row.appendChild(btns);
+        recentList.appendChild(row);
+      });
+    }
+
+    async function switchProject(targetPath, btn) {
+      try {
+        app.state = await postJson('/api/project', { cwd: targetPath }, btn);
+        closeDirModal();
+        renderAll();
+        toast(`Switched project to ${app.state.project_name}`);
+      } catch (err) {
+        showError(err.message, 'Check path permissions');
+      }
+    }
+
+    goBtn.addEventListener('click', () => loadDir(pathInput.value));
+    openBtn.addEventListener('click', () => switchProject(pathInput.value, openBtn));
+    pathInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); loadDir(pathInput.value); }
+    });
+
+    renderRecent();
+    await loadDir(pathInput.value);
+    pathInput.focus();
+  }
+
+  function closeFsPicker() {
+    $('fs-picker-modal').hidden = true;
+    C.clearEl($('fs-picker-body'));
+  }
+
+  async function openFsPicker(opts) {
+    const modal = $('fs-picker-modal');
+    const body = $('fs-picker-body');
+    $('fs-picker-title').textContent = opts.title || 'Select Workspace Files';
+    C.clearEl(body);
+    modal.hidden = false;
+
+    const selected = new Set(opts.initial || []);
+    let curRelDir = '';
+
+    const searchRow = C.make('div', 'fs-search-row');
+    const searchInput = C.make('input', 'modal-input');
+    searchInput.type = 'text';
+    searchInput.placeholder = 'Filter files by name...';
+    searchInput.setAttribute('aria-label', 'Filter workspace files');
+    searchRow.appendChild(searchInput);
+    body.appendChild(searchRow);
+
+    const crumbs = C.make('div', 'dir-crumbs');
+    const tree = C.make('div', 'fs-tree');
+    const foot = C.make('div', 'pane-head-left');
+    foot.style.justifyContent = 'space-between';
+    const countSpan = C.make('span', 'fs-meta', `${selected.size} selected`);
+    const saveBtn = C.make('button', 'btn btn-sm btn-primary', opts.confirmLabel || 'Apply');
+    saveBtn.type = 'button';
+    foot.appendChild(countSpan);
+    foot.appendChild(saveBtn);
+
+    body.appendChild(crumbs);
+    body.appendChild(tree);
+    body.appendChild(foot);
+
+    function updateCount() {
+      countSpan.textContent = `${selected.size} selected`;
+    }
+
+    async function loadTree(relDir, query) {
+      curRelDir = relDir || '';
+      C.clearEl(tree);
+      tree.appendChild(C.make('div', 'fs-row', 'Loading...'));
+      try {
+        const data = await getJson(`/api/fs/tree?path=${encodeURIComponent(curRelDir)}&q=${encodeURIComponent(query || '')}`);
+        C.clearEl(crumbs);
+        const rootBtn = C.make('button', 'btn btn-xs', app.state?.project_name || 'root');
+        rootBtn.type = 'button';
+        rootBtn.addEventListener('click', () => loadTree('', searchInput.value));
+        crumbs.appendChild(rootBtn);
+        if (curRelDir && !query) {
+          const parts = curRelDir.split('/').filter(Boolean);
+          let acc = '';
+          parts.forEach((p) => {
+            acc = acc ? `${acc}/${p}` : p;
+            const target = acc;
+            const b = C.make('button', 'btn btn-xs', p);
+            b.type = 'button';
+            b.addEventListener('click', () => loadTree(target, ''));
+            crumbs.appendChild(b);
+          });
+        }
+
+        C.clearEl(tree);
+        const items = data.items || [];
+        if (!items.length) {
+          tree.appendChild(C.make('div', 'fs-row', 'No matching files or folders'));
+          return;
+        }
+        items.forEach((item) => {
+          const row = C.make('div', 'fs-row');
+          const left = C.make('div', 'fs-row-left');
+          const cb = C.make('input', '');
+          cb.type = 'checkbox';
+          cb.checked = selected.has(item.path);
+          cb.disabled = Boolean(item.excluded || item.binary);
+          cb.setAttribute('aria-label', `Select ${item.path}`);
+          cb.addEventListener('change', () => {
+            if (cb.checked) selected.add(item.path);
+            else selected.delete(item.path);
+            updateCount();
+          });
+          left.appendChild(cb);
+
+          if (item.kind === 'dir' && !item.excluded) {
+            const dirBtn = C.make('button', 'btn btn-xs', `${item.name}/`);
+            dirBtn.type = 'button';
+            dirBtn.addEventListener('click', () => {
+              searchInput.value = '';
+              loadTree(item.path, '');
+            });
+            left.appendChild(dirBtn);
+          } else {
+            const nameSpan = C.make('span', 'fs-name mono', query ? item.path : item.name);
+            nameSpan.title = item.path;
+            left.appendChild(nameSpan);
+          }
+
+          const right = C.make('div', 'pane-head-left');
+          if (item.excluded) {
+            right.appendChild(C.make('span', 'fs-excluded', 'excluded'));
+          } else if (item.binary) {
+            right.appendChild(C.make('span', 'fs-meta', 'binary'));
+          } else if (item.kind === 'file') {
+            right.appendChild(C.make('span', 'fs-meta', `${formatBytes(item.size)} · ~${item.approx_tokens}t`));
+          }
+
+          row.appendChild(left);
+          row.appendChild(right);
+          tree.appendChild(row);
+        });
+      } catch (err) {
+        C.clearEl(tree);
+        tree.appendChild(C.make('div', 'fs-row', err.message));
+      }
+    }
+
+    let timer = 0;
+    searchInput.addEventListener('input', () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => loadTree(curRelDir, searchInput.value.trim()), 150);
+    });
+
+    saveBtn.addEventListener('click', async () => {
+      await opts.onConfirm(Array.from(selected), saveBtn);
+      closeFsPicker();
+    });
+
+    await loadTree('', '');
+    searchInput.focus();
+  }
+
+  function openHandoffModal(title, desc, summaryText) {
+    $('handoff-modal-title').textContent = title || 'Antigravity Handoff';
+    $('handoff-modal-desc').textContent = desc || '';
+    $('handoff-summary-pre').textContent = summaryText || '';
+    $('handoff-modal').hidden = false;
+    $('handoff-copy-btn').focus();
+  }
+
+  function closeHandoffModal() {
+    $('handoff-modal').hidden = true;
+  }
+
   // ---------- Rendering: Top Bar ----------
   function renderTopbar() {
     const st = app.state;
@@ -208,13 +587,22 @@
     const projSel = $('project-select');
     if (projSel) {
       C.clearEl(projSel);
-      (st.projects || []).forEach((p) => {
+      const list = st.projects || [];
+      if (!list.length && !st.cwd) {
+        const emptyOpt = C.make('option', '', 'No project selected');
+        emptyOpt.value = '';
+        projSel.appendChild(emptyOpt);
+      }
+      list.forEach((p) => {
         const opt = C.make('option', '', p.name);
         opt.value = p.path;
         projSel.appendChild(opt);
       });
+      const addOpt = C.make('option', '', 'Add directory...');
+      addOpt.value = '__add__';
+      projSel.appendChild(addOpt);
       projSel.value = st.cwd || '';
-      projSel.title = st.cwd || st.project_name || '';
+      projSel.title = st.cwd || st.project_name || 'Select project directory';
     }
 
     const runChip = $('run-state-chip');
@@ -268,10 +656,61 @@
       const att = st.attention_pane;
       if (att === 'brain') $('pane-brain')?.classList.add('needs-attention');
       else if (att === 'output') $('pane-output')?.classList.add('needs-attention');
-      else if (att === 'agent-1') $('slot-a1')?.classList.add('needs-attention');
-      else if (att === 'agent-2') $('slot-a2')?.classList.add('needs-attention');
-      else if (att === 'agent-3') $('slot-a3')?.classList.add('needs-attention');
+      else {
+        const ag = (st.agents || []).find((a) => a.id === att);
+        const s = ag ? (ag.slot || ag.index) : null;
+        if (s === 1) $('slot-a1')?.classList.add('needs-attention');
+        else if (s === 2) $('slot-a2')?.classList.add('needs-attention');
+        else if (s === 3 || ag) $('slot-a3')?.classList.add('needs-attention');
+      }
     }
+  }
+
+  // ---------- Plan Overlap Helper ----------
+  function computePlanOverlaps(rows) {
+    const byId = {};
+    rows.forEach((r) => {
+      const k = r.agent_id || r.id;
+      if (k) byId[k] = r;
+    });
+    const ancestors = (id, seen) => {
+      const acc = new Set(seen || []);
+      const row = byId[id];
+      if (!row) return acc;
+      (row.depends_on || []).forEach((d) => {
+        if (!acc.has(d)) {
+          acc.add(d);
+          ancestors(d, acc).forEach((x) => acc.add(x));
+        }
+      });
+      return acc;
+    };
+    const pathOverlap = (a, b) => {
+      const pa = String(a || '').replace(/^\.\//, '').replace(/\/+$/, '');
+      const pb = String(b || '').replace(/^\.\//, '').replace(/\/+$/, '');
+      return pa && pb && (pa === pb || pa.startsWith(`${pb}/`) || pb.startsWith(`${pa}/`));
+    };
+    const hits = [];
+    for (let i = 0; i < rows.length; i += 1) {
+      const ra = rows[i];
+      const aid = ra.agent_id || ra.id;
+      const fa = (ra.target_files || []).filter(Boolean);
+      if (!aid || !fa.length) continue;
+      const ancA = ancestors(aid);
+      for (let j = i + 1; j < rows.length; j += 1) {
+        const rb = rows[j];
+        const bid = rb.agent_id || rb.id;
+        const fb = (rb.target_files || []).filter(Boolean);
+        if (!bid || !fb.length) continue;
+        if (ancA.has(bid) || ancestors(bid).has(aid)) continue;
+        const shared = [];
+        fa.forEach((a) => fb.forEach((b) => { if (pathOverlap(a, b) && !shared.includes(a)) shared.push(a); }));
+        if (shared.length) {
+          hits.push({ agent_a: aid, agent_b: bid, title_a: ra.title || aid, title_b: rb.title || bid, files: shared });
+        }
+      }
+    }
+    return hits;
   }
 
   // ---------- Rendering: Brain Pane ----------
@@ -288,7 +727,30 @@
     }
     const modSel = $('brain-model-select');
     if (modSel) populateModelSelect(modSel, b.model, false);
-    if ($('brain-handoff-btn')) $('brain-handoff-btn').disabled = !link.available;
+
+    const activeIdx = Math.max(0, STEPS.indexOf(b.stage || 'Clarify'));
+    qa('#brain-stepper .step-item').forEach((li, idx) => {
+      li.classList.toggle('is-done', idx < activeIdx || (st.run_state === 'Done' && idx <= activeIdx));
+      li.classList.toggle('is-active', idx === activeIdx && st.run_state !== 'Done');
+    });
+
+    const statusTxt = $('brain-status-text');
+    const resendBtn = $('brain-resend-btn');
+    const autoRetryBtn = $('auto-retry-btn');
+    if (statusTxt) {
+      const rStat = b.review_status || st.run_state || 'Idle';
+      statusTxt.textContent = rStat;
+      statusTxt.title = rStat;
+      statusTxt.classList.toggle('is-error', Boolean(b.review_error));
+    }
+    if (resendBtn) {
+      resendBtn.hidden = !b.review_error;
+    }
+    if (autoRetryBtn) {
+      const on = Boolean(st.auto_retry);
+      autoRetryBtn.textContent = `Auto-retry: ${on ? 'On' : 'Off'}`;
+      autoRetryBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    }
 
     const fbBanner = $('brain-fallback-banner');
     const fbReason = $('brain-fallback-reason');
@@ -300,22 +762,36 @@
       }
     }
 
-    const activeIdx = Math.max(0, STEPS.indexOf(b.stage || 'Clarify'));
-    qa('#brain-stepper .step-item').forEach((li, idx) => {
-      li.classList.toggle('is-done', idx < activeIdx || (st.run_state === 'Done' && idx <= activeIdx));
-      li.classList.toggle('is-active', idx === activeIdx && st.run_state !== 'Done');
-    });
-
     const msgBox = $('brain-messages');
     if (msgBox) {
       C.clearEl(msgBox);
       if (!(b.messages || []).length) {
         const welcome = C.make('div', 'msg msg-brain');
         welcome.appendChild(C.make('div', 'msg-meta', 'Brain'));
-        welcome.appendChild(C.make('div', '', 'Describe a coding goal below. Trivial greetings stay local; tasks split into editable agent plans and verify automatically via comp.'));
+        welcome.appendChild(C.make('div', '', 'Describe a coding goal below, attach context files (+ Add / @ / drop), and approve the plan.'));
         msgBox.appendChild(welcome);
       } else {
         (b.messages || []).forEach((m) => {
+          if (m.kind === 'comp_report' && m.comp_report) {
+            const det = document.createElement('details');
+            det.className = 'comp-report-card';
+            const sum = document.createElement('summary');
+            const rep = m.comp_report;
+            sum.appendChild(C.make('span', '', `comp_report · ${String(rep.mode || 'split').toUpperCase()} (${rep.overall || 'FAIL'})`));
+            sum.appendChild(C.make('span', 'fs-meta', m.ts || ''));
+            det.appendChild(sum);
+            const body = C.make('div', 'comp-report-body');
+            body.appendChild(C.make('div', '', rep.summary || ''));
+            (rep.candidates || []).forEach((c) => {
+              body.appendChild(C.make('div', 'mono', `• ${c.name}: ${c.verify_passed ? 'PASS' : 'FAIL'} (${c.lines})`));
+            });
+            if ((rep.risks || []).length) {
+              body.appendChild(C.make('div', '', `Risks: ${rep.risks.join('; ')}`));
+            }
+            det.appendChild(body);
+            msgBox.appendChild(det);
+            return;
+          }
           const card = C.make('div', `msg msg-${m.sender || 'brain'}`);
           const who = m.sender === 'user' ? 'You' : (m.sender === 'system' ? 'Link notice' : 'Brain');
           card.appendChild(C.make('div', 'msg-meta', `${who} · ${m.ts || ''}`));
@@ -349,6 +825,39 @@
         planCard.appendChild(hdr);
 
         const editedRows = plan.rows.map((r) => Object.assign({}, r));
+
+        // Scope overlap warning with 1-click fixes (before approving)
+        if (!plan.approved && st.comp_mode !== 'race') {
+          const overlaps = computePlanOverlaps(editedRows);
+          overlaps.forEach((ov) => {
+            const box = C.make('div', 'overlap-warn');
+            box.appendChild(C.make('strong', '', `Scope overlap: ${ov.files.join(', ')} (${ov.agent_a} & ${ov.agent_b})`));
+            const act = C.make('div', 'btn-row');
+            const seqBtn = C.make('button', 'btn btn-xs', `Run ${ov.agent_b} after ${ov.agent_a}`);
+            seqBtn.type = 'button';
+            seqBtn.addEventListener('click', async () => {
+              try {
+                app.state = await postJson('/api/plan/fix-overlap', { kind: 'sequence', agent_a: ov.agent_a, agent_b: ov.agent_b }, seqBtn);
+                renderAll();
+                toast('Updated plan dependency order');
+              } catch (err) { showError(err.message); }
+            });
+            const mergeBtn = C.make('button', 'btn btn-xs', 'Merge into one agent');
+            mergeBtn.type = 'button';
+            mergeBtn.addEventListener('click', async () => {
+              try {
+                app.state = await postJson('/api/plan/fix-overlap', { kind: 'merge', agent_a: ov.agent_a, agent_b: ov.agent_b }, mergeBtn);
+                renderAll();
+                toast('Merged overlapping plan sections');
+              } catch (err) { showError(err.message); }
+            });
+            act.appendChild(seqBtn);
+            act.appendChild(mergeBtn);
+            box.appendChild(act);
+            planCard.appendChild(box);
+          });
+        }
+
         editedRows.forEach((row, idx) => {
           const rowBox = C.make('div', 'plan-row');
           const top = C.make('div', 'plan-row-top');
@@ -361,15 +870,18 @@
 
           const agSel = C.make('select', 'select-ctrl select-sm');
           agSel.setAttribute('aria-label', `Plan row ${idx + 1} agent`);
+          const unOpt = C.make('option', '', 'Unassigned');
+          unOpt.value = '';
+          agSel.appendChild(unOpt);
           (st.agents || []).forEach((a) => {
             const opt = C.make('option', '', a.name);
             opt.value = a.id;
             agSel.appendChild(opt);
           });
-          agSel.value = row.agent_id || st.agents[0].id;
-          agSel.title = agSel.value;
+          agSel.value = row.agent_id || '';
+          agSel.title = agSel.value || 'Unassigned';
           agSel.disabled = !!plan.approved;
-          agSel.addEventListener('change', () => { row.agent_id = agSel.value; agSel.title = agSel.value; });
+          agSel.addEventListener('change', () => { row.agent_id = agSel.value; agSel.title = agSel.value || 'Unassigned'; });
 
           const rowModSel = C.make('select', 'select-ctrl select-sm');
           rowModSel.setAttribute('aria-label', `Plan row ${idx + 1} model`);
@@ -402,9 +914,11 @@
           autoBtn.setAttribute('aria-pressed', st.auto_approve ? 'true' : 'false');
         });
 
+        const hasUnassigned = editedRows.some((r) => !r.agent_id);
         const appBtn = C.make('button', 'btn btn-sm btn-primary', plan.approved ? 'Running' : 'Approve & run');
         appBtn.type = 'button';
-        appBtn.disabled = !!plan.approved;
+        appBtn.disabled = !!plan.approved || hasUnassigned;
+        if (hasUnassigned && !plan.approved) appBtn.title = 'Assign all Unassigned sections before running';
         appBtn.addEventListener('click', async () => {
           try {
             const nextState = await postJson('/api/plan/approve', { rows: editedRows, auto_approve: st.auto_approve }, appBtn);
@@ -421,17 +935,89 @@
       }
     }
 
+    renderContextTray();
+
     const sc = $('brain-scroll');
     if (sc) sc.scrollTop = sc.scrollHeight;
   }
 
-  // ---------- Rendering: Agent Panes ----------
-  function renderAgentCard(container, agent, extraAgentsBar) {
-    if (!container) return;
-    C.clearEl(container);
-    if (!agent) return;
+  function renderContextTray() {
+    const st = app.state;
+    if (!st) return;
+    const b = st.brain || {};
+    const items = b.context_files || [];
+    const stats = b.context_stats || { total_tokens: 0, budget_tokens: 12000, over_budget: false };
+    const budgetEl = $('context-budget-label');
+    const chipsEl = $('context-chips');
+    if (budgetEl) {
+      budgetEl.textContent = stats.over_budget
+        ? `${stats.total_tokens}/${stats.budget_tokens} tok (OVER)`
+        : `${stats.total_tokens || 0} tok`;
+      budgetEl.classList.toggle('is-over', Boolean(stats.over_budget));
+      budgetEl.title = `Context budget: ${stats.total_tokens || 0} / ${stats.budget_tokens || 12000} approx tokens`;
+    }
+    if (!chipsEl) return;
+    C.clearEl(chipsEl);
+    if (!items.length) {
+      chipsEl.appendChild(C.make('span', 'context-empty', 'No context attached — + Add, drop file, or type @'));
+      return;
+    }
+    items.forEach((item) => {
+      const chip = C.make('span', 'ctx-chip');
+      const txt = C.make('span', 'ctx-chip-txt mono', `${item.name || item.path} (~${item.approx_tokens || 0}t)`);
+      txt.title = `${item.path} (${formatBytes(item.size)})`;
+      const del = C.make('button', 'chip-del', '×');
+      del.type = 'button';
+      del.setAttribute('aria-label', `Remove context ${item.path}`);
+      del.addEventListener('click', async () => {
+        try {
+          app.state = await postJson('/api/context/detach', { path: item.path }, del);
+          renderContextTray();
+        } catch (err) { showError(err.message); }
+      });
+      chip.appendChild(txt);
+      chip.appendChild(del);
+      chipsEl.appendChild(chip);
+    });
+  }
 
+  // ---------- Rendering: Agent Panes & Ghost Slots ----------
+  function renderGhostSlot(container, slotNum) {
+    C.clearEl(container);
+    container.classList.remove('is-maximized');
+    delete container.dataset.agentId;
+
+    const head = C.make('header', 'pane-head');
+    head.appendChild(C.make('h2', 'pane-title', `Slot ${slotNum} (empty)`));
+    head.appendChild(C.makeStatusChip('idle', 'EMPTY'));
+    container.appendChild(head);
+
+    const ghost = C.make('div', 'ghost-card');
+    ghost.appendChild(C.make('strong', '', 'Empty agent slot'));
+    ghost.appendChild(C.make('span', '', 'Add an agent here without changing the 5-pane layout.'));
+    const addBtn = C.make('button', 'btn btn-sm btn-primary', '+ Add agent');
+    addBtn.type = 'button';
+    addBtn.addEventListener('click', async () => {
+      try {
+        await postJson('/api/agent/add', { slot: slotNum }, addBtn);
+        await loadState(false);
+      } catch (err) { showError(err.message); }
+    });
+    ghost.appendChild(addBtn);
+    container.appendChild(ghost);
+  }
+
+  function renderAgentCard(container, agent, slotNum, extraAgentsBar) {
+    if (!container) return;
+    if (!agent) {
+      renderGhostSlot(container, slotNum);
+      if (extraAgentsBar) container.appendChild(extraAgentsBar);
+      return;
+    }
+
+    C.clearEl(container);
     const st = app.state || {};
+    const agentsCount = (st.agents || []).length;
     const planApproved = Boolean(st.brain && st.brain.plan && st.brain.plan.approved);
     const isRunning = agent.status === 'running';
     const isFailed = ['fail', 'error', 'timeout', 'blocked'].includes(agent.status);
@@ -442,7 +1028,30 @@
     // Header
     const head = C.make('header', 'pane-head');
     const left = C.make('div', 'pane-head-left');
-    left.appendChild(C.make('h2', 'pane-title', agent.name));
+
+    const nameEl = C.make('h2', 'pane-title editable-name', agent.name);
+    nameEl.contentEditable = isRunning ? 'false' : 'true';
+    nameEl.setAttribute('role', 'textbox');
+    nameEl.setAttribute('aria-label', `Rename ${agent.name}`);
+    nameEl.title = 'Click to rename agent';
+    nameEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); nameEl.blur(); }
+    });
+    nameEl.addEventListener('blur', async () => {
+      const nextName = nameEl.textContent.trim();
+      if (!nextName) { nameEl.textContent = agent.name; return; }
+      if (nextName !== agent.name) {
+        try {
+          const res = await postJson(`/api/agent/${encodeURIComponent(agent.id)}/rename`, { name: nextName });
+          if (res.agent) agent.name = res.agent.name;
+          renderBrainPane();
+        } catch (err) {
+          nameEl.textContent = agent.name;
+          showError(err.message);
+        }
+      }
+    });
+    left.appendChild(nameEl);
     left.appendChild(C.make('span', 'role-badge', agent.role || 'Worker'));
 
     const modSel = C.make('select', 'select-ctrl select-sm');
@@ -467,12 +1076,71 @@
     elEl.dataset.elapsedFor = agent.id;
     right.appendChild(elEl);
 
+    const rmBtn = C.make('button', 'icon-btn icon-btn-sm', '');
+    rmBtn.type = 'button';
+    rmBtn.appendChild(C.trashIcon());
+    const lastRemaining = agentsCount <= 1;
+    rmBtn.disabled = lastRemaining;
+    rmBtn.setAttribute('aria-label', `Remove ${agent.name}`);
+    rmBtn.title = lastRemaining ? 'Cannot remove the last remaining agent' : `Remove ${agent.name}`;
+    rmBtn.addEventListener('click', () => handleRemoveAgent(agent, rmBtn));
+    right.appendChild(rmBtn);
+
     head.appendChild(left);
     head.appendChild(right);
     container.appendChild(head);
 
-    // Body (flex:1; min-height:0; overflow:auto)
+    // Body
     const body = C.make('div', 'pane-body');
+
+    // Scope chips row
+    const scopeRow = C.make('div', 'agent-scope-row');
+    scopeRow.appendChild(C.make('span', '', 'Scope:'));
+    const scopeFiles = agent.target_files || [];
+    if (!scopeFiles.length) {
+      scopeRow.appendChild(C.make('span', 'fs-meta', 'all workspace'));
+    } else {
+      scopeFiles.forEach((f) => {
+        const chip = C.make('span', 'scope-chip');
+        const txt = C.make('span', 'scope-chip-txt mono', f);
+        txt.title = f;
+        const del = C.make('button', 'chip-del', '×');
+        del.type = 'button';
+        del.disabled = isRunning;
+        del.setAttribute('aria-label', `Remove scope ${f} from ${agent.name}`);
+        del.addEventListener('click', async () => {
+          const next = scopeFiles.filter((x) => x !== f);
+          try {
+            const res = await postJson(`/api/agent/${encodeURIComponent(agent.id)}/scope`, { target_files: next }, del);
+            if (res.agent) Object.assign(agent, res.agent);
+            renderAgents();
+          } catch (err) { showError(err.message); }
+        });
+        chip.appendChild(txt);
+        chip.appendChild(del);
+        scopeRow.appendChild(chip);
+      });
+    }
+    const scopeAdd = C.make('button', 'btn btn-xs', '+ Scope');
+    scopeAdd.type = 'button';
+    scopeAdd.disabled = isRunning;
+    scopeAdd.addEventListener('click', () => {
+      openFsPicker({
+        title: `Allowed scope for ${agent.name}`,
+        initial: scopeFiles,
+        confirmLabel: 'Save scope',
+        onConfirm: async (paths, btn) => {
+          try {
+            const res = await postJson(`/api/agent/${encodeURIComponent(agent.id)}/scope`, { target_files: paths }, btn);
+            if (res.agent) Object.assign(agent, res.agent);
+            renderAgents();
+          } catch (err) { showError(err.message); }
+        },
+      });
+    });
+    scopeRow.appendChild(scopeAdd);
+    body.appendChild(scopeRow);
+
     if (!agent.assigned && agent.status === 'idle' && !(agent.subtask || '').trim()) {
       const empty = C.make('div', 'agent-empty');
       empty.appendChild(C.make('strong', '', 'Waiting for a plan'));
@@ -559,7 +1227,7 @@
       container.appendChild(extraAgentsBar);
     }
 
-    // Footer (ONLY inside agent cards)
+    // Footer
     const foot = C.make('footer', 'pane-foot');
     const btns = C.make('div', 'btn-row');
     const runBtn = C.make('button', 'btn btn-sm', 'Run');
@@ -576,17 +1244,11 @@
     btns.appendChild(stopBtn);
 
     if (isFailed) {
-      const retryBtn = C.make('button', 'btn btn-sm', 'Retry with feedback');
+      const retryBtn = C.make('button', 'btn btn-sm', 'Retry');
       retryBtn.type = 'button';
       retryBtn.title = agent.retry_feedback ? `Prefilled: ${agent.retry_feedback}` : 'Retry this agent only';
       retryBtn.addEventListener('click', () => retrySingleAgent(agent.id, agent.retry_feedback || '', retryBtn));
       btns.appendChild(retryBtn);
-
-      if (agent.retry_feedback) {
-        const fb = C.make('span', 'feedback-preview', agent.retry_feedback);
-        fb.title = agent.retry_feedback;
-        btns.appendChild(fb);
-      }
     }
 
     const maxBtn = C.make('button', 'btn btn-sm', isMax ? 'Restore' : 'Maximize');
@@ -601,6 +1263,40 @@
     container.appendChild(foot);
   }
 
+  async function handleRemoveAgent(agent, btn) {
+    const execRemove = async () => {
+      try {
+        const res = await deleteJson(`/api/agents/${encodeURIComponent(agent.id)}`, btn);
+        app.state = res.state || app.state;
+        if (app.maximizedAgentId === agent.id) app.maximizedAgentId = null;
+        if (app.swappedIntoA3 === agent.id) app.swappedIntoA3 = null;
+        renderAll();
+        toast(`Removed ${agent.name}`, {
+          duration: 8000,
+          onUndo: async () => {
+            const u = await postJson(`/api/agents/${encodeURIComponent(agent.id)}/restore`, {});
+            if (u.state) app.state = u.state;
+            renderAll();
+            toast(`Restored ${agent.name}`);
+          },
+        });
+      } catch (err) {
+        showError(err.message, 'Retry removing agent');
+      }
+    };
+
+    if (agent.status === 'running') {
+      openConfirmModal(
+        `Stop and remove ${agent.name}?`,
+        `${agent.name} is currently running. Removing it kills its process tree, cleans up its sandbox, and marks its plan section Unassigned.`,
+        'Stop & remove',
+        execRemove,
+      );
+      return;
+    }
+    await execRemove();
+  }
+
   function renderAgents() {
     const st = app.state;
     if (!st) return;
@@ -608,32 +1304,34 @@
     if (grid) grid.classList.toggle('has-maximized', Boolean(app.maximizedAgentId));
 
     const list = st.agents || [];
-    const a1 = list[0] || null;
-    const a2 = list[1] || null;
+    const bySlot = (s) => list.find((a) => Number(a.slot || a.index) === s) || null;
+    const a1 = bySlot(1);
+    const a2 = bySlot(2);
+    const baseA3 = bySlot(3);
     const swapped = app.swappedIntoA3 ? list.find((a) => a.id === app.swappedIntoA3) : null;
-    const a3 = swapped || list[2] || null;
+    const a3 = swapped || baseA3;
 
     let extraBar = null;
     const shownIds = new Set([a1?.id, a2?.id, a3?.id].filter(Boolean));
-    const extras = list.filter((a) => !shownIds.has(a.id) || (list.length > 3 && a.id === 'agent-3' && swapped));
+    const extras = list.filter((a) => !shownIds.has(a.id));
     if (extras.length) {
       extraBar = C.make('div', 'more-agents-strip');
       extraBar.setAttribute('aria-label', 'More agents');
       extraBar.appendChild(C.make('span', '', 'More agents:'));
       extras.forEach((ag) => {
-        const btn = C.make('button', 'btn btn-sm', `${ag.name} (${ag.status})`);
+        const btn = C.make('button', 'btn btn-xs', `${ag.name} (${ag.status})`);
         btn.type = 'button';
         btn.addEventListener('click', () => {
-          app.swappedIntoA3 = ag.id === 'agent-3' ? null : ag.id;
+          app.swappedIntoA3 = (baseA3 && ag.id === baseA3.id) ? null : ag.id;
           renderAgents();
         });
         extraBar.appendChild(btn);
       });
     }
 
-    renderAgentCard($('slot-a1'), a1, null);
-    renderAgentCard($('slot-a2'), a2, null);
-    renderAgentCard($('slot-a3'), a3, extraBar);
+    renderAgentCard($('slot-a1'), a1, 1, null);
+    renderAgentCard($('slot-a2'), a2, 2, null);
+    renderAgentCard($('slot-a3'), a3, 3, extraBar);
   }
 
   // ---------- Rendering: Output Pane ----------
@@ -659,11 +1357,12 @@
     const sumBadge = $('comp-summary-badge');
     const sumTxt = $('comp-summary-text');
     if (sumBadge && sumTxt) {
-      const kind = !comp ? 'idle' : (comp.overall === 'PASS' ? 'pass' : 'fail');
+      const kind = !comp ? 'idle' : C.statusKind(comp.overall);
       sumBadge.setAttribute('data-kind', kind);
       const oldIcon = sumBadge.querySelector('svg');
       if (oldIcon) oldIcon.replaceWith(C.statusIcon(kind));
-      sumTxt.textContent = !comp ? 'Waiting' : `${comp.mode.toUpperCase()} · ${comp.overall}`;
+      const ovShort = !comp ? '' : (comp.overall === 'NEEDS ATTENTION' ? 'ATTN' : comp.overall);
+      sumTxt.textContent = !comp ? 'Waiting' : `${comp.mode.toUpperCase()} · ${ovShort}`;
     }
 
     const errBanner = $('output-error-banner');
@@ -684,14 +1383,23 @@
     }
 
     C.renderVerdict($('out-panel-verdict'), comp, {
-      onRetryAgent: (aid, fb) => retrySingleAgent(aid, fb),
-      onSelectWinner: async (aid) => {
+      onRetryAgent: (aid, fb, btn) => retrySingleAgent(aid, fb, btn),
+      onSelectWinner: async (aid, btn) => {
         try {
-          app.state = await postJson('/api/comp/mode', { mode: 'race', select_winner: aid });
-          renderOutput();
-          toast('Selected Race winner; click Apply to workspace to write files.');
+          app.state = await postJson('/api/comp/mode', { mode: 'race', select_winner: aid }, btn);
+          renderAll();
+          toast('Selected Race winner and sent to Brain; click Apply to workspace when ready.');
         } catch (err) {
           showError(err.message, 'Retry selecting candidate');
+        }
+      },
+      onResolveConflict: async (path, choice, btn) => {
+        try {
+          app.state = await postJson('/api/comp/resolve', { path, choice }, btn);
+          renderAll();
+          toast(`Resolved ${path} (${choice})`);
+        } catch (err) {
+          showError(err.message, 'Retry resolving conflict');
         }
       },
     });
@@ -706,7 +1414,8 @@
 
     const applyBtn = $('out-apply-btn');
     if (applyBtn) {
-      const ready = Boolean(comp && ['Done', 'Error'].includes(st.run_state) && (out.apply_files || []).length);
+      const hasConflicts = Boolean(comp && (comp.conflicts || []).some((c) => !c.resolution));
+      const ready = Boolean(comp && !hasConflicts && ['Done', 'Error', 'Comparing'].includes(st.run_state) && (out.apply_files || []).length);
       applyBtn.hidden = !ready;
       applyBtn.disabled = !ready;
       applyBtn.textContent = out.applied ? 'Applied' : 'Apply to workspace';
@@ -721,11 +1430,12 @@
     renderOutput();
   }
 
-  // ---------- Actions ----------
+  // ---------- Actions & @ Autocomplete ----------
   async function submitBrainPrompt(explicitPrompt, triggerBtn) {
     const input = $('brain-input');
     const text = (explicitPrompt !== undefined ? explicitPrompt : (input ? input.value : '')).trim();
     if (!text || app.busy) return;
+    hideAtMenu();
     app.busy = true;
     const btn = triggerBtn || $('brain-send-btn');
     try {
@@ -749,6 +1459,67 @@
       toast(`Retrying ${agentId}...`);
     } catch (err) {
       showError(err.message, 'Check agent subtask');
+    }
+  }
+
+  function hideAtMenu() {
+    const menu = $('at-autocomplete');
+    if (menu) { menu.hidden = true; C.clearEl(menu); }
+    app.atMatches = [];
+    app.atTokenStart = -1;
+  }
+
+  function renderAtMenu() {
+    const menu = $('at-autocomplete');
+    if (!menu) return;
+    C.clearEl(menu);
+    if (!app.atMatches.length) { menu.hidden = true; return; }
+    app.atMatches.forEach((item, idx) => {
+      const b = C.make('button', 'at-item' + (idx === app.atIndex ? ' is-active' : ''), item.path);
+      b.type = 'button';
+      b.setAttribute('role', 'option');
+      b.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        pickAtMatch(item.path);
+      });
+      menu.appendChild(b);
+    });
+    menu.hidden = false;
+  }
+
+  async function pickAtMatch(relPath) {
+    const input = $('brain-input');
+    if (!input || app.atTokenStart < 0) return;
+    const pos = input.selectionStart || 0;
+    const before = input.value.slice(0, app.atTokenStart);
+    const after = input.value.slice(pos);
+    input.value = `${before}@${relPath} ${after}`;
+    hideAtMenu();
+    input.focus();
+    try {
+      app.state = await postJson('/api/context/attach', { paths: [relPath] });
+      renderContextTray();
+    } catch (err) {
+      showError(err.message);
+    }
+  }
+
+  async function handleAtTyping() {
+    const input = $('brain-input');
+    if (!input) return;
+    const pos = input.selectionStart || 0;
+    const slice = input.value.slice(0, pos);
+    const m = slice.match(/(?:^|\s)@([^\s@]*)$/);
+    if (!m) { hideAtMenu(); return; }
+    app.atTokenStart = pos - m[1].length - 1;
+    const q = m[1];
+    try {
+      const data = await getJson(`/api/fs/tree?q=${encodeURIComponent(q)}`);
+      app.atMatches = (data.items || []).filter((x) => !x.excluded && !x.binary).slice(0, 8);
+      app.atIndex = 0;
+      renderAtMenu();
+    } catch (_) {
+      hideAtMenu();
     }
   }
 
@@ -793,7 +1564,7 @@
   // ---------- SSE Live Stream ----------
   async function loadState(refreshLink) {
     const params = [];
-    if (IS_DEMO) params.push('demo=1');
+    if (IS_DEMO) params.push(`demo=${encodeURIComponent(DEMO_PARAM)}`);
     if (refreshLink) params.push('refresh=1');
     const qs = params.length ? `?${params.join('&')}` : '';
     const res = await fetch(`/api/state${qs}`, { headers: { Accept: 'application/json' } });
@@ -803,7 +1574,10 @@
       app.outputTab = app.state.output.active_tab;
     }
     renderAll();
-    document.body.dataset.hydrated = IS_DEMO ? 'demo' : 'live';
+    if (IS_DEMO && app.state.demo_undo) {
+      toast(`Removed ${app.state.demo_undo.agent_name}`, { duration: 60000, onUndo: async () => toast('Restored agent') });
+    }
+    document.body.dataset.hydrated = IS_DEMO ? (DEMO_PARAM === 'race' ? 'demo-race' : 'demo') : 'live';
   }
 
   function connectSSE() {
@@ -835,7 +1609,10 @@
       app.state.run_state = d.run_state || app.state.run_state;
       app.state.attention_pane = d.attention_pane !== undefined ? d.attention_pane : app.state.attention_pane;
       if (d.brain_stage) app.state.brain.stage = d.brain_stage;
+      if (d.review_status !== undefined) app.state.brain.review_status = d.review_status;
+      if (d.review_error !== undefined) app.state.brain.review_error = d.review_error;
       if (d.brain_link) app.state.brain.link = d.brain_link;
+      if (d.is_git_repo !== undefined) app.state.is_git_repo = d.is_git_repo;
       if (app.state.run_state === 'Comparing') app.outputTab = 'verdict';
       renderTopbar();
       renderBrainPane();
@@ -853,14 +1630,24 @@
       renderBrainPane();
     });
 
-    es.addEventListener('plan.proposed', (ev) => {
+    const handlePlanEvent = (ev) => {
       const d = JSON.parse(ev.data || '{}');
       if (!app.state) return;
       app.state.brain.plan = d.plan || null;
-      app.state.brain.choice_chips = d.choice_chips || [];
+      if (d.choice_chips !== undefined) app.state.brain.choice_chips = d.choice_chips || [];
       if (window.innerWidth < 1000 && !app.drawerOpen) app.unreadBrainCount += 1;
       renderTopbar();
       renderBrainPane();
+    };
+    es.addEventListener('plan.proposed', handlePlanEvent);
+    es.addEventListener('plan.updated', handlePlanEvent);
+
+    es.addEventListener('context.updated', (ev) => {
+      const d = JSON.parse(ev.data || '{}');
+      if (!app.state) return;
+      app.state.brain.context_files = d.context_files || [];
+      app.state.brain.context_stats = d.context_stats || app.state.brain.context_stats;
+      renderContextTray();
     });
 
     es.addEventListener('agent.update', (ev) => {
@@ -871,6 +1658,15 @@
       else app.state.agents.push(d.agent);
       renderAgents();
       renderTopbar();
+    });
+
+    es.addEventListener('agent.removed', (ev) => {
+      const d = JSON.parse(ev.data || '{}');
+      if (!app.state || !d.agent_id) return;
+      app.state.agents = (app.state.agents || []).filter((a) => a.id !== d.agent_id);
+      renderAgents();
+      renderTopbar();
+      renderBrainPane();
     });
 
     es.addEventListener('agent.log', (ev) => {
@@ -896,6 +1692,7 @@
       const d = JSON.parse(ev.data || '{}');
       if (!app.state) return;
       app.state.comp_result = d.comp_result || null;
+      if (d.comp_report) app.state.comp_report = d.comp_report;
       app.outputTab = d.output_tab || 'verdict';
       renderOutput();
     });
@@ -922,13 +1719,72 @@
   // ---------- Event Bindings & Keyboard Shortcuts ----------
   function bindEvents() {
     $('brain-form')?.addEventListener('submit', (e) => { e.preventDefault(); submitBrainPrompt(); });
+    $('brain-input')?.addEventListener('input', () => handleAtTyping());
     $('brain-input')?.addEventListener('keydown', (e) => {
+      if (app.atMatches.length) {
+        if (e.key === 'ArrowDown') { e.preventDefault(); app.atIndex = (app.atIndex + 1) % app.atMatches.length; renderAtMenu(); return; }
+        if (e.key === 'ArrowUp') { e.preventDefault(); app.atIndex = (app.atIndex - 1 + app.atMatches.length) % app.atMatches.length; renderAtMenu(); return; }
+        if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); pickAtMatch(app.atMatches[app.atIndex].path); return; }
+        if (e.key === 'Escape') { e.preventDefault(); hideAtMenu(); return; }
+      }
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); submitBrainPrompt(); }
     });
 
+    // Drag & drop OS files onto Brain pane
+    const brainPane = $('pane-brain');
+    if (brainPane) {
+      brainPane.addEventListener('dragover', (e) => { e.preventDefault(); brainPane.classList.add('is-dragover'); });
+      brainPane.addEventListener('dragleave', () => brainPane.classList.remove('is-dragover'));
+      brainPane.addEventListener('drop', async (e) => {
+        e.preventDefault();
+        brainPane.classList.remove('is-dragover');
+        const files = Array.from(e.dataTransfer?.files || []);
+        for (const f of files.slice(0, 5)) {
+          try {
+            const buf = await f.arrayBuffer();
+            const b64 = btoa(String.fromCharCode(...new Uint8Array(buf)));
+            const res = await postJson('/api/context/upload', { filename: f.name, content_b64: b64 });
+            if (res.state) app.state = res.state;
+            renderContextTray();
+            toast(`Attached ${f.name} to Context`);
+          } catch (err) {
+            showError(err.message, `Skipped ${f.name}`);
+          }
+        }
+      });
+    }
+
+    $('context-add-btn')?.addEventListener('click', () => {
+      const cur = (app.state?.brain?.context_files || []).map((c) => c.path);
+      openFsPicker({
+        title: 'Attach Context Files or Folders',
+        initial: cur,
+        confirmLabel: 'Attach selected',
+        onConfirm: async (paths, btn) => {
+          try {
+            const existing = new Set(cur);
+            const toAdd = paths.filter((p) => !existing.has(p));
+            const toRemove = cur.filter((p) => !paths.includes(p));
+            if (toAdd.length) app.state = await postJson('/api/context/attach', { paths: toAdd }, btn);
+            for (const rem of toRemove) {
+              app.state = await postJson('/api/context/detach', { path: rem }, btn);
+            }
+            renderContextTray();
+          } catch (err) { showError(err.message); }
+        },
+      });
+    });
+
     $('project-select')?.addEventListener('change', async (e) => {
+      const val = e.target.value;
+      if (val === '__add__') {
+        e.target.value = app.state?.cwd || '';
+        openDirModal(app.state?.cwd || '');
+        return;
+      }
+      if (!val) return;
       try {
-        app.state = await postJson('/api/project', { cwd: e.target.value });
+        app.state = await postJson('/api/project', { cwd: val });
         renderAll();
         toast(`Switched project to ${app.state.project_name}`);
       } catch (err) {
@@ -952,7 +1808,7 @@
         const res = await postJson('/api/agent/add', {}, $('add-agent-btn'));
         if (res.agent) app.state.agents.push(res.agent);
         renderAgents();
-        toast(`${res.agent?.name || 'Agent'} added to More agents drawer`);
+        toast(`${res.agent?.name || 'Agent'} added`);
       } catch (err) {
         showError(err.message, 'Retry adding agent');
       }
@@ -990,6 +1846,22 @@
       }
     });
 
+    $('auto-retry-btn')?.addEventListener('click', async () => {
+      try {
+        const next = !app.state?.auto_retry;
+        app.state = await postJson('/api/brain/config', { auto_retry: next }, $('auto-retry-btn'));
+        renderBrainPane();
+      } catch (err) { showError(err.message); }
+    });
+
+    $('brain-resend-btn')?.addEventListener('click', async () => {
+      try {
+        app.state = await postJson('/api/brain/resend', {}, $('brain-resend-btn'));
+        renderBrainPane();
+        toast('Resent verdict to Brain...');
+      } catch (err) { showError(err.message); }
+    });
+
     $('brain-recheck-btn')?.addEventListener('click', async () => {
       try {
         app.state = await postJson('/api/brain/config', { mode: 'auto', simulate_unlink: false }, $('brain-recheck-btn'));
@@ -1002,8 +1874,15 @@
     $('brain-handoff-btn')?.addEventListener('click', async () => {
       try {
         const res = await postJson('/api/brain/config', { action: 'handoff' }, $('brain-handoff-btn'));
-        if (res.ok) toast(`Handed off to Antigravity (${res.conversation_id})`);
-        else showError(res.error || 'Handoff unavailable', 'Using Standalone Brain');
+        if (res.ok) {
+          toast(`Handed off to Antigravity (${res.conversation_id})`);
+        } else {
+          openHandoffModal(
+            'Handoff Failed — Copyable Summary',
+            `Delivery failed: ${res.error || 'Antigravity unavailable'}. Copy this state package manually:`,
+            res.copyable_summary || '',
+          );
+        }
       } catch (err) {
         showError(err.message, 'Using Standalone Brain');
       }
@@ -1048,9 +1927,30 @@
       }
     });
 
+    $('confirm-close-btn')?.addEventListener('click', closeConfirmModal);
+    $('confirm-cancel-btn')?.addEventListener('click', closeConfirmModal);
+    $('confirm-ok-btn')?.addEventListener('click', async () => {
+      const cb = app.confirmCallback;
+      closeConfirmModal();
+      if (cb) await cb();
+    });
+
+    $('dir-close-btn')?.addEventListener('click', closeDirModal);
+    $('fs-picker-close-btn')?.addEventListener('click', closeFsPicker);
+    $('handoff-close-btn')?.addEventListener('click', closeHandoffModal);
+    $('handoff-dismiss-btn')?.addEventListener('click', closeHandoffModal);
+    $('handoff-copy-btn')?.addEventListener('click', async () => {
+      const txt = $('handoff-summary-pre')?.textContent || '';
+      try { await navigator.clipboard.writeText(txt); toast('Copied handoff package'); } catch (_) { showError('Clipboard denied'); }
+    });
+
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
         if (!$('apply-modal').hidden) { closeApplyModal(); return; }
+        if (!$('confirm-modal').hidden) { closeConfirmModal(); return; }
+        if (!$('dir-modal').hidden) { closeDirModal(); return; }
+        if (!$('fs-picker-modal').hidden) { closeFsPicker(); return; }
+        if (!$('handoff-modal').hidden) { closeHandoffModal(); return; }
         if (app.maximizedAgentId) { app.maximizedAgentId = null; renderAgents(); return; }
         if (app.drawerOpen) { toggleBrainDrawer(false); return; }
       }
