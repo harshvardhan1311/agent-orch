@@ -1,0 +1,7 @@
+[1] LAZY_IMPORT_OK
+[2] orch workers exit=0 len=300 sample={
+[2] orch models exit=0 len=2008 sample={
+[2] orch mcp-config exit=0 len=203 sample={
+[3] orch run status=pass files=['fake_output.py'] verify=0
+[4] MCP stdio tools=['list_workers', 'dispatch_worker', 'inspect_task', 'dispatch_plan', 'inspect_plan'] list_workers_isError=False
+[5] orch ui linked=antigravity handoff=conv-audit-1 fallback=standalone ls_calls=['/product.v1.ConversationService/ListConversations', '/product.v1.ConversationService/CreateConversation']

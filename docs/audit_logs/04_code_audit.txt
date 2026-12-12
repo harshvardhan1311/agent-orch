@@ -1,0 +1,19 @@
+[1] TODO/FIXME count: 0
+
+[2] Bare excepts: 0
+
+[3] Mutable default args: 0
+
+[4] Unused imports (AST): 0
+
+[5] session_store unlocked self._state accesses: 0
+
+[6] Hardcoded user paths/secrets: 0
+
+[7] API routes missing _check_origin/_json_body: 0
+
+[8] Worktree list:
+worktree C:/Users/harsh/agent-orch
+HEAD 49da2fb0b0807479c0f5a08867bf3b8768b4ab16
+branch refs/heads/main
+[9] Stray orch/* branches: '' | .orch exists in root: False
