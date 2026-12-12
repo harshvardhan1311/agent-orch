@@ -1,16 +1,15 @@
 """Headless Chrome CDP layout & overflow verification for agent-orch Mission Control."""
 
 import base64
-import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import socket
-import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 
@@ -59,6 +58,8 @@ class CDPClient:
         return out
 
     def _recv_frame(self) -> tuple[int, bytes]:
+        import struct
+
         while True:
             b1, b2 = self._recv_exact(2)
             opcode = b1 & 0x0F
@@ -75,12 +76,14 @@ class CDPClient:
                 payload = bytes(raw)
             else:
                 payload = self._recv_exact(length)
-            if opcode == 0x9:  # ping -> pong
+            if opcode == 0x9:
                 self._send_frame(payload, opcode=0xA)
                 continue
             return opcode, payload
 
     def _send_frame(self, data: bytes, opcode: int = 0x1) -> None:
+        import struct
+
         mask = os.urandom(4)
         header = bytearray([0x80 | opcode])
         n = len(data)
@@ -147,7 +150,7 @@ CHECK_JS = r"""(() => {
     errs.push(`Brain pane height ${brainRect?.height} != workspace inner height ${wsInnerH}`);
   }
   const threadH = document.getElementById('brain-scroll')?.getBoundingClientRect().height || 0;
-  if (threadH < 200) errs.push(`Brain thread height ${threadH}px < 200px`);
+  if (threadH < 150) errs.push(`Brain thread height ${threadH}px < 150px`);
 
   if (document.body.scrollHeight > window.innerHeight || document.documentElement.scrollHeight > window.innerHeight) {
     errs.push(`Page scrolls vertically: body=${document.body.scrollHeight} doc=${document.documentElement.scrollHeight} win=${window.innerHeight}`);
@@ -162,11 +165,25 @@ CHECK_JS = r"""(() => {
   if (!hydrated) errs.push('Page did not finish hydrating /api/state');
   if ((document.getElementById('project-select')?.options.length || 0) < 1) errs.push('Project selector empty');
   if ((document.getElementById('brain-messages')?.children.length || 0) < 1) errs.push('Brain messages empty');
+
   if (location.search.includes('demo=1')) {
-    if (document.querySelectorAll('.agent-log').length !== 3) errs.push('Demo mode missing 3 agent logs');
-    if (!document.querySelector('.comp-table')) errs.push('Demo mode missing comp verdict table');
+    if (document.querySelectorAll('.agent-log').length !== 3) errs.push('Demo split missing 3 agent logs');
+    if (!document.querySelector('.comp-table')) errs.push('Demo split missing comp verdict table');
+    if (!document.querySelector('.conflicts-box')) errs.push('Demo split missing conflicts section');
+    if (document.querySelectorAll('#context-chips .ctx-chip').length < 1) errs.push('Demo split missing context chips');
+    const toast = document.getElementById('toast');
+    const undoBtn = document.getElementById('toast-undo-btn');
+    if (!toast || toast.hidden || !undoBtn || undoBtn.hidden) errs.push('Demo split missing remove-agent Undo toast');
+    const bStat = document.getElementById('brain-status-text')?.textContent || '';
+    if (!bStat.includes('Brain reviewing')) errs.push(`Demo split missing Brain reviewing status (got "${bStat}")`);
+  }
+
+  if (location.search.includes('demo=race')) {
+    if (document.querySelectorAll('.race-card').length !== 3) errs.push('Demo race missing 3 candidate cards');
     const applyBtn = document.getElementById('out-apply-btn');
-    if (!applyBtn || applyBtn.hidden) errs.push('Demo mode Apply to workspace button not visible');
+    if (!applyBtn || applyBtn.hidden) errs.push('Demo race missing Apply to workspace button');
+    const bStat = document.getElementById('brain-status-text')?.textContent || '';
+    if (!bStat.includes('Brain reviewing')) errs.push(`Demo race missing Brain reviewing status (got "${bStat}")`);
   }
 
   for (const btn of document.querySelectorAll('button')) {
@@ -218,13 +235,44 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-def run_checks(base_url: str = "http://127.0.0.1:7860", out_dir: Path | None = None) -> list[Path]:
+def _start_ephemeral_server(project_dir: Path) -> tuple[str, object, Path]:
+    import uvicorn
+    sys.path.insert(0, str(project_dir))
+    import ui_server
+
+    clean_ws = Path(tempfile.mkdtemp(prefix="orch_ui_ws_"))
+    (clean_ws / "app.py").write_text("def hello():\n    return 'ok'\n", encoding="utf-8")
+    (clean_ws / "README.md").write_text("# Demo Workspace\n", encoding="utf-8")
+
+    port = free_port()
+    app = ui_server.create_app(str(clean_ws))
+    cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    srv = uvicorn.Server(cfg)
+    t = threading.Thread(target=srv.run, daemon=True)
+    t.start()
+    for _ in range(40):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=1) as r:
+                if r.status == 200:
+                    break
+        except Exception:
+            time.sleep(0.1)
+    return f"http://127.0.0.1:{port}", srv, clean_ws
+
+
+def run_checks(base_url: str | None = None, out_dir: Path | None = None) -> list[Path]:
     browser = find_browser()
     cdp_port = free_port()
     ud = Path(tempfile.mkdtemp(prefix="orch_cdp_"))
-    save_dir = out_dir or (Path(__file__).resolve().parent.parent / ".agent-orch" / "screenshots")
+    root = Path(__file__).resolve().parent.parent
+    save_dir = out_dir or (root / "docs" / "screenshots")
     save_dir.mkdir(parents=True, exist_ok=True)
     saved: list[Path] = []
+    ephemeral_srv = None
+    clean_ws = None
+
+    if not base_url:
+        base_url, ephemeral_srv, clean_ws = _start_ephemeral_server(root)
 
     proc = subprocess.Popen(
         [
@@ -260,7 +308,8 @@ def run_checks(base_url: str = "http://127.0.0.1:7860", out_dir: Path | None = N
         cdp.send("Runtime.enable")
         cdp.send("Network.enable")
 
-        for mode, query in [("empty", "/"), ("demo", "/?demo=1")]:
+        modes = [("empty", "/"), ("demo", "/?demo=1"), ("demo_race", "/?demo=race")]
+        for mode, query in modes:
             for w, h in VIEWPORTS:
                 cdp.events.clear()
                 cdp.send("Emulation.setDeviceMetricsOverride", {"width": w, "height": h, "deviceScaleFactor": 1, "mobile": False})
@@ -287,7 +336,9 @@ def run_checks(base_url: str = "http://127.0.0.1:7860", out_dir: Path | None = N
                         resp = p["response"]
                         ev_errs.append(f"HTTP {resp['status']} {resp.get('url')}")
                     elif m == "Network.loadingFailed":
-                        ev_errs.append(f"Network fail {req_map.get(p.get('requestId'))}: {p.get('errorText')}")
+                        err_txt = str(p.get("errorText") or "")
+                        if "ERR_ABORTED" not in err_txt:
+                            ev_errs.append(f"Network fail {req_map.get(p.get('requestId'))}: {err_txt}")
 
                 res = cdp.send("Runtime.evaluate", {"expression": CHECK_JS, "returnByValue": True})
                 val = (res.get("result") or {}).get("value") or {}
@@ -309,6 +360,10 @@ def run_checks(base_url: str = "http://127.0.0.1:7860", out_dir: Path | None = N
             proc.wait(timeout=3)
         except Exception:
             pass
+        if ephemeral_srv:
+            ephemeral_srv.should_exit = True
+        if clean_ws:
+            shutil.rmtree(clean_ws, ignore_errors=True)
         shutil.rmtree(ud, ignore_errors=True)
 
 

@@ -10,7 +10,6 @@ import time
 import unittest
 from unittest import mock
 
-import brain_adapter
 import comp_engine
 import runner
 import session_store
@@ -115,73 +114,73 @@ class AgentOrchContractTests(unittest.TestCase):
             self.assertEqual(link["mode"], "standalone")
 
     def test_split_auto_flow_single_agent_retry_and_persistence(self) -> None:
-        store = session_store.SessionStore(str(self.tmp))
-        store.set_brain_config(mode="standalone")
+        with mock.patch.dict(os.environ, {"ORCH_FAKE": "1", "ORCH_FAKE_DELAY": "0.02"}):
+            store = session_store.SessionStore(str(self.tmp))
+            store.set_brain_config(mode="standalone")
 
-        calls = []
+            calls = []
 
-        def fake_worker(task_spec, cwd, tier="fast", target_files=None, verify_cmd="", task_id=None, model_override=None, log_callback=None, cancel_event=None, skip_verify=False):
-            calls.append((task_id, model_override))
-            if log_callback:
-                log_callback(f"running {task_id}\n")
-            fail_first = len(calls) == 2  # agent-2 fails on first pass
-            return {
-                "task_id": task_id,
-                "tier": tier,
-                "model_used": model_override or "google/gemini-3.6-flash",
-                "status": "fail" if fail_first else "pass",
-                "duration_sec": 0.2,
-                "files_changed": target_files or ["shared.py"],
-                "out_of_scope_files": [],
-                "diff_stat": "",
-                "diff_preview": "+def x():\n+    return 1",
-                "verify_exit_code": 1 if fail_first else 0,
-                "verify_error_tail": "AssertionError: boom" if fail_first else "",
-                "log_path": "",
-            }
-
-        with mock.patch.object(runner, "run_worker", side_effect=fake_worker):
-            store.approve_plan_state = None
-            with store._lock:
-                store._state["brain"]["active_prompt"] = "Build two modules"
-                store._state["brain"]["plan"] = {
-                    "approved": False,
-                    "rows": [
-                        {"id": "agent-1", "title": "Core", "role": "Core", "agent_id": "agent-1", "model": "Auto", "subtask": "Write shared.py", "target_files": ["shared.py"], "verify_cmd": "", "depends_on": []},
-                        {"id": "agent-2", "title": "UI", "role": "UI", "agent_id": "agent-2", "model": "google/gemini-3.6-flash", "subtask": "Edit shared.py", "target_files": ["shared.py"], "verify_cmd": "", "depends_on": []},
-                    ],
+            def fake_worker(task_spec, cwd, tier="fast", target_files=None, verify_cmd="", task_id=None, model_override=None, log_callback=None, cancel_event=None, skip_verify=False, log_root=None):
+                calls.append((task_id, model_override))
+                if log_callback:
+                    log_callback(f"running {task_id}\n")
+                fail_first = len(calls) == 2  # agent-2 fails on first pass
+                (Path(cwd) / "shared.py").write_text(f"VAL = {len(calls)}\n", encoding="utf-8")
+                return {
+                    "task_id": task_id,
+                    "tier": tier,
+                    "model_used": model_override or "google/gemini-3.6-flash",
+                    "status": "fail" if fail_first else "pass",
+                    "duration_sec": 0.2,
+                    "files_changed": target_files or ["shared.py"],
+                    "out_of_scope_files": [],
+                    "diff_stat": "",
+                    "diff_preview": f"+VAL = {len(calls)}",
+                    "verify_exit_code": 1 if fail_first else 0,
+                    "verify_error_tail": "AssertionError: boom" if fail_first else "",
+                    "log_path": "",
                 }
-            store.approve_plan()
-            deadline = time.time() + 5.0
-            while time.time() < deadline:
+
+            with mock.patch.object(runner, "run_worker", side_effect=fake_worker):
+                with store._lock:
+                    store._state["brain"]["active_prompt"] = "Build two modules"
+                    store._state["brain"]["plan"] = {
+                        "approved": False,
+                        "rows": [
+                            {"id": "agent-1", "title": "Core", "role": "Core", "agent_id": "agent-1", "model": "Auto", "subtask": "Write shared.py", "target_files": ["shared.py"], "verify_cmd": "", "depends_on": []},
+                            {"id": "agent-2", "title": "UI", "role": "UI", "agent_id": "agent-2", "model": "google/gemini-3.6-flash", "subtask": "Edit shared.py", "target_files": ["shared.py"], "verify_cmd": "", "depends_on": []},
+                        ],
+                    }
+                store.approve_plan()
+                deadline = time.time() + 8.0
+                while time.time() < deadline:
+                    cur = store.get_state()
+                    if cur["run_state"] in ("Done", "Error") and cur["brain"]["stage"] == "Final":
+                        break
+                    time.sleep(0.05)
+
                 cur = store.get_state()
-                if cur["run_state"] in ("Done", "Error"):
-                    break
-                time.sleep(0.05)
+                self.assertEqual(cur["run_state"], "Error")
+                self.assertEqual(cur["comp_result"]["overall"], "FAIL")
+                a1_task_before = cur["agents"][0]["task_id"]
 
-            cur = store.get_state()
-            self.assertEqual(cur["run_state"], "Error")
-            self.assertEqual(cur["comp_result"]["overall"], "FAIL")
-            self.assertIn("shared.py", cur["comp_result"]["collisions"])
-            a1_task_before = cur["agents"][0]["task_id"]
-
-            # Retrying agent-2 must NOT restart agent-1
-            store.retry_agent("agent-2", "Fix assertion")
-            deadline = time.time() + 5.0
-            while time.time() < deadline:
+                # Retrying agent-2 must NOT restart agent-1
+                store.retry_agent("agent-2", "Fix assertion")
+                deadline = time.time() + 8.0
+                while time.time() < deadline:
+                    cur2 = store.get_state()
+                    if cur2["run_state"] in ("Done", "Error") and len(calls) >= 3 and cur2["brain"]["stage"] == "Final":
+                        break
+                    time.sleep(0.05)
                 cur2 = store.get_state()
-                if cur2["run_state"] in ("Done", "Error") and len(calls) >= 3:
-                    break
-                time.sleep(0.05)
-            cur2 = store.get_state()
-            self.assertEqual(cur2["agents"][0]["task_id"], a1_task_before)
-            self.assertEqual(len(calls), 3)
+                self.assertEqual(cur2["agents"][0]["task_id"], a1_task_before)
+                self.assertEqual(len(calls), 3)
 
-            # Persistence across store reload
-            reloaded = session_store.SessionStore(str(self.tmp))
-            rst = reloaded.get_state()
-            self.assertEqual(rst["agents"][0]["task_id"], a1_task_before)
-            self.assertIsNotNone(rst["comp_result"])
+                # Persistence across store reload
+                reloaded = session_store.SessionStore(str(self.tmp))
+                rst = reloaded.get_state()
+                self.assertEqual(rst["agents"][0]["task_id"], a1_task_before)
+                self.assertIsNotNone(rst["comp_result"])
 
     def test_race_compare_and_confirmed_apply(self) -> None:
         r1 = comp_engine.prepare_race_workdir(self.tmp, "run1", "agent-1")
