@@ -1,0 +1,182 @@
+{
+  "ts": "2026-12-12T18:02:54+0530",
+  "addr": "localhost:54442",
+  "has_csrf": true,
+  "project_id": "7aba70ff-333b-49a0-96bb-685a602c449b",
+  "list_conversations": {
+    "status": 200,
+    "body": {
+      "conversations": [
+        {
+          "id": "ef0698c6-fade-4ab5-87ac-f2870d7a83c4",
+          "metadata": {
+            "createTime": "2026-12-12T07:15:36.114201300Z",
+            "projectId": "7aba70ff-333b-49a0-96bb-685a602c449b",
+            "rootConversationId": "ef0698c6-fade-4ab5-87ac-f2870d7a83c4",
+            "tags": [
+              "agent-orch"
+            ]
+          },
+          "annotations": {
+            "title": "agent-orch: hi"
+          },
+          "state": {
+            "summary": "agent-orch workspace: C:\\Users\\harsh\\agent-orch",
+            "runState": "RUN_STATE_RUNNING",
+            "updateTime": "2026-12-12T12:32:53.805546400Z"
+          }
+        },
+        {
+          "id": "75a451cf-c291-4aed-8972-d662fa94730f",
+          "metadata": {
+            "createTime": "2026-12-11T18:40:38.506494200Z",
+            "projectId": "7aba70ff-333b-49a0-96bb-685a602c449b",
+            "rootConversationId": "75a451cf-c291-4aed-8972-d662fa94730f"
+          },
+          "annotations": {
+            "title": "Build Agent Orch MCP"
+          },
+          "state": {
+            "summary": "Build a minimal, working local **Master-Worker Agent Orchestrator (`agent-orch`)** in this folder so Antigravity IDE and Claude can delegate coding tasks to lighter local models via **OpenCode CLI** over **MCP (stdio)** and a terminal CLI.",
+            "runState": "RUN_STATE_IDLE",
+            "updateTime": "2026-12-12T11:02:47.364472Z"
+          }
+        },
+        {
+          "id": "f99a5f96-f6b0-4764-a264-74d7ecbab413",
+          "metadata": {
+            "createTime": "2026-12-12T07:45:41.129309100Z",
+            "projectId": "7aba70ff-333b-49a0-96bb-685a602c449b",
+            "rootConversationId": "f99a5f96-f6b0-4764-a264-74d7ecbab413",
+            "tags": [
+              "agent-orch"
+            ]
+          },
+          "annotations": {
+            "title": "agent-orch: ake me a react work flow or a flowchart "
+          },
+          "state": {
+            "summary": "agent-orch workspace: C:\\Users\\harsh\\agent-orch",
+            "runState": "RUN_STATE_IDLE",
+            "updateTime": "2026-12-12T07:51:18.296261100Z"
+          }
+        },
+        {
+          "id": "b4fc37bb-f6db-4d04-8f9f-4851089ffa16",
+          "metadata": {
+            "createTime": "2026-12-12T07:45:46.113824800Z",
+            "projectId": "7aba70ff-333b-49a0-96bb-685a602c449b",
+            "rootConversationId": "b4fc37bb-f6db-4d04-8f9f-4851089ffa16",
+            "tags": [
+              "agent-orch"
+            ]
+          },
+          "annotations": {
+            "title": "agent-orch: ake me a react work flow or a flowchart "
+          },
+          "state": {
+            "summary": "agent-orch workspace: C:\\Users\\harsh\\agent-orch",
+            "runState": "RUN_STATE_IDLE",
+            "updateTime": "2026-12-12T07:51:15.932368300Z"
+          }
+        },
+        {
+          "id": "754832d3-c544-4af0-aa2a-322468f31342",
+          "metadata": {
+            "createTime": "2026-12-09T18:46:39.096158Z",
+            "projectId": "daf685f1-63ed-421b-b89b-d5dc74d82510",
+            "rootConversationId": "754832d3-c544-4af0-aa2a-322468f31342"
+          },
+          "annotations": {
+            "title": "Automate Personalized Bulk Emails"
+          },
+          "state": {
+            "summary": "so i want to automate my mails like i want to send emails upto 100 a day or more can you sent then personalized mail like i have a template i was useing mail merge then it got laggy then i was not able to use it is it possible that you can just chnage name and send emails ?",
+            "runState": "RUN_STATE_IDLE",
+            "updateTime": "2026-12-11T10:19:27.631421600Z"
+          }
+        }
+      ],
+      "nextPageToken": "MTc5Njk4MDEzNDQ2MDE3MTMwMHxmZTVjZWVkOC1hMmNkLTQwYzYtYmQyOS0zN2FhNDExYjcyMDQ"
+    }
+  },
+  "create_conversation": {
+    "status": 200,
+    "body": {
+      "conversation": {
+        "id": "2e446fb6-9e11-4619-8a03-83e46c363a22",
+        "metadata": {
+          "createTime": "2026-12-12T12:32:59.137482500Z",
+          "projectId": "7aba70ff-333b-49a0-96bb-685a602c449b",
+          "rootConversationId": "2e446fb6-9e11-4619-8a03-83e46c363a22",
+          "tags": [
+            "agent-orch-probe"
+          ]
+        },
+        "annotations": {
+          "title": "agent-orch host probe"
+        },
+        "state": {
+          "runState": "RUN_STATE_RUNNING"
+        }
+      }
+    }
+  },
+  "get_conversation_polls": [
+    {
+      "poll": 0,
+      "elapsed_sec": 0.0,
+      "status": 200,
+      "body": {
+        "id": "2e446fb6-9e11-4619-8a03-83e46c363a22",
+        "metadata": {
+          "createTime": "2026-12-12T12:32:59.137482500Z",
+          "projectId": "7aba70ff-333b-49a0-96bb-685a602c449b",
+          "rootConversationId": "2e446fb6-9e11-4619-8a03-83e46c363a22",
+          "tags": [
+            "agent-orch-probe"
+          ]
+        },
+        "annotations": {
+          "title": "agent-orch host probe"
+        },
+        "state": {
+          "summary": "Reply with exactly: PROBE_ACK followed by one short sentence confirming you saw this prompt.",
+          "runState": "RUN_STATE_RUNNING",
+          "updateTime": "2026-12-12T12:32:59.236050500Z"
+        }
+      }
+    },
+    {
+      "poll": 1,
+      "elapsed_sec": 4.06,
+      "status": 200,
+      "body": {
+        "id": "2e446fb6-9e11-4619-8a03-83e46c363a22",
+        "metadata": {
+          "createTime": "2026-12-12T12:32:59.137482500Z",
+          "projectId": "7aba70ff-333b-49a0-96bb-685a602c449b",
+          "rootConversationId": "2e446fb6-9e11-4619-8a03-83e46c363a22",
+          "tags": [
+            "agent-orch-probe"
+          ]
+        },
+        "annotations": {
+          "title": "agent-orch host probe"
+        },
+        "state": {
+          "summary": "Reply with exactly: PROBE_ACK followed by one short sentence confirming you saw this prompt.",
+          "runState": "RUN_STATE_IDLE",
+          "updateTime": "2026-12-12T12:33:01.932282600Z"
+        }
+      }
+    }
+  ],
+  "conclusion": "",
+  "summary": {
+    "conversation_id": "2e446fb6-9e11-4619-8a03-83e46c363a22",
+    "total_polls": 3,
+    "distinct_shapes_recorded": 2,
+    "seen_running": true
+  }
+}

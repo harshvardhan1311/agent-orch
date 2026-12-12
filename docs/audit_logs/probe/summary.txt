@@ -1,0 +1,18 @@
+Phase 0 Antigravity ConversationService Host Probe Summary
+Source run: python tests/probe_antigravity.py -> docs/audit_logs/probe/probe_result.json
+Host: ANTIGRAVITY_LS_ADDRESS=localhost:54442 (projectId=7aba70ff-333b-49a0-96bb-685a602c449b)
+
+1. ListConversations -> HTTP 200 {"conversations": [...], "nextPageToken": "..."}
+   Each conversation has keys: id, metadata, annotations, state {summary, runState, updateTime}.
+2. CreateConversation -> HTTP 200 {"conversation": {"id": "2e446fb6-...", "metadata": ..., "annotations": ..., "state": {"runState": "RUN_STATE_RUNNING"}}}.
+   No assistant reply is returned synchronously.
+3. GetConversation polling (poll=0 at 0.0s -> RUN_STATE_RUNNING; poll=1 at 4.06s -> RUN_STATE_IDLE):
+   Returned ONLY {"id", "metadata", "annotations", "state": {"summary": "Reply with exactly: PROBE_ACK...", "runState": "RUN_STATE_IDLE", "updateTime": "..."}}.
+   No messages, transcript, or assistant reply field exists in the response; `state.summary` retained the user prompt text even after returning to IDLE.
+
+Decision for Phase 2:
+- ConversationService does NOT return the assistant's reply over HTTP (reply is only visible inside the IDE).
+- Implement "handoff only" Brain link mode: chip shows "Antigravity: handoff only", Plan/Review run through the selected Brain model via Standalone, and Handoff sends comp_report to the IDE conversation cleanly.
+
+User profile .git check (read-only, untouched):
+- C:\Users\harsh\.git exists (unborn repo on branch `main`, 0 commits, 73 untracked home entries). Not modified or deleted.
