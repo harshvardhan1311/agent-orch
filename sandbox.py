@@ -56,15 +56,19 @@ def _rmtree_win(path: Path) -> None:
         except OSError:
             pass
 
-    for attempt in range(5):
+    for attempt in range(8):
         try:
             shutil.rmtree(path, onexc=_on_err)
-            return
         except TypeError:
-            shutil.rmtree(path, onerror=_on_err)
-            return
+            try:
+                shutil.rmtree(path, onerror=_on_err)
+            except OSError:
+                pass
         except OSError:
-            time.sleep(0.08 * (attempt + 1))
+            pass
+        if not path.exists():
+            return
+        time.sleep(0.08 * (attempt + 1))
 
 
 def _git(git_bin: str, args: list[str], cwd: Path, env: dict | None = None) -> subprocess.CompletedProcess:

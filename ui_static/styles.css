@@ -1727,6 +1727,30 @@ body.has-toast .app-shell {
     padding: 0 5px;
     font-size: 10.5px;
   }
+  .agent-pane .pane-body {
+    padding: 4px 7px;
+    gap: 3px;
+  }
+  .agent-subtask-inner.is-clamped {
+    -webkit-line-clamp: 2;
+  }
+  .agent-fail-bar {
+    padding: 3px 6px;
+    gap: 2px;
+    font-size: 10.5px;
+  }
+  .agent-fail-bar .btn-xs {
+    height: 20px;
+    padding: 0 5px;
+    font-size: 10px;
+  }
+  .attempt-history-det {
+    padding: 2px 5px;
+    font-size: 10.5px;
+  }
+  .log-wrap {
+    min-height: 28px;
+  }
 }
 
 .conflict-item:first-of-type {
@@ -1755,6 +1779,10 @@ body.has-toast .app-shell {
 .msg-engine {
   font-size: 10px;
   padding: 1px 6px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .handoff-pre {
@@ -1786,7 +1814,7 @@ body.has-toast .app-shell {
   top: calc(100% + 4px);
   right: 0;
   z-index: 45;
-  min-width: 210px;
+  min-width: 246px;
   padding: 6px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-strong);
@@ -2144,4 +2172,271 @@ body.has-toast .app-shell {
   flex-wrap: wrap;
   gap: 6px;
   align-items: center;
+}
+
+/* Phase 5: Reliability UX & Safe Markdown */
+.select-xs {
+  padding: 2px 5px;
+  font-size: 11px;
+  height: 22px;
+}
+
+.step-item.is-issues {
+  flex: 1.9 1 auto;
+  color: var(--warn);
+  border-color: var(--warn);
+  background: var(--warn-soft);
+  font-weight: 600;
+}
+
+.plan-fallback-warn {
+  border: 1px solid var(--warn);
+  background: var(--warn-soft);
+  color: var(--ink);
+  border-radius: var(--radius-sm);
+  padding: 6px 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  margin-bottom: 6px;
+}
+
+.agent-fail-bar {
+  flex: none;
+  border: 1px solid var(--warn);
+  background: var(--warn-soft);
+  border-radius: var(--radius-sm);
+  padding: 5px 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  min-width: 0;
+}
+
+.agent-fail-bar .btn-row {
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.agent-fail-bar .btn-xs {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-fail-bar[data-fail-kind="rate_limit"] {
+  border-color: var(--warn);
+  background: var(--warn-soft);
+}
+
+.agent-fail-bar[data-fail-kind="verify_failed"],
+.agent-fail-bar[data-fail-kind="auth"],
+.agent-fail-bar[data-fail-kind="other"] {
+  border-color: var(--err);
+  background: var(--err-soft);
+}
+
+.agent-fail-msg {
+  color: var(--ink);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.attempt-history-det {
+  flex: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--card);
+  padding: 3px 6px;
+  font-size: 11px;
+}
+
+.attempt-history-det > summary {
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.attempt-history-det > summary > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attempt-history-det > summary::-webkit-details-marker {
+  display: none;
+}
+
+.attempt-history-list {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.attempt-history-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.attempt-group-det {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  padding: 5px 8px;
+}
+
+.attempt-group-det > summary {
+  cursor: pointer;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.attempt-group-body {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.final-outcome-card {
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--card);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.final-outcome-card.has-issues {
+  border-color: var(--warn);
+  background: var(--warn-soft);
+}
+
+.final-outcome-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.final-outcome-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.final-outcome-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  border-top: 1px solid var(--border);
+  padding-top: 4px;
+  min-width: 0;
+}
+
+.final-outcome-row .btn-row {
+  flex: none;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.final-outcome-info {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.final-brain-details {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  padding: 6px 9px;
+}
+
+.final-brain-details > summary {
+  cursor: pointer;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.final-brain-details[open] > summary {
+  margin-bottom: 6px;
+}
+
+.md-prose {
+  font-family: var(--sans);
+  font-size: 12.5px;
+  line-height: 1.48;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.md-heading {
+  margin: 6px 0 3px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.md-heading:first-child,
+.md-para:first-child {
+  margin-top: 0;
+}
+
+.md-para {
+  margin: 0 0 5px;
+}
+
+.md-list {
+  margin: 0 0 5px;
+  padding-left: 18px;
+}
+
+.md-inline-code {
+  font-family: var(--mono);
+  font-size: 11px;
+  background: var(--elevated);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0 4px;
+}
+
+.md-code-block {
+  font-family: var(--mono);
+  font-size: 11px;
+  margin: 4px 0 6px;
+}
+
+.md-link {
+  color: var(--accent);
+  text-decoration: underline;
 }

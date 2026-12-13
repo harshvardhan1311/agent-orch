@@ -463,6 +463,196 @@ class UIClickTests(unittest.TestCase):
 
         self._assert_no_console_errors()
 
+    def test_reliability_phase5_clicks_and_xss(self) -> None:
+        self.cdp.send("Emulation.setDeviceMetricsOverride", {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+        self.cdp.send("Page.navigate", {"url": f"http://127.0.0.1:{self.port}/"})
+        self.cdp.wait_js("document.body && document.body.dataset.hydrated === 'live'")
+
+        # 1. Settings popover timeouts & resume_partial persist across reload
+        self.cdp.eval_js("document.getElementById('brain-settings-btn').click()")
+        self.cdp.wait_js("!document.getElementById('brain-settings-popover').hidden")
+        self.cdp.eval_js("""(() => {
+          const setVal = (id, v) => {
+            const el = document.getElementById(id);
+            el.value = v;
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          };
+          setVal('set-timeout-fast', '360');
+          setVal('set-timeout-reasoning', '600');
+          setVal('set-timeout-idle', '180');
+          setVal('set-resume-partial', 'auto');
+        })()""")
+        self.cdp.wait_js("(async () => { const s = await (await fetch('/api/state')).json(); return (s.timeout_defaults||{}).fast === 360 && s.resume_partial === 'auto'; })()")
+        self.cdp.send("Page.reload")
+        self.cdp.wait_js("document.body && document.body.dataset.hydrated === 'live'")
+        self.cdp.eval_js("document.getElementById('brain-settings-btn').click()")
+        self.cdp.wait_js("!document.getElementById('brain-settings-popover').hidden && document.getElementById('set-timeout-fast').value === '360' && document.getElementById('set-resume-partial').value === 'auto'")
+        self.cdp.eval_js("document.getElementById('brain-settings-btn').click()")
+
+        # 2. Idle empty slot shows "Add task" (hides Run/Stop), clicking opens inline subtask + per-agent timeout select
+        self.cdp.wait_js("Boolean(document.querySelector('#slot-a1 .add-task-btn')) && !document.querySelector('#slot-a1 .pane-foot button.btn-danger')")
+        self.cdp.eval_js("document.querySelector('#slot-a1 .add-task-btn').click()")
+        self.cdp.wait_js("Boolean(document.querySelector('[data-subtask-for=\"agent-1\"]'))")
+        self.cdp.eval_js("""(() => {
+          const box = document.querySelector('[data-subtask-for="agent-1"]');
+          box.textContent = 'Check reliability helpers';
+          box.dispatchEvent(new Event('blur', { bubbles: true }));
+        })()""")
+        self.cdp.wait_js("Boolean(document.querySelector('#slot-a1 select[aria-label$=\"timeout override\"]'))")
+        self.cdp.eval_js("""(() => {
+          const sel = document.querySelector('#slot-a1 select[aria-label$="timeout override"]');
+          sel.value = '600';
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+        })()""")
+        self.cdp.wait_js("(async () => { const s = await (await fetch('/api/state')).json(); return s.agents[0].timeout_override === 600 && s.agents[0].subtask === 'Check reliability helpers'; })()")
+
+        # 3. Safe Markdown XSS check in Brain thread & Output > Final
+        evil_md = (
+            "## Summary\n"
+            "<script>window.__xss=1</script> **Safe** `code_x` "
+            "[bad](javascript:alert(1)) ![evil](https://evil.example/x.png) "
+            "[docs](https://example.com/ok)\n"
+        )
+        with self.store._lock:
+            self.store._state["output"]["final_text"] = evil_md
+            self.store._persist()
+        self.store._add_message("brain", evil_md, kind="review", engine="Brain (model fake)")
+        self.store._emit("output.ready", {"output": self.store._state["output"], "run_state": "Done", "brain_stage": "Final"})
+        self.cdp.wait_js("document.querySelectorAll('.md-prose').length >= 2")
+        xss_info = self.cdp.eval_js("""(() => {
+          const badLinks = [...document.querySelectorAll('a')].filter(a => (a.getAttribute('href') || '').toLowerCase().includes('javascript:'));
+          const safeLink = document.querySelector('a.md-link[href="https://example.com/ok"]');
+          return {
+            xssVar: Boolean(window.__xss),
+            scripts: document.querySelectorAll('#brain-messages script, #pane-out script').length,
+            imgs: document.querySelectorAll('#brain-messages img, #pane-out img').length,
+            badLinks: badLinks.length,
+            safeTarget: safeLink ? safeLink.getAttribute('target') : '',
+            safeRel: safeLink ? safeLink.getAttribute('rel') : '',
+          };
+        })()""")
+        self.assertFalse(xss_info["xssVar"])
+        self.assertEqual(xss_info["scripts"], 0)
+        self.assertEqual(xss_info["imgs"], 0)
+        self.assertEqual(xss_info["badLinks"], 0)
+        self.assertEqual(xss_info["safeTarget"], "_blank")
+        self.assertIn("noopener", xss_info["safeRel"])
+
+        # 4. Live fake timeout failure bar buttons + fallback Retry planning + Switch model now + Paid confirm modal
+        with self.store._lock:
+            self.store._state["run_state"] = "Needs attention"
+            self.store._state["brain"]["stage"] = "Final"
+            self.store._state["brain"]["review_status"] = "Finished with issues"
+            self.store._state["brain"]["active_prompt"] = "Fix app.py helpers"
+            self.store._state["brain"]["plan"] = {
+                "approved": False,
+                "is_fallback": True,
+                "fallback_reason": "Planner timeout",
+                "omitted_tests_reason": "No test runner detected",
+                "rows": [{"agent_id": "agent-1", "title": "Fix app", "subtask": "Edit app.py [FAKE_WRITE=app.py:VAL=2]", "verify_cmd": "", "tier": "fast", "files": ["app.py"], "depends_on": []}],
+            }
+            self.store._state["agents"][0]["status"] = "timeout"
+            self.store._state["agents"][0]["failure_kind"] = "timeout"
+            self.store._state["agents"][0]["verify_error"] = "Timed out after 180s while still active"
+            self.store._state["agents"][0]["partial_work"] = {"count": 1, "files": ["app.py"], "patch_file": ""}
+            self.store._state["agents"][0]["attempt"] = 2
+            self.store._state["agents"][0]["max_attempts"] = 3
+            self.store._state["agents"][0]["attempt_history"] = [
+                {"attempt": 1, "model": "gemini-3.5-flash", "status": "timeout", "reason": "Timed out", "partial_files": ["app.py"]}
+            ]
+            self.store._state["agents"][1]["status"] = "retrying"
+            self.store._state["agents"][1]["failure_kind"] = "rate_limit"
+            self.store._state["agents"][1]["retry_wait_until"] = time.time() + 45
+            self.store._state["agents"][1]["subtask"] = "Helper task [FAKE_WRITE=notes.md:ok]"
+            self.store._state["agents"][1]["attempt"] = 2
+            self.store._state["agents"][1]["attempt_history"] = [
+                {"attempt": 1, "model": "gemini-3.5-flash-lite", "status": "rate_limit", "reason": "429", "partial_files": []}
+            ]
+            self.store._persist()
+        self.cdp.send("Page.reload")
+        self.cdp.wait_js("document.body && document.body.dataset.hydrated === 'live'")
+
+        # Verify fallback warning + Retry planning button
+        self.cdp.wait_js("Boolean(document.getElementById('retry-planning-btn'))")
+        self.cdp.eval_js("document.getElementById('retry-planning-btn').click()")
+        self.store.wait_for(lambda s: s["brain"].get("plan") is not None and not s["brain"]["plan"].get("is_fallback"), timeout=20.0)
+        self.cdp.wait_js("!document.getElementById('retry-planning-btn')")
+
+        # Verify attempt history det toggle, timeout action buttons, rate-limit Switch model now, Split this task, and Retry from partial work
+        self.cdp.wait_js("""(() => {
+          const b1 = document.querySelector('#slot-a1 .agent-fail-bar');
+          const b2 = document.querySelector('#slot-a2 .agent-fail-bar');
+          return Boolean(b1 && b1.textContent.includes('Retry (10 min)') && b1.textContent.includes('Retry from partial work') && b2 && b2.textContent.includes('Switch model now'));
+        })()""")
+        self.cdp.eval_js("document.querySelector('#slot-a1 .attempt-history-det > summary').click()")
+        self.cdp.wait_js("Boolean(document.querySelector('#slot-a1 .attempt-history-det[open]'))")
+
+        # Click "Retry (10 min)" on Agent 1
+        with self.store._lock:
+            self.store._state["brain"]["plan"]["approved"] = True
+            self.store._state["agents"][0]["subtask"] = "Edit app.py [FAKE_WRITE=app.py:VAL=2]"
+            self.store._persist()
+        self.cdp.send("Page.reload")
+        self.cdp.wait_js("document.body && document.body.dataset.hydrated === 'live'")
+        self.cdp.eval_js("document.querySelector('#slot-a1 .agent-fail-bar button.btn-primary').click()")
+        self.store.wait_for(lambda s: s["run_state"] in ("Idle", "Done", "Needs attention", "Error") and s["agents"][0]["status"] == "pass", timeout=20.0)
+        self.cdp.wait_js("(async () => (await (await fetch('/api/state')).json()).agents[0].status === 'pass')()")
+
+        # Switch model now on retrying Agent 2 -> issues immediate switch toast
+        self.cdp.eval_js("""(() => {
+          const btn = [...document.querySelectorAll('#slot-a2 .agent-fail-bar button')].find(b => b.textContent.includes('Switch model now'));
+          if (btn) btn.click();
+        })()""")
+        self.cdp.wait_js("(document.getElementById('toast-container')?.textContent || '').includes('Switching')")
+
+        # Restore timeout with partial work -> test "Retry from partial work (1 file)" then "Split this task"
+        with self.store._lock:
+            self.store._state["agents"][0]["status"] = "timeout"
+            self.store._state["agents"][0]["failure_kind"] = "timeout"
+            self.store._state["agents"][0]["partial_work"] = {"count": 1, "files": ["app.py"], "patch_file": ""}
+            self.store._state["run_state"] = "Needs attention"
+            self.store._persist()
+        self.cdp.send("Page.reload")
+        self.cdp.wait_js("Boolean([...document.querySelectorAll('#slot-a1 .agent-fail-bar button')].find(b => b.textContent.includes('Retry from partial work')))")
+        self.cdp.eval_js("[...document.querySelectorAll('#slot-a1 .agent-fail-bar button')].find(b => b.textContent.includes('Retry from partial work')).click()")
+        self.store.wait_for(lambda s: s["run_state"] in ("Idle", "Done", "Needs attention", "Error") and s["agents"][0]["attempt"] >= 3 and s["agents"][0]["status"] == "pass", timeout=20.0)
+
+        with self.store._lock:
+            self.store._state["agents"][0]["status"] = "timeout"
+            self.store._state["agents"][0]["failure_kind"] = "timeout"
+            self.store._state["run_state"] = "Needs attention"
+            self.store._persist()
+        self.cdp.send("Page.reload")
+        self.cdp.wait_js("Boolean([...document.querySelectorAll('#slot-a1 .agent-fail-bar button')].find(b => b.textContent === 'Split this task'))")
+        self.cdp.eval_js("[...document.querySelectorAll('#slot-a1 .agent-fail-bar button')].find(b => b.textContent === 'Split this task').click()")
+        self.store.wait_for(lambda s: s["brain"].get("plan") is not None and any("Split this subtask" in m.get("text", "") for m in s["brain"]["messages"]), timeout=20.0)
+        self.cdp.wait_js("(async () => { const s = await (await fetch('/api/state')).json(); return (s.brain.messages || []).some(m => (m.text || '').includes('Split this subtask')); })()")
+
+        # 5. Paid-provider 409 confirmation modal on plan approval
+        with self.store._lock:
+            self.store._state["run_state"] = "Idle"
+            self.store._state["brain"]["stage"] = "Plan"
+            self.store._state["brain"]["plan"] = {
+                "approved": False,
+                "rows": [{"agent_id": "agent-1", "title": "Paid edit", "model": "anthropic/claude-sonnet-4", "subtask": "Update app.py [FAKE_WRITE=app.py:VAL=3]", "verify_cmd": "", "tier": "fast", "files": ["app.py"], "depends_on": []}],
+            }
+            self.store._state["agents"][0]["status"] = "idle"
+            self.store._state["agents"][1]["status"] = "idle"
+            self.store._state["agents"][0]["model"] = "anthropic/claude-sonnet-4"
+            self.store._state["approved_paid_providers"] = []
+            self.store._persist()
+        self.cdp.send("Page.reload")
+        self.cdp.wait_js("Boolean([...document.querySelectorAll('#brain-plan-card button')].find(b => b.textContent.includes('Approve & run')))")
+        self.cdp.eval_js("[...document.querySelectorAll('#brain-plan-card button')].find(b => b.textContent.includes('Approve & run')).click()")
+        self.cdp.wait_js("!document.getElementById('confirm-modal').hidden && document.getElementById('confirm-modal-title').textContent.includes('Paid Provider')")
+        self.cdp.eval_js("document.getElementById('confirm-ok-btn').click()")
+        self.cdp.wait_js("document.getElementById('confirm-modal').hidden && Boolean(document.querySelector('#brain-plan-card .plan-summary-row'))")
+        self.store.wait_for(lambda s: s["run_state"] in ("Idle", "Done", "Needs attention", "Error") and s["brain"]["stage"] == "Final", timeout=20.0)
+
+        self.store.stop()
+        time.sleep(0.35)
+        self._assert_no_console_errors()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

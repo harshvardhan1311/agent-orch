@@ -255,13 +255,18 @@ window.OrchComp = (() => {
         const item = make('div', 'attention-item');
         if (iss.kind === 'fail_agent') {
           const r = iss.row;
-          const lbl = make('span', 'attention-text', `${r.name} failed verification`);
-          lbl.title = r.retry_feedback || `${r.name} failed verification`;
+          const fk = String(r.failure_kind || '');
+          const reasonMsg = fk === 'rate_limit'
+            ? `${r.name} hit rate limit`
+            : (fk === 'timeout' ? `${r.name} timed out` : `${r.name} failed verification`);
+          const lbl = make('span', 'attention-text', reasonMsg);
+          lbl.title = r.retry_feedback || reasonMsg;
           item.appendChild(lbl);
           const acts = make('div', 'btn-row');
-          const rBtn = make('button', 'btn btn-xs btn-primary', 'Retry with feedback');
+          const actLabel = fk === 'rate_limit' ? 'Switch model / Retry' : (fk === 'timeout' ? 'Retry (10 min)' : 'Retry with feedback');
+          const rBtn = make('button', 'btn btn-xs btn-primary', actLabel);
           rBtn.type = 'button';
-          rBtn.addEventListener('click', () => handlers.onRetryAgent(r.agent_id, r.retry_feedback || '', rBtn));
+          rBtn.addEventListener('click', () => handlers.onRetryAgent(r.agent_id, r.retry_feedback || '', rBtn, fk === 'timeout' ? { timeout_sec: 600 } : undefined));
           acts.appendChild(rBtn);
           item.appendChild(acts);
         } else if (iss.kind === 'oos') {
@@ -402,5 +407,136 @@ window.OrchComp = (() => {
     container.appendChild(inlineDiffBox);
   }
 
-  return { make, clearEl, statusIcon, trashIcon, makeStatusChip, statusKind, shortModelName, renderDiff, renderVerdict };
+  function isSafeHref(rawUrl) {
+    const clean = String(rawUrl || '').trim().replace(/[\u0000-\u0020]+/g, '');
+    if (!clean) return '';
+    if (/^https?:\/\//i.test(clean)) return clean;
+    if (clean.startsWith('/') && !clean.startsWith('//') && !clean.includes(':')) return clean;
+    return '';
+  }
+
+  function appendInlineMarkdown(parent, rawText) {
+    const txt = String(rawText || '');
+    // Safe inline tokenizer: backticks, **bold**, *italic* / _italic_, [label](url). Zero HTML parsing / innerHTML.
+    const tokRe = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|_[^_\n]+_|!\[[^\]]*\]\([^)]+\)|\[[^\]]+\]\([^)]+\))/g;
+    let lastIdx = 0;
+    let m;
+    while ((m = tokRe.exec(txt)) !== null) {
+      if (m.index > lastIdx) {
+        parent.appendChild(document.createTextNode(txt.slice(lastIdx, m.index)));
+      }
+      const tok = m[0];
+      if (tok.startsWith('`') && tok.endsWith('`')) {
+        parent.appendChild(make('code', 'md-inline-code', tok.slice(1, -1)));
+      } else if (tok.startsWith('**') && tok.endsWith('**')) {
+        const strong = document.createElement('strong');
+        appendInlineMarkdown(strong, tok.slice(2, -2));
+        parent.appendChild(strong);
+      } else if ((tok.startsWith('*') && tok.endsWith('*')) || (tok.startsWith('_') && tok.endsWith('_'))) {
+        const em = document.createElement('em');
+        em.textContent = tok.slice(1, -1);
+        parent.appendChild(em);
+      } else if (tok.startsWith('![')) {
+        // Never render markdown images; render alt label as plain text
+        parent.appendChild(document.createTextNode(tok));
+      } else if (tok.startsWith('[')) {
+        const lm = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(tok);
+        const safeUrl = lm ? isSafeHref(lm[2]) : '';
+        if (lm && safeUrl) {
+          const a = document.createElement('a');
+          a.href = safeUrl;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          a.className = 'md-link';
+          a.textContent = lm[1];
+          parent.appendChild(a);
+        } else {
+          parent.appendChild(document.createTextNode(tok));
+        }
+      }
+      lastIdx = tokRe.lastIndex;
+    }
+    if (lastIdx < txt.length) {
+      parent.appendChild(document.createTextNode(txt.slice(lastIdx)));
+    }
+  }
+
+  function appendMarkdownLines(root, textBlock) {
+    const lines = String(textBlock || '').replace(/\r\n/g, '\n').split('\n');
+    let listEl = null;
+    let listTag = '';
+    const flushList = () => {
+      if (listEl) { root.appendChild(listEl); listEl = null; listTag = ''; }
+    };
+    lines.forEach((rawLine) => {
+      const line = rawLine.replace(/\s+$/, '');
+      if (!line.trim()) {
+        flushList();
+        return;
+      }
+      const hm = /^(#{1,4})\s+(.+)$/.exec(line);
+      if (hm) {
+        flushList();
+        const lvl = Math.min(4, hm[1].length) + 1; // h2..h5
+        const h = make(`h${lvl}`, 'md-heading');
+        appendInlineMarkdown(h, hm[2]);
+        root.appendChild(h);
+        return;
+      }
+      const ulm = /^\s*[-*•]\s+(.+)$/.exec(line);
+      if (ulm) {
+        if (listTag !== 'ul') {
+          flushList();
+          listTag = 'ul';
+          listEl = make('ul', 'md-list');
+        }
+        const li = document.createElement('li');
+        appendInlineMarkdown(li, ulm[1]);
+        listEl.appendChild(li);
+        return;
+      }
+      const olm = /^\s*\d+\.\s+(.+)$/.exec(line);
+      if (olm) {
+        if (listTag !== 'ol') {
+          flushList();
+          listTag = 'ol';
+          listEl = make('ol', 'md-list');
+        }
+        const li = document.createElement('li');
+        appendInlineMarkdown(li, olm[1]);
+        listEl.appendChild(li);
+        return;
+      }
+      flushList();
+      const p = make('p', 'md-para');
+      appendInlineMarkdown(p, line);
+      root.appendChild(p);
+    });
+    flushList();
+  }
+
+  function renderMarkdown(container, mdText) {
+    clearEl(container);
+    const wrap = make('div', 'md-prose');
+    const raw = String(mdText || '').replace(/\r\n/g, '\n');
+    if (!raw.trim()) {
+      container.appendChild(wrap);
+      return wrap;
+    }
+    const parts = raw.split(/```([^\n]*)\n([\s\S]*?)```/g);
+    for (let i = 0; i < parts.length; i += 3) {
+      if (parts[i]) appendMarkdownLines(wrap, parts[i]);
+      if (i + 2 < parts.length) {
+        const pre = make('pre', 'pre-block md-code-block');
+        const code = make('code', '', parts[i + 2].replace(/\n$/, ''));
+        if (parts[i + 1] && parts[i + 1].trim()) code.dataset.lang = parts[i + 1].trim();
+        pre.appendChild(code);
+        wrap.appendChild(pre);
+      }
+    }
+    container.appendChild(wrap);
+    return wrap;
+  }
+
+  return { make, clearEl, statusIcon, trashIcon, makeStatusChip, statusKind, shortModelName, renderDiff, renderVerdict, renderMarkdown };
 })();

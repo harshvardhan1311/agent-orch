@@ -227,6 +227,41 @@
                 <button id="opt-mode-always" class="seg-btn seg-xs" type="button" data-opt-mode="always" aria-pressed="false">Always</button>
               </div>
             </div>
+            <div class="settings-opt-row">
+              <label class="settings-opt-lbl" for="set-timeout-fast">Fast timeout</label>
+              <select id="set-timeout-fast" class="select-ctrl select-xs" aria-label="Fast tier timeout">
+                <option value="120">2m (120s)</option>
+                <option value="240" selected>4m (240s)</option>
+                <option value="360">6m (360s)</option>
+                <option value="600">10m (600s)</option>
+              </select>
+            </div>
+            <div class="settings-opt-row">
+              <label class="settings-opt-lbl" for="set-timeout-reasoning">Reasoning timeout</label>
+              <select id="set-timeout-reasoning" class="select-ctrl select-xs" aria-label="Reasoning tier timeout">
+                <option value="300">5m (300s)</option>
+                <option value="600">10m (600s)</option>
+                <option value="900" selected>15m (900s)</option>
+                <option value="1800">30m (1800s)</option>
+              </select>
+            </div>
+            <div class="settings-opt-row">
+              <label class="settings-opt-lbl" for="set-timeout-idle">Idle timeout</label>
+              <select id="set-timeout-idle" class="select-ctrl select-xs" aria-label="Worker idle timeout">
+                <option value="60">1m (60s)</option>
+                <option value="120" selected>2m (120s)</option>
+                <option value="180">3m (180s)</option>
+                <option value="0">Off</option>
+              </select>
+            </div>
+            <div class="settings-opt-row">
+              <label class="settings-opt-lbl" for="set-resume-partial">Partial work</label>
+              <select id="set-resume-partial" class="select-ctrl select-xs" aria-label="Partial work resume policy">
+                <option value="ask" selected>Ask</option>
+                <option value="auto">Auto-apply</option>
+                <option value="never">Never</option>
+              </select>
+            </div>
           </div>
         </div>
       </div>

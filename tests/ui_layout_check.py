@@ -215,6 +215,21 @@ CHECK_JS = r"""(() => {
     if (!document.querySelector('#brain-plan-card .plan-summary-row')) errs.push('Demo final expected collapsed approved plan summary');
   }
 
+  if (location.search.includes('demo=reliability')) {
+    if (document.getElementById('run-state-text')?.textContent !== 'Needs attention') errs.push(`Demo reliability expected Needs attention run chip, got "${document.getElementById('run-state-text')?.textContent}"`);
+    if (!document.querySelector('.step-item.is-issues')) errs.push('Demo reliability missing amber Finished with issues stepper item');
+    if (!document.querySelector('.plan-fallback-warn')) errs.push('Demo reliability missing planner fallback warning');
+    const failBars = document.querySelectorAll('.agent-fail-bar');
+    if (failBars.length < 2) errs.push(`Demo reliability expected >=2 agent failure bars, got ${failBars.length}`);
+    const pageTxt = document.body.textContent || '';
+    if (!pageTxt.includes('Retrying in')) errs.push('Demo reliability missing Retrying in countdown');
+    if (!pageTxt.includes('Switch model now')) errs.push('Demo reliability missing Switch model now button');
+    if (!pageTxt.includes('Retry from partial work')) errs.push('Demo reliability missing Retry from partial work button');
+    if (!document.querySelector('.attempt-history-det')) errs.push('Demo reliability missing attempt history chip');
+    if (!document.querySelector('.final-outcome-card')) errs.push('Demo reliability missing Final outcome summary card');
+    if (!document.querySelector('.md-prose')) errs.push('Demo reliability missing rendered markdown prose');
+  }
+
   if (location.search.includes('demo=optimizer_questions')) {
     const card = document.getElementById('brain-optimizer-card');
     if (!card) errs.push('Demo optimizer_questions missing #brain-optimizer-card');
@@ -380,6 +395,7 @@ def run_checks(base_url: str | None = None, out_dir: Path | None = None) -> list
             ("demo_final_race", "/?demo=final_race"),
             ("demo_optimizer", "/?demo=optimizer"),
             ("demo_optimizer_questions", "/?demo=optimizer_questions"),
+            ("demo_reliability", "/?demo=reliability"),
         ]
         for mode, query in modes:
             for w, h in VIEWPORTS:
@@ -425,7 +441,7 @@ def run_checks(base_url: str | None = None, out_dir: Path | None = None) -> list
                 print(f"OK [{mode} {w}x{h}] threadH={val['threadH']:.1f}px brainH={(val.get('brainH') or 0):.1f}px bodyScroll={val['bodyScroll']}px")
 
                 # Below 1100px: also verify opening Brain slide-over drawer cleanly (Ctrl+B / click)
-                if w < 1100 and mode in ("demo", "demo_optimizer", "demo_optimizer_questions"):
+                if w < 1100 and mode in ("demo", "demo_optimizer", "demo_optimizer_questions", "demo_reliability"):
                     cdp.send("Runtime.evaluate", {"expression": "document.getElementById('brain-drawer-btn').click()", "returnByValue": True})
                     time.sleep(0.3)
                     dres = cdp.send(

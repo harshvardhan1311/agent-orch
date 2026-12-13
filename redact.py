@@ -31,21 +31,38 @@ _ASSIGN_RE = re.compile(
 )
 
 
+_CFG_CACHE: tuple[int, int, tuple[str, ...]] = (-1, -1, ())
+
+
+def _passthrough_env_names() -> tuple[str, ...]:
+    global _CFG_CACHE
+    cfg_path = Path(__file__).resolve().parent / "config.yaml"
+    try:
+        st = cfg_path.stat()
+        mtime, size = st.st_mtime_ns, st.st_size
+    except OSError:
+        return ()
+    if _CFG_CACHE[0] == mtime and _CFG_CACHE[1] == size:
+        return _CFG_CACHE[2]
+    names: list[str] = []
+    try:
+        cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        names = [str(name) for name in (cfg.get("env_passthrough") or []) if name]
+    except Exception:
+        names = []
+    _CFG_CACHE = (mtime, size, tuple(names))
+    return _CFG_CACHE[2]
+
+
 def _passthrough_env_values() -> list[str]:
     vals: list[str] = []
     csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
     if len(csrf) > 4:
         vals.append(csrf)
-    cfg_path = Path(__file__).resolve().parent / "config.yaml"
-    try:
-        if cfg_path.is_file():
-            cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
-            for name in cfg.get("env_passthrough") or []:
-                v = os.environ.get(str(name), "").strip()
-                if len(v) > 4:
-                    vals.append(v)
-    except Exception:
-        pass
+    for name in _passthrough_env_names():
+        v = os.environ.get(name, "").strip()
+        if len(v) > 4:
+            vals.append(v)
     return vals
 
 
@@ -64,30 +81,48 @@ def _scrub_assign(match: re.Match) -> str:
     return f"{key}{sep}[REDACTED]"
 
 
+def _mask_with_secrets(text: str | None, secrets: list[str]) -> str:
+    if not text:
+        return ""
+    s = str(text)
+    if "-----BEGIN" in s:
+        s = _PEM_BLOCK_RE.sub("[REDACTED PRIVATE KEY]", s)
+        s = _PEM_HEAD_RE.sub("[REDACTED PRIVATE KEY]", s)
+    s = _TOKEN_RE.sub("[REDACTED]", s)
+    if "=" in s or ":" in s:
+        s = _ASSIGN_RE.sub(_scrub_assign, s)
+    for sec in secrets:
+        if sec in s:
+            s = s.replace(sec, "[REDACTED]")
+    return s
+
+
+def _all_secrets(extra_secrets: list[str] | None = None) -> list[str]:
+    secrets = _passthrough_env_values()
+    if extra_secrets:
+        secrets.extend(str(s) for s in extra_secrets if s and len(str(s)) > 4)
+    return secrets
+
+
 def redact_secrets(text: str | None, extra_secrets: list[str] | None = None) -> str:
     """Mask known API keys, cloud keys, private key blocks, secret assignments, and CSRF tokens."""
     if not text:
         return ""
-    masked = _PEM_BLOCK_RE.sub("[REDACTED PRIVATE KEY]", str(text))
-    masked = _PEM_HEAD_RE.sub("[REDACTED PRIVATE KEY]", masked)
-    masked = _TOKEN_RE.sub("[REDACTED]", masked)
-    masked = _ASSIGN_RE.sub(_scrub_assign, masked)
-    secrets = _passthrough_env_values()
-    if extra_secrets:
-        secrets.extend(str(s) for s in extra_secrets if s and len(str(s)) > 4)
-    for sec in secrets:
-        masked = masked.replace(sec, "[REDACTED]")
-    return masked
+    return _mask_with_secrets(text, _all_secrets(extra_secrets))
+
+
+def _redact_obj_fast(value: Any, secrets: list[str]) -> Any:
+    if isinstance(value, str):
+        return _mask_with_secrets(value, secrets)
+    if isinstance(value, list):
+        return [_redact_obj_fast(item, secrets) for item in value]
+    if isinstance(value, tuple):
+        return [_redact_obj_fast(item, secrets) for item in value]
+    if isinstance(value, dict):
+        return {k: _redact_obj_fast(v, secrets) for k, v in value.items()}
+    return value
 
 
 def redact_obj(value: Any, extra_secrets: list[str] | None = None) -> Any:
     """Recursively redact every string leaf inside a JSON-compatible object."""
-    if isinstance(value, str):
-        return redact_secrets(value, extra_secrets=extra_secrets)
-    if isinstance(value, list):
-        return [redact_obj(item, extra_secrets=extra_secrets) for item in value]
-    if isinstance(value, tuple):
-        return [redact_obj(item, extra_secrets=extra_secrets) for item in value]
-    if isinstance(value, dict):
-        return {k: redact_obj(v, extra_secrets=extra_secrets) for k, v in value.items()}
-    return value
+    return _redact_obj_fast(value, _all_secrets(extra_secrets))

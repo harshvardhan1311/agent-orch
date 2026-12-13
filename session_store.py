@@ -243,6 +243,7 @@ class SessionStore:
             "project_name": self.cwd.name or str(self.cwd),
             "cwd": str(self.cwd),
             "is_git_repo": fs_utils.validate_directory(str(self.cwd)).get("is_git_repo", False),
+            "state_seq": 0,
             "run_state": "Idle",
             "run_started_at": None,
             "controller_tab_id": "",
@@ -361,6 +362,7 @@ class SessionStore:
     def _persist(self) -> None:
         if self._closed or not self.cwd.is_dir():
             return
+        self._state["state_seq"] = int(self._state.get("state_seq") or 0) + 1
         fp = self._state_file()
         fp.parent.mkdir(parents=True, exist_ok=True)
         tmp = fp.with_suffix(f".{uuid.uuid4().hex[:6]}.tmp")
@@ -381,8 +383,11 @@ class SessionStore:
         self._state_cv.notify_all()
 
     def _emit(self, event: str, payload: dict) -> None:
-        raw = json.dumps(redact.redact_obj(payload))
+        safe_payload = redact.redact_obj(payload)
         with self._lock:
+            if isinstance(safe_payload, dict) and "state_seq" not in safe_payload:
+                safe_payload = dict(safe_payload, state_seq=int(self._state.get("state_seq") or 0))
+            raw = json.dumps(safe_payload)
             dead = []
             for loop, q in list(self._listeners):
                 try:
@@ -432,8 +437,8 @@ class SessionStore:
                 return self._antigravity, link
             return self._standalone, link
 
-    def get_demo_state(self, mode: str = "split", final: bool = False, optimizer_demo: str = "") -> dict:
-        """Return deterministic rich demo state for ?demo=1|race|final|final_race|optimizer|optimizer_questions."""
+    def get_demo_state(self, mode: str = "split", final: bool = False, optimizer_demo: str = "", reliability_demo: bool = False) -> dict:
+        """Return deterministic rich demo state for ?demo=1|race|final|final_race|optimizer|optimizer_questions|reliability."""
         long_model = "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning-super-long-enterprise-preview-v2.5"
         long_path = "src/services/authentication/providers/very_long_nested_directory_name/oauth2_pkce_token_refresh_handler_implementation.py"
         long_logs = [f"[{i:02d}:12] [opencode] Step {i}: inspecting workspace and validating {long_path}" for i in range(1, 56)]
@@ -711,6 +716,87 @@ class SessionStore:
             demo_undo = None
             att_pane = "brain"
 
+        if reliability_demo:
+            mode = "split"
+            stage = "Final"
+            run_state = "Needs attention"
+            review_status = "Finished with issues"
+            plan_obj = {
+                "approved": True,
+                "is_fallback": True,
+                "fallback_reason": "Planner model rate-limited (HTTP 429); generated scoped fallback plan.",
+                "omitted_tests_reason": "",
+                "rows": rows[:2],
+            }
+            agents[0].update({
+                "status": "retrying",
+                "failure_kind": "rate_limit",
+                "model": "Auto",
+                "model_used": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+                "attempt": 2,
+                "timeout_limit": 240,
+                "retry_wait_until": time.time() + 41,
+                "retry_next_model": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+                "verify_exit_code": None,
+                "verify_error": "free-tier gemini limit 15 req/min; retry in 41s",
+                "attempt_history": [
+                    {"attempt": 1, "task_id": "d1a", "model": "google/gemini-3.5-flash-lite", "status": "fail", "failure_kind": "rate_limit", "reason": "HTTP 429 limit 15 req/min", "partial_files": []},
+                ],
+                "logs": ["[00:01] Calling google/gemini-3.5-flash-lite", "[00:39] HTTP 429 free-tier limit 15 req/min; retry in 41s", "[00:39] Auto-retry switching -> nvidia/nvidia/nemotron-3.5-lightning-30b-a3b"],
+                "log_count": 3,
+            })
+            agents[1].update({
+                "status": "timeout",
+                "failure_kind": "timeout",
+                "model_used": "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+                "attempt": 2,
+                "timeout_limit": 180,
+                "verify_exit_code": None,
+                "verify_error": "Timed out after 180s while still active",
+                "partial_work": {"count": 2, "files": ["src/api/routes.py", "src/auth.py"], "deleted": [], "diff_preview": "+def refresh(): pass", "run_id": "demo_rel"},
+                "attempt_history": [
+                    {"attempt": 1, "task_id": "d2a", "model": "google/gemini-3-flash-preview", "status": "timeout", "failure_kind": "timeout", "reason": "Timed out at 120s", "partial_files": ["src/api/routes.py"]},
+                    {"attempt": 2, "task_id": "d2b", "model": "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", "status": "timeout", "failure_kind": "timeout", "reason": "Timed out after 180s while still active", "partial_files": ["src/api/routes.py", "src/auth.py"]},
+                ],
+                "suggestions": ["Split this task", "Raise timeout limit (180s)", "Switch to stronger model"],
+                "logs": ["[00:01] Resuming attempt 2 (timeout 180s)", "[02:59] Editing src/auth.py...", "[03:00] Timed out after 180s while still active"],
+                "log_count": 3,
+            })
+            agents[2].update({
+                "status": "fail",
+                "failure_kind": "verify_failed",
+                "attempt": 1,
+                "verify_exit_code": 1,
+                "verify_error": "AssertionError: Expected 200 OK on /login",
+                "attempt_history": [
+                    {"attempt": 1, "task_id": "d3a", "model": "nvidia/z-ai/glm-5.3-flash", "status": "fail", "failure_kind": "verify_failed", "reason": "AssertionError on /login", "partial_files": []},
+                ],
+            })
+            comp = comp_engine._build_split_result(agents, [], [], "", ["[Integration] Skipped due to agent failures"], False, None)
+            comp_report = comp_engine.build_comp_report(comp, agents, goal_prompt)
+            final_txt = (
+                "### Final Output (Finished with issues)\n\n"
+                "**Infrastructure & verification summary**\n\n"
+                "- **Agent 1** hit provider `rate_limit`; scheduled switch to `nemotron-3.5-lightning`.\n"
+                "- **Agent 2** hit `timeout` at `180s` while still active (`2` partial files saved).\n"
+                "- **Agent 3** failed test assertions in `tests/test_auth_flow.py`.\n\n"
+                "```python\n# Suggested next step: retry partial work or split subtask\n```\n\n"
+                "[View run log](/api/agent/agent-2/log)\n\n"
+                "RETRY_AGENT: agent-2 | Raise timeout or retry partial work | tier=reasoning"
+            )
+            msgs = [
+                {"id": "mr1", "sender": "user", "text": goal_prompt, "kind": "text", "ts": "12:10:01"},
+                {"id": "mr2", "sender": "brain", "text": "Proposed fallback plan after planner 429.", "kind": "text", "engine": f"local fallback", "ts": "12:10:03"},
+                {"id": "mr_cr1", "sender": "brain", "text": "Attempt 1 summary", "kind": "comp_report", "attempt_group": 1, "comp_report": comp_report, "ts": "12:11:10"},
+                {"id": "mr_rv1", "sender": "brain", "text": "Attempt 1 saw **rate limit** on Agent 1; switching models cleanly.", "kind": "review", "attempt_group": 1, "engine": f"Brain (model {long_model})", "ts": "12:11:15"},
+                {"id": "mr_cr2", "sender": "brain", "text": comp["summary"], "kind": "comp_report", "attempt_group": 2, "comp_report": comp_report, "ts": "12:13:02"},
+                {"id": "mr_rv2", "sender": "brain", "text": final_txt, "kind": "review", "attempt_group": 2, "engine": f"Brain (model {long_model})", "ts": "12:13:06"},
+            ]
+            out_tab = "final"
+            banner_err = {"agent_id": "agent-2", "agent_name": "Agent 2", "reason": "Timed out after 180s while still active", "tier": "reasoning"}
+            demo_undo = None
+            att_pane = "output"
+
         return {
             "run_id": "demo0001",
             "project_name": self.cwd.name,
@@ -718,13 +804,18 @@ class SessionStore:
             "is_git_repo": True,
             "run_state": run_state,
             "run_started_at": time.time() - 42,
-            "limits": {"max_total_run_sec": 1800, "max_parallel_agents": 3, "max_retries": 2, "max_context_tokens": 12000},
+            "limits": {"max_total_run_sec": 1800, "max_parallel_agents": 3, "max_retries": 2, "max_attempts_per_agent": 3, "max_context_tokens": 12000},
             "comp_mode": mode,
             "auto_approve": False,
             "auto_retry": False,
             "max_retries": 2,
             "optimizer_mode": "auto",
             "optimizer_model": "auto",
+            "timeout_defaults": failover.resolve_timeouts(),
+            "resume_partial": "ask",
+            "approved_paid_providers": [],
+            "retry_config": failover.get_retry_config(),
+            "cooldowns": {"google/gemini-3.5-flash-lite": {"remaining_sec": 41, "kind": "rate_limit"}} if reliability_demo else {},
             "brain": {
                 "adapter_pref": "auto",
                 "model": long_model,
@@ -1543,12 +1634,13 @@ class SessionStore:
             self._state["run_state"] = "Planning"
             self._persist()
         self._emit_run_state()
+        resp = self.get_state()
         threading.Thread(
             target=self._run_planner_worker,
             args=(prompt, run_id_guard, adapter, comp_mode, agents_snap, brain_model, ctx_snap, opt_hints),
             daemon=True,
         ).start()
-        return self.get_state()
+        return resp
 
     def submit_task(
         self,
@@ -1694,8 +1786,9 @@ class SessionStore:
             planner_input = optimizer.build_planner_prompt(opt_res)
             self._run_planner_worker(planner_input, run_id_guard, adapter, comp_mode, agents_snap, brain_model, ctx_snap, opt_hints=opt_res.get("hints"))
 
+        resp = self.get_state()
         threading.Thread(target=_clarify_and_plan, daemon=True).start()
-        return self.get_state()
+        return resp
 
     def answer_optimizer_questions(
         self,
@@ -1757,12 +1850,13 @@ class SessionStore:
         self._add_message("user", f"Clarifications:\n{clar_txt}")
         self._emit("optimizer.done", {"optimizer": opt_snap})
         self._emit_run_state()
+        resp = self.get_state()
         threading.Thread(
             target=self._run_planner_worker,
             args=(planner_input, run_id_guard, adapter, comp_mode, agents_snap, brain_model, ctx_snap, opt_hints),
             daemon=True,
         ).start()
-        return self.get_state()
+        return resp
 
     def replan_from_optimizer(
         self,
@@ -1827,12 +1921,13 @@ class SessionStore:
 
         self._emit("optimizer.done", {"optimizer": opt_snap, "run_id": run_id_guard, "original_prompt": orig, "active_prompt": planner_input or orig})
         self._emit_run_state()
+        resp = self.get_state()
         threading.Thread(
             target=self._run_planner_worker,
             args=(planner_input, run_id_guard, adapter, comp_mode, agents_snap, brain_model, ctx_snap, opt_hints),
             daemon=True,
         ).start()
-        return self.get_state()
+        return resp
 
     def approve_plan(
         self,
@@ -1987,8 +2082,9 @@ class SessionStore:
             self._emit("agent.update", {"agent": ag})
         self._emit_run_state()
 
+        resp = self.get_state()
         threading.Thread(target=self._execute_agents, args=(target_ids, False), daemon=True).start()
-        return self.get_state()
+        return resp
 
     def _run_one_agent(
         self,
@@ -2791,8 +2887,9 @@ class SessionStore:
         with self._lock:
             if not self._state.get("comp_report"):
                 raise ValueError("No comp_report available to resend")
+        resp = self.get_state()
         threading.Thread(target=self._run_brain_review_sequence, daemon=True).start()
-        return self.get_state()
+        return resp
 
     def resolve_conflict(self, path_str: str, choice: str, manual_content: str | None = None) -> dict:
         with self._lock:
@@ -2959,12 +3056,13 @@ class SessionStore:
 
         self._emit("agent.update", {"agent": ag_snap})
         self._emit_run_state()
+        resp = self.get_state()
         threading.Thread(
             target=self._execute_agents,
             args=([agent_id], True, t_ovr, model_override, use_partial),
             daemon=True,
         ).start()
-        return self.get_state()
+        return resp
 
     def stop(self, agent_id: str | None = None) -> dict:
         sandboxes_to_clean: list[sandbox.Sandbox] = []

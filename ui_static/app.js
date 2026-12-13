@@ -10,7 +10,7 @@
   const STEPS = ['Clarify', 'Plan', 'Dispatch', 'Review', 'Final'];
   const DEMO_PARAM = new URLSearchParams(window.location.search).get('demo') || '';
   const DEMO_MODE_PARAM = new URLSearchParams(window.location.search).get('mode') || '';
-  const IS_DEMO = ['1', 'split', 'race', 'final', 'final_split', 'final_race', 'optimizer', 'optimizer_questions'].includes(DEMO_PARAM);
+  const IS_DEMO = ['1', 'split', 'race', 'final', 'final_split', 'final_race', 'optimizer', 'optimizer_questions', 'reliability'].includes(DEMO_PARAM);
 
   const app = {
     state: null,
@@ -18,6 +18,7 @@
     maximizedAgentId: null,
     swappedIntoA3: null,
     expandedSubtasks: {},
+    addingTaskFor: {},
     userPausedScroll: {},
     unreadBrainCount: 0,
     drawerOpen: false,
@@ -44,6 +45,23 @@
 
   function lsSet(key, val) {
     try { window.localStorage.setItem(key, val); } catch (_) {}
+  }
+
+  function adoptPostState(nextState) {
+    if (!nextState) return;
+    const cur = app.state;
+    if (cur && cur.cwd === nextState.cwd && cur.run_id === nextState.run_id) {
+      const curSeq = Number(cur.state_seq || 0);
+      const nextSeq = Number(nextState.state_seq || 0);
+      if (nextSeq > 0 && curSeq > nextSeq) return;
+    }
+    app.state = nextState;
+  }
+
+  function noteSseSeq(d) {
+    if (app.state && d && typeof d.state_seq === 'number' && d.state_seq > Number(app.state.state_seq || 0)) {
+      app.state.state_seq = d.state_seq;
+    }
   }
 
   function getTabId() {
@@ -1002,7 +1020,7 @@
           if (!txt) { showError('Edited prompt cannot be empty'); return; }
           try {
             app.optimizerEditing = false;
-            app.state = await postJson('/api/optimizer/replan', { prompt: txt }, saveBtn);
+            adoptPostState(await postJson('/api/optimizer/replan', { prompt: txt }, saveBtn));
             renderAll();
             toast('Re-planning from edited prompt...');
           } catch (err) { showError(err.message); }
@@ -1026,7 +1044,7 @@
         useOrigBtn.title = 'Re-run Brain planner with the raw unmodified prompt';
         useOrigBtn.addEventListener('click', async () => {
           try {
-            app.state = await postJson('/api/optimizer/replan', { use_original: true }, useOrigBtn);
+            adoptPostState(await postJson('/api/optimizer/replan', { use_original: true }, useOrigBtn));
             renderAll();
             toast('Re-planning from original prompt...');
           } catch (err) { showError(err.message); }
@@ -1073,13 +1091,24 @@
 
     const opt = b.optimizer || {};
     const isOptimizing = opt.status === 'running' || b.review_status === 'Optimizing...';
+    const hasAgentFail = (st.agents || []).some((a) => ['fail', 'error', 'timeout', 'blocked'].includes(a.status));
+    const hasConflict = Boolean((st.comp_result?.conflicts || []).some((c) => !c.resolution)) || st.comp_result?.overall === 'NEEDS ATTENTION';
+    const revErr = String(b.review_error || '').trim();
+    const hasIssues = Boolean(hasAgentFail || hasConflict || revErr || st.run_state === 'Error' || st.run_state === 'Needs attention' || (st.comp_result && st.comp_result.overall !== 'PASS'));
     const activeIdx = Math.max(0, STEPS.indexOf(b.stage || 'Clarify'));
     qa('#brain-stepper .step-item').forEach((li, idx) => {
-      li.classList.toggle('is-done', idx < activeIdx || (st.run_state === 'Done' && idx <= activeIdx));
-      li.classList.toggle('is-active', idx === activeIdx && st.run_state !== 'Done');
+      const finishedFinal = activeIdx === 4;
+      const doneClean = idx < activeIdx || (finishedFinal && !hasIssues && st.run_state === 'Done' && idx <= activeIdx);
+      const issuesFinal = finishedFinal && hasIssues && idx === 4;
+      li.classList.toggle('is-done', doneClean);
+      li.classList.toggle('is-issues', issuesFinal);
+      li.classList.toggle('is-active', idx === activeIdx && !doneClean && !issuesFinal);
       if (idx === 0) {
         li.textContent = (isOptimizing && activeIdx === 0) ? 'Optimizing...' : 'Clarify';
         li.title = (isOptimizing && activeIdx === 0) ? 'Clarify — Optimizing prompt...' : 'Clarify';
+      } else if (idx === 4) {
+        li.textContent = issuesFinal ? 'Finished with issues' : 'Final';
+        li.title = issuesFinal ? 'Finished with issues — review Outcome card and agent actions' : 'Final';
       }
     });
 
@@ -1119,6 +1148,26 @@
       btn.setAttribute('aria-pressed', on ? 'true' : 'false');
       btn.disabled = lockedOther;
     });
+    const td = st.timeout_defaults || {};
+    const syncSelVal = (selEl, val, fallback) => {
+      if (!selEl) return;
+      const vStr = String(val !== undefined && val !== null ? val : fallback);
+      if (!Array.from(selEl.options).some((o) => o.value === vStr)) {
+        const extra = C.make('option', '', `${vStr}s`);
+        extra.value = vStr;
+        selEl.appendChild(extra);
+      }
+      selEl.value = vStr;
+      selEl.disabled = lockedOther;
+    };
+    syncSelVal($('set-timeout-fast'), td.fast, 240);
+    syncSelVal($('set-timeout-reasoning'), td.reasoning, 900);
+    syncSelVal($('set-timeout-idle'), td.idle_timeout_sec, 120);
+    const rpSel = $('set-resume-partial');
+    if (rpSel) {
+      rpSel.value = String(st.resume_partial || 'ask');
+      rpSel.disabled = lockedOther;
+    }
 
     const tabBanner = $('second-tab-banner');
     if (tabBanner) tabBanner.hidden = !lockedOther;
@@ -1137,6 +1186,47 @@
       }
     }
 
+    const buildMessageEl = (m) => {
+      if (m.kind === 'comp_report' && m.comp_report) {
+        const det = document.createElement('details');
+        det.className = 'comp-report-card';
+        const sum = document.createElement('summary');
+        const rep = m.comp_report;
+        sum.appendChild(C.make('span', '', `comp_report · ${String(rep.mode || 'split').toUpperCase()} (${rep.overall || 'FAIL'})`));
+        sum.appendChild(C.make('span', 'fs-meta', m.ts || ''));
+        det.appendChild(sum);
+        const body = C.make('div', 'comp-report-body');
+        body.appendChild(C.make('div', '', rep.summary || ''));
+        (rep.candidates || []).forEach((c) => {
+          const fkNote = (!c.verify_passed && c.failure_kind) ? ` [${c.failure_kind}]` : '';
+          body.appendChild(C.make('div', 'mono', `• ${c.name}: ${c.verify_passed ? 'PASS' : 'FAIL'}${fkNote} (${c.lines})`));
+        });
+        if ((rep.risks || []).length) {
+          body.appendChild(C.make('div', '', `Risks: ${rep.risks.join('; ')}`));
+        }
+        det.appendChild(body);
+        return det;
+      }
+      const card = C.make('div', `msg msg-${m.sender || 'brain'}`);
+      const who = m.sender === 'user' ? 'You' : (m.sender === 'system' ? 'Notice' : 'Brain');
+      const metaRow = C.make('div', 'msg-meta');
+      metaRow.appendChild(C.make('span', '', `${who} · ${m.ts || ''}`));
+      if (m.engine) {
+        const eng = C.make('span', 'pill msg-engine', m.engine);
+        eng.title = `Engine: ${m.engine}`;
+        metaRow.appendChild(eng);
+      }
+      card.appendChild(metaRow);
+      if (m.sender === 'brain') {
+        const mdWrap = C.make('div', '');
+        C.renderMarkdown(mdWrap, redactText(m.text || ''));
+        card.appendChild(mdWrap);
+      } else {
+        card.appendChild(C.make('div', '', redactText(m.text || '')));
+      }
+      return card;
+    };
+
     const msgBox = $('brain-messages');
     if (msgBox) {
       const prevOptDet = $('brain-optimizer-card');
@@ -1144,45 +1234,35 @@
       C.clearEl(msgBox);
       const showOptCard = Boolean(opt && opt.status && opt.status !== 'idle');
       let optInserted = false;
-      if (!(b.messages || []).length && !showOptCard) {
+      const rawMsgs = b.messages || [];
+      if (!rawMsgs.length && !showOptCard) {
         const welcome = C.make('div', 'msg msg-brain');
         welcome.appendChild(C.make('div', 'msg-meta', 'Brain'));
         welcome.appendChild(C.make('div', '', 'Describe a coding goal below, attach context files (+ Add / @ / drop), and approve the plan.'));
         msgBox.appendChild(welcome);
       } else {
-        (b.messages || []).forEach((m) => {
-          if (m.kind === 'comp_report' && m.comp_report) {
-            const det = document.createElement('details');
-            det.className = 'comp-report-card';
-            const sum = document.createElement('summary');
-            const rep = m.comp_report;
-            sum.appendChild(C.make('span', '', `comp_report · ${String(rep.mode || 'split').toUpperCase()} (${rep.overall || 'FAIL'})`));
-            sum.appendChild(C.make('span', 'fs-meta', m.ts || ''));
-            det.appendChild(sum);
-            const body = C.make('div', 'comp-report-body');
-            body.appendChild(C.make('div', '', rep.summary || ''));
-            (rep.candidates || []).forEach((c) => {
-              body.appendChild(C.make('div', 'mono', `• ${c.name}: ${c.verify_passed ? 'PASS' : 'FAIL'} (${c.lines})`));
-            });
-            if ((rep.risks || []).length) {
-              body.appendChild(C.make('div', '', `Risks: ${rep.risks.join('; ')}`));
+        let maxGrp = 1;
+        rawMsgs.forEach((m) => {
+          const g = Number(m.attempt_group || 0);
+          if (g > maxGrp) maxGrp = g;
+        });
+        const oldGroups = {};
+        rawMsgs.forEach((m) => {
+          const g = Number(m.attempt_group || 0);
+          if (g > 0 && g < maxGrp && (m.kind === 'comp_report' || m.kind === 'review' || m.kind === 'info' || m.kind === 'banner')) {
+            if (!oldGroups[g]) {
+              const detG = document.createElement('details');
+              detG.className = 'attempt-group-det';
+              detG.appendChild(C.make('summary', '', `Attempt ${g} (earlier report & review)`));
+              const bodyG = C.make('div', 'attempt-group-body');
+              detG.appendChild(bodyG);
+              oldGroups[g] = bodyG;
+              msgBox.appendChild(detG);
             }
-            det.appendChild(body);
-            msgBox.appendChild(det);
+            oldGroups[g].appendChild(buildMessageEl(m));
             return;
           }
-          const card = C.make('div', `msg msg-${m.sender || 'brain'}`);
-          const who = m.sender === 'user' ? 'You' : (m.sender === 'system' ? 'Notice' : 'Brain');
-          const metaRow = C.make('div', 'msg-meta');
-          metaRow.appendChild(C.make('span', '', `${who} · ${m.ts || ''}`));
-          if (m.engine) {
-            const eng = C.make('span', 'pill msg-engine', m.engine);
-            eng.title = `Engine: ${m.engine}`;
-            metaRow.appendChild(eng);
-          }
-          card.appendChild(metaRow);
-          card.appendChild(C.make('div', '', m.text || ''));
-          msgBox.appendChild(card);
+          msgBox.appendChild(buildMessageEl(m));
           if (showOptCard && !optInserted && m.sender === 'user') {
             msgBox.appendChild(buildOptimizerCardEl(opt, b, st, lockedOther));
             optInserted = true;
@@ -1284,7 +1364,7 @@
             if (String(v || '').trim()) payloadAns[k] = v;
           });
           try {
-            app.state = await postJson('/api/optimizer/answer', { answers: payloadAns }, submitBtn);
+            adoptPostState(await postJson('/api/optimizer/answer', { answers: payloadAns }, submitBtn));
             app.optimizerAnswers = {};
             renderAll();
           } catch (err) { showError(err.message); }
@@ -1296,7 +1376,7 @@
         assumpBtn.title = assumpList.length ? `Assumptions: ${assumpList.join('; ')}` : 'Proceed using default assumptions';
         assumpBtn.addEventListener('click', async () => {
           try {
-            app.state = await postJson('/api/optimizer/answer', { proceed_with_assumptions: true }, assumpBtn);
+            adoptPostState(await postJson('/api/optimizer/answer', { proceed_with_assumptions: true }, assumpBtn));
             app.optimizerAnswers = {};
             renderAll();
           } catch (err) { showError(err.message); }
@@ -1327,6 +1407,30 @@
       planCard.hidden = !plan || !(plan.rows || []).length;
       if (plan && (plan.rows || []).length) {
         const isActiveRun = ['Clarifying', 'Planning', 'Running', 'Comparing'].includes(st.run_state);
+        if (plan.is_fallback) {
+          const fbBox = C.make('div', 'plan-fallback-warn');
+          const txtCol = C.make('div', '');
+          const fbReason = plan.fallback_reason || 'Brain planner unavailable; generated scoped fallback plan.';
+          const omitTxt = plan.omitted_tests_reason ? ` (${plan.omitted_tests_reason})` : '';
+          txtCol.appendChild(C.make('strong', '', 'Fallback plan: '));
+          txtCol.appendChild(document.createTextNode(`${redactText(fbReason)}${omitTxt}`));
+          fbBox.appendChild(txtCol);
+          if (!isActiveRun) {
+            const rpBtn = C.make('button', 'btn btn-xs btn-primary', 'Retry planning');
+            rpBtn.id = 'retry-planning-btn';
+            rpBtn.type = 'button';
+            rpBtn.disabled = lockedOther;
+            rpBtn.addEventListener('click', async () => {
+              try {
+                adoptPostState(await postJson('/api/plan/retry', {}, rpBtn));
+                renderAll();
+                toast('Retrying Brain planner...');
+              } catch (err) { showError(err.message); }
+            });
+            fbBox.appendChild(rpBtn);
+          }
+          planCard.appendChild(fbBox);
+        }
         if (plan.approved) {
           const hdr = C.make('div', 'plan-summary-head');
           hdr.appendChild(C.make('strong', '', 'Approved Plan'));
@@ -1477,11 +1581,23 @@
           if (hasUnassigned) appBtn.title = 'Assign all Unassigned sections before running';
           else if (hasUnapprovedVerify) appBtn.title = 'Approve custom verify command(s) first';
           appBtn.addEventListener('click', async () => {
-            try {
-              const nextState = await postJson('/api/plan/approve', { rows: editedRows, auto_approve: st.auto_approve }, appBtn);
-              app.state = nextState;
+            const doApprove = async (confirmPaid) => {
+              const nextState = await postJson('/api/plan/approve', { rows: editedRows, auto_approve: st.auto_approve, confirm_paid: Boolean(confirmPaid) }, appBtn);
+              adoptPostState(nextState);
               renderAll();
+            };
+            try {
+              await doApprove(false);
             } catch (err) {
+              if (err && err.status === 409 && err.data?.code === 'paid_provider') {
+                openConfirmModal(
+                  'Confirm Paid Provider Usage',
+                  `${err.message || 'Paid provider confirmation required.'} Proceed with paid model calls?`,
+                  'Confirm & run',
+                  () => doApprove(true).catch((e2) => showError(e2.message)),
+                );
+                return;
+              }
               showError(err.message, 'Review plan rows');
             }
           });
@@ -1565,6 +1681,151 @@
     container.appendChild(ghost);
   }
 
+  function nextHealthyAltModel(curModel) {
+    const st = app.state || {};
+    const mCat = st.models || {};
+    const fastP = mCat.presets?.fast || [];
+    const reasonP = mCat.presets?.reasoning || [];
+    const avail = mCat.available || [];
+    const pool = [...new Set([...fastP, ...reasonP, ...avail])];
+    const cooldowns = st.cooldowns || {};
+    const approvedPaid = new Set((st.approved_paid_providers || []).map((p) => String(p).toLowerCase()));
+    const paidProvs = new Set(['anthropic', 'openai']);
+    for (const m of pool) {
+      if (!m || m === 'Auto' || m === curModel) continue;
+      if (cooldowns[m]) continue;
+      const prov = m.includes('/') ? m.split('/')[0].toLowerCase() : '';
+      if (paidProvs.has(prov) && !approvedPaid.has(prov)) continue;
+      return m;
+    }
+    return '';
+  }
+
+  function formatAttemptSummary(agent, st) {
+    const hist = Array.isArray(agent.attempt_history) ? agent.attempt_history : [];
+    const maxA = Number(st?.limits?.max_attempts_per_agent || st?.retry_config?.max_attempts_per_agent || 3);
+    const curA = Math.max(Number(agent.attempt || 0), hist.length, 1);
+    const firstM = hist.length ? hist[0].model : (agent.model_used || agent.model || 'Auto');
+    const curM = agent.retry_next_model || agent.model_used || agent.model || firstM;
+    const arrow = (firstM && curM && firstM !== curM)
+      ? ` · ${C.shortModelName(firstM)} -> ${C.shortModelName(curM)}`
+      : (curM && curM !== 'Auto' ? ` · ${C.shortModelName(curM)}` : '');
+    return `Attempt ${curA}/${maxA}${arrow}`;
+  }
+
+  function buildAttemptHistoryEl(agent, st) {
+    const hist = Array.isArray(agent.attempt_history) ? agent.attempt_history : [];
+    if (!hist.length && (agent.attempt || 0) <= 1) return null;
+    const det = document.createElement('details');
+    det.className = 'attempt-history-det';
+    const sum = document.createElement('summary');
+    sum.appendChild(C.makeStatusChip(agent.status === 'pass' ? 'pass' : (agent.status === 'retrying' ? 'warn' : 'idle'), formatAttemptSummary(agent, st)));
+    const firstM = hist.length ? hist[0].model : '';
+    const curM = agent.retry_next_model || agent.model_used || '';
+    sum.title = (firstM && curM && firstM !== curM) ? `${firstM} -> ${curM}` : (curM || firstM || 'Attempt history');
+    det.appendChild(sum);
+    if (hist.length) {
+      const list = C.make('div', 'attempt-history-list');
+      hist.forEach((h) => {
+        const pf = (h.partial_files || []).length ? ` · partial ${h.partial_files.length}` : '';
+        const fk = h.failure_kind ? ` [${h.failure_kind}]` : '';
+        const line = C.make('div', 'attempt-history-row mono', `#${h.attempt} ${C.shortModelName(h.model)} · ${h.status}${fk}${pf}`);
+        line.title = redactText(`${h.model || ''}: ${h.reason || h.status}`);
+        list.appendChild(line);
+      });
+      det.appendChild(list);
+    }
+    return det;
+  }
+
+  function buildFailureBarEl(agent, st) {
+    const fk = String(agent.failure_kind || '');
+    const isRetrying = agent.status === 'retrying';
+    const isFailSt = ['fail', 'error', 'timeout', 'blocked'].includes(agent.status);
+    if (!isRetrying && !isFailSt) return null;
+    const bar = C.make('div', 'agent-fail-bar');
+    bar.setAttribute('data-fail-kind', fk || (isRetrying ? 'rate_limit' : 'other'));
+    const curModel = agent.model_used || agent.model || '';
+    const altModel = nextHealthyAltModel(curModel);
+    const partialCnt = Number(agent.partial_work?.count || 0);
+
+    let msgText = '';
+    if (isRetrying || fk === 'rate_limit') {
+      if (isRetrying && agent.retry_wait_until) {
+        const rem = Math.max(0, Math.ceil(Number(agent.retry_wait_until) - (Date.now() / 1000)));
+        msgText = `Rate limit · Retrying in ${rem}s`;
+      } else {
+        msgText = redactText(agent.verify_error || 'Rate limit exceeded — switch model to retry');
+      }
+    } else if (fk === 'timeout' || fk === 'idle_timeout') {
+      msgText = redactText(agent.verify_error || `Timed out after ${agent.timeout_limit || 180}s`);
+    } else {
+      msgText = redactText(agent.verify_error || agent.retry_feedback || 'Agent needs attention');
+    }
+    const msgEl = C.make('div', 'agent-fail-msg', msgText);
+    if (isRetrying && agent.retry_wait_until) {
+      msgEl.dataset.countdownFor = agent.id;
+    }
+    msgEl.title = msgText;
+    bar.appendChild(msgEl);
+
+    const acts = C.make('div', 'btn-row');
+    if (isRetrying || fk === 'rate_limit') {
+      const swBtn = C.make('button', 'btn btn-xs btn-primary', 'Switch model now');
+      swBtn.type = 'button';
+      swBtn.addEventListener('click', async () => {
+        const pick = altModel || curModel;
+        if (isRetrying) {
+          try {
+            const res = await postJson(`/api/agent/${encodeURIComponent(agent.id)}/model`, { model: pick, immediate: true }, swBtn);
+            if (res.agent) Object.assign(agent, res.agent);
+            toast(`Switching ${agent.name} to ${C.shortModelName(pick)} now`);
+            renderAgents();
+          } catch (err) { showError(err.message); }
+        } else {
+          retrySingleAgent(agent.id, 'Switched model after rate limit', swBtn, pick ? { model: pick } : undefined);
+        }
+      });
+      acts.appendChild(swBtn);
+    } else if (fk === 'timeout' || fk === 'idle_timeout') {
+      const r10Btn = C.make('button', 'btn btn-xs btn-primary', 'Retry (10 min)');
+      r10Btn.type = 'button';
+      r10Btn.addEventListener('click', () => retrySingleAgent(agent.id, agent.retry_feedback || '', r10Btn, { timeout_sec: 600 }));
+      acts.appendChild(r10Btn);
+
+      if (altModel) {
+        const altBtn = C.make('button', 'btn btn-xs', `Retry with ${C.shortModelName(altModel)}`);
+        altBtn.type = 'button';
+        altBtn.title = altModel;
+        altBtn.addEventListener('click', () => retrySingleAgent(agent.id, agent.retry_feedback || '', altBtn, { model: altModel }));
+        acts.appendChild(altBtn);
+      }
+
+      const spBtn = C.make('button', 'btn btn-xs', 'Split this task');
+      spBtn.type = 'button';
+      spBtn.title = 'Ask the Brain planner to break this subtask into smaller sections';
+      spBtn.addEventListener('click', () => {
+        const rawSub = String(agent.subtask || '').trim();
+        submitBrainPrompt(`Split this subtask into 2 smaller, independent sections:\n${rawSub}`, spBtn);
+      });
+      acts.appendChild(spBtn);
+
+      if (partialCnt > 0 && st.resume_partial !== 'never') {
+        const pBtn = C.make('button', 'btn btn-xs', `Retry from partial work (${partialCnt} file${partialCnt === 1 ? '' : 's'})`);
+        pBtn.type = 'button';
+        pBtn.addEventListener('click', () => retrySingleAgent(agent.id, agent.retry_feedback || '', pBtn, { resume_partial: true }));
+        acts.appendChild(pBtn);
+      }
+    } else {
+      const rBtn = C.make('button', 'btn btn-xs btn-primary', 'Retry with feedback');
+      rBtn.type = 'button';
+      rBtn.addEventListener('click', () => retrySingleAgent(agent.id, agent.retry_feedback || '', rBtn));
+      acts.appendChild(rBtn);
+    }
+    bar.appendChild(acts);
+    return bar;
+  }
+
   function renderAgentCard(container, agent, slotNum, extraAgentsBar) {
     if (!container) return;
     if (!agent) {
@@ -1577,8 +1838,10 @@
     const st = app.state || {};
     const agentsCount = (st.agents || []).length;
     const planApproved = Boolean(st.brain && st.brain.plan && st.brain.plan.approved);
-    const isRunning = agent.status === 'running';
+    const isRunning = agent.status === 'running' || agent.status === 'retrying';
     const isFailed = ['fail', 'error', 'timeout', 'blocked'].includes(agent.status);
+    const hasSubtask = Boolean((agent.subtask || '').trim());
+    const showIdleEmpty = !agent.assigned && agent.status === 'idle' && !hasSubtask && !app.addingTaskFor[agent.id];
     const isMax = app.maximizedAgentId === agent.id;
     container.classList.toggle('is-maximized', isMax);
     container.dataset.agentId = agent.id;
@@ -1628,10 +1891,14 @@
     left.appendChild(modSel);
 
     const right = C.make('div', 'pane-head-left');
-    const stKind = C.statusKind(agent.status);
+    const stKind = C.statusKind(agent.status === 'retrying' ? 'warn' : agent.status);
     right.appendChild(C.makeStatusChip(stKind, (agent.status || 'idle').toUpperCase()));
-    const elEl = C.make('span', 'elapsed', `${Number(agent.duration_sec || 0).toFixed(1)}s`);
+    const durVal = Number(agent.duration_sec || 0);
+    const limVal = Number(agent.timeout_limit || 0);
+    const elTxt = (isRunning && limVal > 0) ? `${Math.round(durVal)}s / ${limVal}s` : `${durVal.toFixed(1)}s`;
+    const elEl = C.make('span', 'elapsed', elTxt);
     elEl.dataset.elapsedFor = agent.id;
+    if (limVal > 0) elEl.title = `Elapsed / timeout limit (${limVal}s)`;
     right.appendChild(elEl);
 
     const rmBtn = C.make('button', 'icon-btn icon-btn-sm', '');
@@ -1704,17 +1971,24 @@
     scopeRow.appendChild(scopeAdd);
     body.appendChild(scopeRow);
 
-    if (!agent.assigned && agent.status === 'idle' && !(agent.subtask || '').trim()) {
+    if (showIdleEmpty) {
       const empty = C.make('div', 'agent-empty');
       empty.appendChild(C.make('strong', '', 'Waiting for a plan'));
-      empty.appendChild(C.make('span', '', 'Send a goal in the Brain pane on the right to assign work here.'));
+      empty.appendChild(C.make('span', '', 'Send a goal in the Brain pane or click Add task below.'));
       body.appendChild(empty);
     } else {
+      const attEl = buildAttemptHistoryEl(agent, st);
+      if (attEl) body.appendChild(attEl);
+
+      const failBarEl = buildFailureBarEl(agent, st);
+      if (failBarEl) body.appendChild(failBarEl);
+
       const subWrap = C.make('div', 'subtask-wrap');
       const expanded = Boolean(app.expandedSubtasks[agent.id]);
       const subText = agent.subtask || '';
       const subBox = C.make('div', 'editable-box agent-subtask');
       const subInner = C.make('div', 'agent-subtask-inner' + (expanded ? '' : ' is-clamped'), subText);
+      subInner.dataset.subtaskFor = agent.id;
       subInner.contentEditable = isRunning ? 'false' : 'true';
       subInner.setAttribute('role', 'textbox');
       subInner.setAttribute('aria-label', `${agent.name} subtask`);
@@ -1724,6 +1998,7 @@
           try {
             await postJson(`/api/agent/${encodeURIComponent(agent.id)}/subtask`, { subtask: nextTxt });
             agent.subtask = nextTxt;
+            if (!nextTxt) delete app.addingTaskFor[agent.id];
           } catch (err) {
             showError(err.message, 'Edit skipped');
           }
@@ -1746,8 +2021,16 @@
       const logWrap = C.make('div', 'log-wrap');
       const bar = C.make('div', 'log-toolbar');
       const lineTotal = agent.log_count || (agent.logs || []).length;
+      const metaLeft = C.make('div', 'pane-head-left');
       const metaSpan = C.make('span', '', `Log (${Math.min(2000, (agent.logs || []).length)}/${lineTotal} lines)`);
       metaSpan.dataset.logMetaFor = agent.id;
+      metaLeft.appendChild(metaSpan);
+      if (isRunning) {
+        const lastSec = agent.last_activity_ts ? Math.max(0, Math.round((Date.now() / 1000) - Number(agent.last_activity_ts))) : 0;
+        const lastOut = C.make('span', 'fs-meta', `· last output ${lastSec}s ago`);
+        lastOut.dataset.lastOutFor = agent.id;
+        metaLeft.appendChild(lastOut);
+      }
 
       const actionsWrap = C.make('div', 'log-toolbar-actions');
       const jumpBtn = C.make('button', 'btn btn-sm btn-primary', 'Jump to latest');
@@ -1760,7 +2043,7 @@
 
       actionsWrap.appendChild(jumpBtn);
       actionsWrap.appendChild(dl);
-      bar.appendChild(metaSpan);
+      bar.appendChild(metaLeft);
       bar.appendChild(actionsWrap);
       logWrap.appendChild(bar);
 
@@ -1788,8 +2071,11 @@
 
       const filesRow = C.make('div', 'agent-files');
       const vCode = agent.verify_exit_code;
-      const vText = vCode === null || vCode === undefined ? 'Verify: not run' : (vCode === 0 ? 'Verify: pass' : `Verify: fail (${vCode})`);
-      const vKind = vCode === null || vCode === undefined ? 'idle' : (vCode === 0 ? 'pass' : 'fail');
+      const skippedFail = (vCode === null || vCode === undefined || vCode === -1) && (isFailed || agent.status === 'retrying' || agent.status === 'stopped');
+      const vText = vCode === 0
+        ? 'Verify: pass'
+        : (skippedFail ? 'Verify: skipped (agent failed)' : (vCode !== null && vCode !== undefined ? `Verify: fail (${vCode})` : 'Verify: not run'));
+      const vKind = vCode === 0 ? 'pass' : (skippedFail ? 'warn' : (vCode !== null && vCode !== undefined ? 'fail' : 'idle'));
       filesRow.appendChild(C.makeStatusChip(vKind, vText));
 
       const oosSet = new Set(agent.out_of_scope_files || []);
@@ -1815,25 +2101,60 @@
     // Footer
     const foot = C.make('footer', 'pane-foot');
     const btns = C.make('div', 'btn-row');
-    const runBtn = C.make('button', 'btn btn-sm', 'Run');
-    runBtn.type = 'button';
-    runBtn.disabled = isRunning || !planApproved || !(agent.subtask || '').trim();
-    runBtn.addEventListener('click', () => retrySingleAgent(agent.id, '', runBtn));
+    if (showIdleEmpty) {
+      const addTaskBtn = C.make('button', 'btn btn-sm btn-primary add-task-btn', 'Add task');
+      addTaskBtn.type = 'button';
+      addTaskBtn.addEventListener('click', () => {
+        app.addingTaskFor[agent.id] = true;
+        renderAgents();
+        document.querySelector(`[data-subtask-for="${agent.id}"]`)?.focus();
+      });
+      btns.appendChild(addTaskBtn);
+    } else {
+      const runBtn = C.make('button', 'btn btn-sm', 'Run');
+      runBtn.type = 'button';
+      runBtn.disabled = isRunning || !planApproved || !(agent.subtask || '').trim();
+      runBtn.addEventListener('click', () => retrySingleAgent(agent.id, '', runBtn));
 
-    const stopBtn = C.make('button', 'btn btn-sm btn-danger', 'Stop');
-    stopBtn.type = 'button';
-    stopBtn.disabled = !isRunning;
-    stopBtn.addEventListener('click', () => postJson('/api/stop', { agent_id: agent.id }, stopBtn).catch((e) => showError(e.message, 'Try Stop all')));
+      const stopBtn = C.make('button', 'btn btn-sm btn-danger', 'Stop');
+      stopBtn.type = 'button';
+      stopBtn.disabled = !isRunning;
+      stopBtn.addEventListener('click', () => postJson('/api/stop', { agent_id: agent.id }, stopBtn).catch((e) => showError(e.message, 'Try Stop all')));
 
-    btns.appendChild(runBtn);
-    btns.appendChild(stopBtn);
+      btns.appendChild(runBtn);
+      btns.appendChild(stopBtn);
 
-    if (isFailed) {
-      const retryBtn = C.make('button', 'btn btn-sm', 'Retry');
-      retryBtn.type = 'button';
-      retryBtn.title = agent.retry_feedback ? `Prefilled: ${agent.retry_feedback}` : 'Retry this agent only';
-      retryBtn.addEventListener('click', () => retrySingleAgent(agent.id, agent.retry_feedback || '', retryBtn));
-      btns.appendChild(retryBtn);
+      if (isFailed) {
+        const retryBtn = C.make('button', 'btn btn-sm', 'Retry');
+        retryBtn.type = 'button';
+        retryBtn.title = agent.retry_feedback ? `Prefilled: ${agent.retry_feedback}` : 'Retry this agent only';
+        retryBtn.addEventListener('click', () => retrySingleAgent(agent.id, agent.retry_feedback || '', retryBtn));
+        btns.appendChild(retryBtn);
+      }
+
+      const toSel = C.make('select', 'select-ctrl select-xs');
+      toSel.setAttribute('aria-label', `${agent.name} timeout override`);
+      toSel.title = 'Per-agent timeout override';
+      [['default', 'Timeout: Def'], ['180', '3m'], ['360', '6m'], ['600', '10m'], ['900', '15m']].forEach(([val, lbl]) => {
+        const opt = C.make('option', '', lbl);
+        opt.value = val;
+        toSel.appendChild(opt);
+      });
+      const curOvr = agent.timeout_override ? String(agent.timeout_override) : 'default';
+      if (!['default', '180', '360', '600', '900'].includes(curOvr)) {
+        const cust = C.make('option', '', `${Math.round(Number(curOvr) / 60)}m`);
+        cust.value = curOvr;
+        toSel.appendChild(cust);
+      }
+      toSel.value = curOvr;
+      toSel.disabled = isRunning;
+      toSel.addEventListener('change', async () => {
+        try {
+          const res = await postJson(`/api/agent/${encodeURIComponent(agent.id)}/timeout`, { timeout_sec: toSel.value }, toSel);
+          if (res.agent) Object.assign(agent, res.agent);
+        } catch (err) { showError(err.message); }
+      });
+      btns.appendChild(toSel);
     }
 
     const maxBtn = C.make('button', 'btn btn-sm', isMax ? 'Restore' : 'Maximize');
@@ -1965,13 +2286,82 @@
     const pFinal = $('out-panel-final');
     if (pFinal) {
       C.clearEl(pFinal);
-      pFinal.appendChild(C.make('pre', 'pre-block', out.final_text || 'No output yet.'));
+      const items = comp ? (comp.mode === 'race' ? (comp.candidates || []) : (comp.rows || [])) : [];
+      if (comp && items.length) {
+        const failedItems = items.filter((r) => !r.verify_passed);
+        const unresolvedC = (comp.conflicts || []).filter((c) => !c.resolution);
+        const hasIssues = failedItems.length > 0 || unresolvedC.length > 0 || comp.overall !== 'PASS' || st.run_state === 'Error' || st.run_state === 'Needs attention';
+        const oCard = C.make('section', 'final-outcome-card' + (hasIssues ? ' has-issues' : ''));
+        oCard.setAttribute('aria-label', 'Run outcome summary');
+        const oHead = C.make('div', 'final-outcome-head');
+        const kindLabels = [...new Set(failedItems.map((r) => {
+          const fk = String(r.failure_kind || '').replace(/_/g, ' ');
+          return fk || 'error';
+        }))];
+        const stagedCnt = (out.apply_files || comp.staged_files || []).length;
+        const headline = failedItems.length
+          ? `${failedItems.length} of ${items.length} agent${items.length === 1 ? '' : 's'} failed${kindLabels.length ? `: ${kindLabels.join(', ')}` : ''}. ${stagedCnt ? 'Review issues before applying.' : 'Nothing to apply.'}`
+          : (unresolvedC.length
+            ? `${unresolvedC.length} unresolved merge conflict(s). Nothing ready to apply.`
+            : `All ${items.length} agent${items.length === 1 ? '' : 's'} passed. ${stagedCnt ? `${stagedCnt} file(s) ready to apply.` : (comp.summary || 'Complete.')}`);
+        oHead.appendChild(C.makeStatusChip(hasIssues ? 'warn' : 'pass', hasIssues ? 'Finished with issues' : 'PASS'));
+        oHead.appendChild(C.make('strong', '', headline));
+        oCard.appendChild(oHead);
+
+        const oRows = C.make('div', 'final-outcome-rows');
+        items.forEach((r) => {
+          const ag = (st.agents || []).find((a) => a.id === r.agent_id) || {};
+          const rowEl = C.make('div', 'final-outcome-row');
+          const fk = String(r.failure_kind || ag.failure_kind || '');
+          const mod = C.shortModelName(r.model_used || ag.model_used || 'Auto');
+          const statusLbl = r.verify_passed ? 'PASS' : (fk ? fk.replace(/_/g, ' ') : (r.status || 'fail'));
+          const info = C.make('span', 'final-outcome-info', `${r.name} (${mod}) · ${statusLbl} · +${r.lines_added || 0}/-${r.lines_deleted || 0}`);
+          info.title = r.retry_feedback || `${r.name}: ${statusLbl}`;
+          rowEl.appendChild(info);
+
+          const acts = C.make('div', 'btn-row');
+          if (!r.verify_passed) {
+            const pCnt = Number((r.partial_files || []).length || ag.partial_work?.count || 0);
+            if (pCnt > 0 && st.resume_partial !== 'never') {
+              const pBtn = C.make('button', 'btn btn-xs', `Retry partial (${pCnt})`);
+              pBtn.type = 'button';
+              pBtn.addEventListener('click', () => retrySingleAgent(r.agent_id, r.retry_feedback || '', pBtn, { resume_partial: true }));
+              acts.appendChild(pBtn);
+            }
+            const rBtn = C.make('button', 'btn btn-xs btn-primary', fk === 'timeout' ? 'Retry (10m)' : 'Retry');
+            rBtn.type = 'button';
+            rBtn.addEventListener('click', () => retrySingleAgent(r.agent_id, r.retry_feedback || '', rBtn, fk === 'timeout' ? { timeout_sec: 600 } : undefined));
+            acts.appendChild(rBtn);
+          } else {
+            const vBtn = C.make('button', 'btn btn-xs', 'Verdict');
+            vBtn.type = 'button';
+            vBtn.addEventListener('click', () => setOutputTab('verdict'));
+            acts.appendChild(vBtn);
+          }
+          rowEl.appendChild(acts);
+          oRows.appendChild(rowEl);
+        });
+        oCard.appendChild(oRows);
+        pFinal.appendChild(oCard);
+
+        const detNarrative = document.createElement('details');
+        detNarrative.className = 'final-brain-details';
+        detNarrative.appendChild(C.make('summary', '', 'Full Brain review reply'));
+        const mdBody = C.make('div', '');
+        C.renderMarkdown(mdBody, redactText(out.final_text || 'No output yet.'));
+        detNarrative.appendChild(mdBody);
+        pFinal.appendChild(detNarrative);
+      } else if (out.final_text) {
+        C.renderMarkdown(pFinal, redactText(out.final_text));
+      } else {
+        pFinal.appendChild(C.make('pre', 'pre-block', 'No output yet.'));
+      }
     }
 
     C.renderVerdict($('out-panel-verdict'), comp, {
       activePrompt: st.brain?.active_prompt || '',
       onOpenVerify: () => setOutputTab('verify'),
-      onRetryAgent: (aid, fb, btn) => retrySingleAgent(aid, fb, btn),
+      onRetryAgent: (aid, fb, btn, opts) => retrySingleAgent(aid, fb, btn, opts),
       onSelectWinner: async (aid, btn) => {
         try {
           app.state = await postJson('/api/comp/mode', { mode: 'race', select_winner: aid }, btn);
@@ -2035,21 +2425,7 @@
     try {
       const res = await postJson('/api/task', { prompt: text, auto_approve: app.state?.auto_approve }, btn);
       if (explicitPrompt === undefined && input) input.value = '';
-      if (app.state && app.state.run_id === res.run_id && app.state.brain?.optimizer && app.state.brain.optimizer.status !== 'skipped') {
-        const newerOpt = app.state.brain.optimizer;
-        const newerActive = app.state.brain.active_prompt;
-        const newerStage = app.state.brain.stage;
-        const newerStatus = app.state.brain.review_status;
-        const newerRunState = app.state.run_state;
-        app.state = res;
-        app.state.brain.optimizer = newerOpt;
-        if (newerActive) app.state.brain.active_prompt = newerActive;
-        if (newerStage) app.state.brain.stage = newerStage;
-        if (newerStatus) app.state.brain.review_status = newerStatus;
-        if (newerRunState) app.state.run_state = newerRunState;
-      } else {
-        app.state = res;
-      }
+      adoptPostState(res);
       renderAll();
     } catch (err) {
       showError(err.message, 'Edit prompt and resend');
@@ -2058,14 +2434,31 @@
     }
   }
 
-  async function retrySingleAgent(agentId, feedback, triggerBtn) {
+  async function retrySingleAgent(agentId, feedback, triggerBtn, extraOpts) {
     if (!agentId) return;
-    try {
-      const res = await postJson(`/api/agent/${encodeURIComponent(agentId)}/retry`, { feedback: feedback || '' }, triggerBtn);
-      app.state = res;
+    const payload = Object.assign({ feedback: feedback || '' }, extraOpts || {});
+    const execRetry = async () => {
+      const res = await postJson(`/api/agent/${encodeURIComponent(agentId)}/retry`, payload, triggerBtn);
+      adoptPostState(res);
       renderAll();
       toast(`Retrying ${agentId}...`);
+    };
+    try {
+      await execRetry();
     } catch (err) {
+      if (err && err.status === 409 && err.data?.code === 'paid_provider') {
+        const prov = (err.data.providers || [])[0] || '';
+        openConfirmModal(
+          'Confirm Paid Provider Usage',
+          `${err.message || 'Paid provider confirmation required.'} Proceed with paid model calls?`,
+          'Confirm & retry',
+          async () => {
+            if (prov) await postJson('/api/brain/config', { approve_paid_provider: prov });
+            await execRetry();
+          },
+        );
+        return;
+      }
       showError(err.message, 'Check agent subtask');
     }
   }
@@ -2228,15 +2621,17 @@
       toast(`Removed ${app.state.demo_undo.agent_name}`, { duration: 60000, onUndo: async () => toast('Restored agent') });
     }
     const hydroTag = IS_DEMO
-      ? (DEMO_PARAM === 'optimizer_questions'
-        ? 'demo-optimizer-questions'
-        : (DEMO_PARAM === 'optimizer'
-          ? 'demo-optimizer'
-          : (DEMO_PARAM === 'final_race' || (DEMO_PARAM === 'final' && DEMO_MODE_PARAM === 'race')
-            ? 'demo-final-race'
-            : (DEMO_PARAM === 'final' || DEMO_PARAM === 'final_split'
-              ? 'demo-final'
-              : (DEMO_PARAM === 'race' ? 'demo-race' : 'demo')))))
+      ? (DEMO_PARAM === 'reliability'
+        ? 'demo-reliability'
+        : (DEMO_PARAM === 'optimizer_questions'
+          ? 'demo-optimizer-questions'
+          : (DEMO_PARAM === 'optimizer'
+            ? 'demo-optimizer'
+            : (DEMO_PARAM === 'final_race' || (DEMO_PARAM === 'final' && DEMO_MODE_PARAM === 'race')
+              ? 'demo-final-race'
+              : (DEMO_PARAM === 'final' || DEMO_PARAM === 'final_split'
+                ? 'demo-final'
+                : (DEMO_PARAM === 'race' ? 'demo-race' : 'demo'))))))
       : 'live';
     document.body.dataset.hydrated = hydroTag;
   }
@@ -2267,6 +2662,7 @@
     es.addEventListener('run.state', (ev) => {
       const d = JSON.parse(ev.data || '{}');
       if (!app.state) return;
+      noteSseSeq(d);
       app.state.run_state = d.run_state || app.state.run_state;
       if (d.run_started_at !== undefined) app.state.run_started_at = d.run_started_at;
       if (d.limits) app.state.limits = d.limits;
@@ -2290,6 +2686,7 @@
     es.addEventListener('brain.message', (ev) => {
       const d = JSON.parse(ev.data || '{}');
       if (!app.state || !d.message) return;
+      noteSseSeq(d);
       const msgs = app.state.brain.messages || [];
       if (!msgs.some((m) => m.id === d.message.id)) msgs.push(d.message);
       if (d.link) app.state.brain.link = d.link;
@@ -2301,6 +2698,7 @@
     es.addEventListener('optimizer.started', (ev) => {
       const d = JSON.parse(ev.data || '{}');
       if (!app.state || !app.state.brain) return;
+      noteSseSeq(d);
       if (d.run_id) app.state.run_id = d.run_id;
       if (d.original_prompt) app.state.brain.original_prompt = d.original_prompt;
       app.state.brain.review_status = 'Optimizing...';
@@ -2317,6 +2715,7 @@
     es.addEventListener('optimizer.done', (ev) => {
       const d = JSON.parse(ev.data || '{}');
       if (!app.state || !app.state.brain || !d.optimizer) return;
+      noteSseSeq(d);
       if (d.run_id) app.state.run_id = d.run_id;
       if (d.original_prompt) app.state.brain.original_prompt = d.original_prompt;
       if (d.active_prompt) app.state.brain.active_prompt = d.active_prompt;
@@ -2328,6 +2727,7 @@
     const handlePlanEvent = (ev) => {
       const d = JSON.parse(ev.data || '{}');
       if (!app.state) return;
+      noteSseSeq(d);
       app.state.brain.plan = d.plan || null;
       if (d.choice_chips !== undefined) app.state.brain.choice_chips = d.choice_chips || [];
       if (window.innerWidth < 1100 && !app.drawerOpen) app.unreadBrainCount += 1;
@@ -2348,6 +2748,7 @@
     es.addEventListener('agent.update', (ev) => {
       const d = JSON.parse(ev.data || '{}');
       if (!app.state || !d.agent) return;
+      noteSseSeq(d);
       const idx = (app.state.agents || []).findIndex((a) => a.id === d.agent.id);
       if (idx >= 0) app.state.agents[idx] = d.agent;
       else app.state.agents.push(d.agent);
@@ -2364,6 +2765,22 @@
       renderBrainPane();
     });
 
+    es.addEventListener('agent.retry', (ev) => {
+      const d = JSON.parse(ev.data || '{}');
+      const aid = d.agent || d.agent_id;
+      if (!app.state || !aid) return;
+      const ag = (app.state.agents || []).find((a) => a.id === aid);
+      if (ag) {
+        ag.status = 'retrying';
+        ag.attempt = d.attempt || ag.attempt;
+        ag.retry_next_model = d.to || '';
+        ag.retry_wait_until = d.wait_until || null;
+        ag.failure_kind = d.failure_kind || ag.failure_kind;
+        renderAgents();
+      }
+      toast(`${ag ? ag.name : aid}: switching ${C.shortModelName(d.from)} -> ${C.shortModelName(d.to)}`);
+    });
+
     es.addEventListener('agent.log', (ev) => {
       const d = JSON.parse(ev.data || '{}');
       if (!app.state || !d.agent_id) return;
@@ -2372,6 +2789,7 @@
       const chunkLines = String(d.chunk || '').split(/\r?\n/);
       ag.logs = (ag.logs || []).concat(chunkLines).slice(-2000);
       ag.log_count = (ag.log_count || 0) + chunkLines.length;
+      if (d.last_activity_ts) ag.last_activity_ts = d.last_activity_ts;
       const pre = document.querySelector(`pre.agent-log[data-log-for="${ag.id}"]`);
       if (pre) {
         pre.textContent = ag.logs.join('\n');
@@ -2381,11 +2799,14 @@
       if (meta) {
         meta.textContent = `Log (${Math.min(2000, ag.logs.length)}/${ag.log_count} lines)`;
       }
+      const lastOut = document.querySelector(`[data-last-out-for="${ag.id}"]`);
+      if (lastOut) lastOut.textContent = '· last output 0s ago';
     });
 
     es.addEventListener('comp.result', (ev) => {
       const d = JSON.parse(ev.data || '{}');
       if (!app.state) return;
+      noteSseSeq(d);
       app.state.comp_result = d.comp_result || null;
       if (d.comp_report) app.state.comp_report = d.comp_report;
       app.outputTab = d.output_tab || 'verdict';
@@ -2395,6 +2816,7 @@
     es.addEventListener('output.ready', (ev) => {
       const d = JSON.parse(ev.data || '{}');
       if (!app.state) return;
+      noteSseSeq(d);
       app.state.output = d.output || app.state.output;
       app.state.run_state = d.run_state || app.state.run_state;
       app.state.banner_error = d.banner_error || null;
@@ -2608,9 +3030,31 @@
       });
     });
 
+    const bindTimeoutSel = (id, key, isIdle) => {
+      $(id)?.addEventListener('change', async (e) => {
+        const num = Number(e.target.value);
+        try {
+          const body = isIdle ? { idle_timeout_sec: num } : { timeouts: { [key]: num } };
+          app.state = await postJson('/api/brain/config', body, $(id));
+          renderBrainPane();
+          toast(`Updated timeout setting`);
+        } catch (err) { showError(err.message); }
+      });
+    };
+    bindTimeoutSel('set-timeout-fast', 'fast', false);
+    bindTimeoutSel('set-timeout-reasoning', 'reasoning', false);
+    bindTimeoutSel('set-timeout-idle', 'idle_timeout_sec', true);
+    $('set-resume-partial')?.addEventListener('change', async (e) => {
+      try {
+        app.state = await postJson('/api/brain/config', { resume_partial: e.target.value }, $('set-resume-partial'));
+        renderBrainPane();
+        toast(`Partial work policy: ${e.target.value}`);
+      } catch (err) { showError(err.message); }
+    });
+
     $('brain-resend-btn')?.addEventListener('click', async () => {
       try {
-        app.state = await postJson('/api/brain/resend', {}, $('brain-resend-btn'));
+        adoptPostState(await postJson('/api/brain/resend', {}, $('brain-resend-btn')));
         renderBrainPane();
         toast('Resent verdict to Brain...');
       } catch (err) { showError(err.message); }
@@ -2739,15 +3183,30 @@
     initGapSplitters();
     bindEvents();
     app.elapsedTimer = window.setInterval(() => {
-      if (!app.state || IS_DEMO) return;
+      if (!app.state) return;
       const now = Date.now() / 1000;
       (app.state.agents || []).forEach((a) => {
-        if (a.status === 'running' && a.started_at) {
+        if (!IS_DEMO && a.status === 'running' && a.started_at) {
           a.duration_sec = Math.max(0, now - a.started_at);
           const el = document.querySelector(`[data-elapsed-for="${a.id}"]`);
-          if (el) el.textContent = `${a.duration_sec.toFixed(1)}s`;
+          if (el) {
+            const lim = Number(a.timeout_limit || 0);
+            el.textContent = lim > 0 ? `${Math.round(a.duration_sec)}s / ${lim}s` : `${a.duration_sec.toFixed(1)}s`;
+          }
+          const lo = document.querySelector(`[data-last-out-for="${a.id}"]`);
+          if (lo && a.last_activity_ts) {
+            lo.textContent = `· last output ${Math.max(0, Math.round(now - Number(a.last_activity_ts)))}s ago`;
+          }
+        }
+        if (a.status === 'retrying' && a.retry_wait_until) {
+          const cd = document.querySelector(`[data-countdown-for="${a.id}"]`);
+          if (cd) {
+            const rem = Math.max(0, Math.ceil(Number(a.retry_wait_until) - now));
+            cd.textContent = `Rate limit · Retrying in ${rem}s`;
+          }
         }
       });
+      if (IS_DEMO) return;
       const elChip = $('run-elapsed-chip');
       if (elChip && app.state.run_started_at && ['Clarifying', 'Planning', 'Running', 'Comparing'].includes(app.state.run_state)) {
         const limSec = Number(app.state.limits?.max_total_run_sec || 1800);
