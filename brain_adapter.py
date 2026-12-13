@@ -148,11 +148,12 @@ class StandaloneBrainAdapter(BrainAdapter):
             sub_ctx = f"\n\nContext files: {', '.join(ctx_paths)}" if ctx_paths else ""
             for idx, a in enumerate(racers):
                 chosen = a.get("model") or "Auto"
-                eff_model = model_config.resolve_auto_model("fast", prompt, idx, reasoning_depth=r_depth, suggested_sections=s_secs) if chosen == "Auto" else chosen
+                eff_model = model_config.resolve_auto_model("fast", prompt, idx, reasoning_depth=r_depth, suggested_sections=s_secs, section_tier="fast") if chosen == "Auto" else chosen
                 rows.append({
                     "id": a["id"],
                     "title": f"Candidate {idx + 1}: {prompt[:48]}",
                     "role": f"Race #{idx + 1}",
+                    "tier": "fast",
                     "agent_id": a["id"],
                     "model": chosen,
                     "resolved_model": eff_model,
@@ -178,18 +179,19 @@ class StandaloneBrainAdapter(BrainAdapter):
             target_a = [ctx_paths[0]] if ctx_paths else [files[0] if files else "app.py"]
             target_b = [ctx_paths[1]] if len(ctx_paths) > 1 else (["tests/test_app.py"] if len(agents) > 1 else target_a)
             fake_specs = [
-                ("Core Implementation", "Core", prompt, target_a, f'"{venv_py}" -m compileall -q .', []),
-                ("Verification & Checks", "Verifier", f"Verify and test: {prompt}", target_b, f'"{venv_py}" -m compileall -q .', [0]),
+                ("Core Implementation", "Core", "fast", prompt, target_a, f'"{venv_py}" -m compileall -q .', []),
+                ("Verification & Checks", "Verifier", "fast", f"Verify and test: {prompt}", target_b, f'"{venv_py}" -m compileall -q .', [0]),
             ]
-            for idx, (title, role, sub, tfiles, vcmd, dep_idxs) in enumerate(fake_specs[: len(agents)]):
+            for idx, (title, role, sec_tier, sub, tfiles, vcmd, dep_idxs) in enumerate(fake_specs[: len(agents)]):
                 a = agents[idx]
                 chosen = a.get("model") or "Auto"
-                eff = model_config.resolve_auto_model(role, sub, idx, reasoning_depth=r_depth, suggested_sections=s_secs) if chosen == "Auto" else chosen
+                eff = model_config.resolve_auto_model(role, sub, idx, reasoning_depth=r_depth, suggested_sections=s_secs, section_tier=sec_tier) if chosen == "Auto" else chosen
                 deps = [agents[d]["id"] for d in dep_idxs if d < idx]
                 parsed_rows.append({
                     "id": a["id"],
                     "title": title,
                     "role": role,
+                    "tier": sec_tier,
                     "agent_id": a["id"],
                     "model": chosen,
                     "resolved_model": eff,
@@ -207,7 +209,7 @@ class StandaloneBrainAdapter(BrainAdapter):
                 + f"Goal: {prompt}\n"
                 + f"OS: Windows. Use Python checks like `{venv_py} -m py_compile <file>` or `{venv_py} -m unittest`; "
                 "NEVER use grep, test -f, /tmp, or background '&'.\n"
-                "Return ONLY a JSON array of objects with keys: title, role, subtask, target_files (list), verify_cmd, depends_on (list of 0-based indices or empty)."
+                'Return ONLY a JSON array of objects with keys: title, role, tier ("fast" or "reasoning"), subtask, target_files (list), verify_cmd, depends_on (list of 0-based indices or empty).'
             )
             try:
                 out = runner.run_prompt(spec_prompt, cwd=str(cwd_path), model=brain_model, timeout=45)
@@ -220,8 +222,17 @@ class StandaloneBrainAdapter(BrainAdapter):
                             continue
                         a = agents[idx]
                         role = str(item.get("role") or ("Tests" if idx == 2 else ("Core" if idx == 0 else "Checks")))[:20]
+                        sec_tier = model_config.normalize_section_tier(item.get("tier"))
+                        sub_txt = str(item.get("subtask") or item.get("title") or prompt)
                         chosen = a.get("model") or "Auto"
-                        eff_model = model_config.resolve_auto_model(role, str(item.get("subtask") or ""), idx, reasoning_depth=r_depth, suggested_sections=s_secs) if chosen == "Auto" else chosen
+                        eff_model = model_config.resolve_auto_model(
+                            role,
+                            sub_txt,
+                            idx,
+                            reasoning_depth=r_depth,
+                            suggested_sections=s_secs,
+                            section_tier=sec_tier,
+                        ) if chosen == "Auto" else chosen
                         deps_raw = item.get("depends_on") or []
                         deps = [agents[d]["id"] for d in deps_raw if isinstance(d, int) and 0 <= d < idx]
                         tfiles = [str(f) for f in (item.get("target_files") or []) if isinstance(f, str)] or list(a.get("target_files") or [])
@@ -233,10 +244,11 @@ class StandaloneBrainAdapter(BrainAdapter):
                             "id": a["id"],
                             "title": str(item.get("title") or f"Section {idx + 1}")[:70],
                             "role": role,
+                            "tier": sec_tier or ("reasoning" if "reason" in eff_model.lower() else "fast"),
                             "agent_id": a["id"],
                             "model": chosen,
                             "resolved_model": eff_model,
-                            "subtask": str(item.get("subtask") or item.get("title") or prompt),
+                            "subtask": sub_txt,
                             "target_files": tfiles,
                             "context_files": ctx_paths,
                             "verify_cmd": _windows_safe_verify(str(item.get("verify_cmd") or ""), venv_py),
@@ -259,6 +271,7 @@ class StandaloneBrainAdapter(BrainAdapter):
                     "id": a["id"],
                     "title": title,
                     "role": role,
+                    "tier": model_config.normalize_section_tier("fast"),
                     "agent_id": a["id"],
                     "model": chosen,
                     "resolved_model": model_config.resolve_auto_model(role, sub, idx, reasoning_depth=r_depth, suggested_sections=s_secs) if chosen == "Auto" else chosen,

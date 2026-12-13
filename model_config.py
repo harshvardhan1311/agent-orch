@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import threading
@@ -115,26 +116,45 @@ def list_models(refresh: bool = False) -> dict:
     }
 
 
+_REASON_KW_RE = re.compile(
+    r"\b(?:arch|architect|architecture|reason|reasoning|complex|complexity|bug|bugs|security|concurren(?:t|cy)|review|brain|refactor|debug|debugging)\b",
+    re.I,
+)
+
+
+def normalize_section_tier(raw: str | None) -> str:
+    """Validate optional planner section tier override ('fast' or 'reasoning')."""
+    val = str(raw or "").strip().lower()
+    return val if val in ("fast", "reasoning") else ""
+
+
 def resolve_auto_model(
     role: str = "fast",
     task_spec: str = "",
     index: int = 0,
     reasoning_depth: str = "",
     suggested_sections: int = 0,
+    section_tier: str = "",
 ) -> str:
-    """Pick a healthy model ID automatically from presets/tiers based on role, task, and optimizer hints."""
+    """Pick a healthy model ID automatically honoring validated section tier first, then word-boundary keywords."""
     cfg = runner.load_config()
     tiers = cfg.get("tiers") or {}
     presets = cfg.get("model_presets") or {}
     fast_list = [m for m in (presets.get("fast") or []) if m]
     reason_list = [m for m in (presets.get("reasoning") or []) if m]
+    explicit_tier = normalize_section_tier(section_tier)
     role_l = f"{role} {task_spec}".lower()
     depth_l = str(reasoning_depth or "").lower()
-    wants_reason = (
-        any(k in role_l for k in ("arch", "reason", "complex", "bug", "security", "concurren", "comp", "review", "brain"))
-        or depth_l == "high"
-        or (int(suggested_sections or 0) >= 3 and depth_l != "low" and index == 0)
-    )
+    if explicit_tier == "reasoning":
+        wants_reason = True
+    elif explicit_tier == "fast":
+        wants_reason = False
+    else:
+        wants_reason = (
+            bool(_REASON_KW_RE.search(role_l))
+            or depth_l == "high"
+            or (int(suggested_sections or 0) >= 3 and depth_l != "low" and index == 0)
+        )
     if wants_reason:
         cand = tiers.get("reasoning") or tiers.get("brain") or (reason_list[0] if reason_list else "")
         if cand:

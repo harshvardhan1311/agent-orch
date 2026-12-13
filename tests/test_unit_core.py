@@ -141,6 +141,32 @@ class CoreUnitTests(unittest.TestCase):
                 self.assertTrue(fast_m)
                 self.assertTrue(reason_m)
                 self.assertNotEqual(fast_m, reason_m)
+
+                # Phase 1: exact UI trigger text + "compile", "component", "completely" must NOT trigger reasoning
+                ui_prompt = (
+                    "C:\\Users\\harsh\\Downloads\\UI look at this file and learn about it make me a parallel ui folder "
+                    "in side the ui folder and me me a ui similar to the idea of this but a compeletly new ui use skills "
+                    "that are present and split the work"
+                )
+                for benign in (ui_prompt, "compile assets", "add button component", "rewrite completely"):
+                    picked = model_config.resolve_auto_model("Implementer", benign, 0)
+                    self.assertNotEqual(picked, reason_m, f"False reasoning match on {benign!r}")
+
+                # Explicit section_tier overrides keyword heuristics both ways
+                self.assertEqual(model_config.resolve_auto_model("Implementer", "add button", 0, section_tier="reasoning"), reason_m)
+                self.assertNotEqual(model_config.resolve_auto_model("Implementer", "fix security bug", 0, section_tier="fast"), reason_m)
+
+                # Planner JSON "tier" is validated cleanly & invalid values fall back
+                import brain_adapter
+                adapter = brain_adapter.StandaloneBrainAdapter()
+                agents = [{"id": f"agent-{i}", "name": f"Agent {i}", "role": "Implementer", "model": "Auto"} for i in range(1, 3)]
+                fake_plan = '[{"title":"UI","role":"Implementer","tier":"fast","subtask":"fix bug component","target_files":["a.py"],"verify_cmd":""},{"title":"Core","role":"Worker","tier":"INVALID_TIER","subtask":"simple ui button","target_files":["b.py"],"verify_cmd":""}]'
+                with unittest.mock.patch.dict(os.environ, {"ORCH_FAKE": "0"}):
+                    with unittest.mock.patch("brain_adapter.runner.run_prompt", return_value=fake_plan):
+                        plan = adapter.plan_prompt("test goal", str(self.tmp), "split", agents, "test/brain")
+                self.assertEqual(plan["rows"][0]["tier"], "fast")
+                self.assertNotEqual(plan["rows"][0]["resolved_model"], reason_m)
+                self.assertEqual(plan["rows"][1]["tier"], "fast")
         finally:
             (Path(runner.__file__).resolve().parent / "config.yaml").write_text(orig_cfg, encoding="utf-8")
 

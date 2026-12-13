@@ -64,6 +64,7 @@ def _default_agent(slot: int, agent_id: str | None = None) -> dict:
         "index": slot,
         "name": f"Agent {slot}",
         "role": roles.get(slot, "Worker"),
+        "tier": "",
         "model": "Auto",
         "model_used": "",
         "subtask": "",
@@ -1693,6 +1694,7 @@ class SessionStore:
                     a.update({
                         "assigned": True,
                         "role": str(row.get("role") or a["role"])[:24],
+                        "tier": model_config.normalize_section_tier(row.get("tier")),
                         "model": str(row.get("model") or a["model"] or "Auto"),
                         "subtask": str(row.get("subtask") or ""),
                         "target_files": list(row.get("target_files") or a.get("target_files") or []),
@@ -1772,13 +1774,18 @@ class SessionStore:
             task_id = a.get("task_id") or uuid.uuid4().hex[:8]
             chosen = a.get("model") or "Auto"
             idx = max(0, int(a.get("slot") or a.get("index") or 1) - 1)
-            eff_model = model_config.resolve_auto_model(a.get("role", ""), a.get("subtask", ""), idx) if chosen == "Auto" else chosen
+            sec_tier = model_config.normalize_section_tier(a.get("tier"))
+            eff_model = (
+                model_config.resolve_auto_model(a.get("role", ""), a.get("subtask", ""), idx, section_tier=sec_tier)
+                if chosen == "Auto"
+                else chosen
+            )
             spec = a.get("subtask") or ""
             if extra_feedback.strip():
                 spec = f"{spec}\n\nRetry feedback:\n{extra_feedback.strip()}"
             target_files = list(a.get("target_files") or []) or None
             verify_cmd = a.get("verify_cmd") or ""
-            tier_hint = "reasoning" if "reason" in str(a.get("role", "")).lower() else "fast"
+            tier_hint = sec_tier or ("reasoning" if "reason" in str(a.get("role", "")).lower() or "reason" in eff_model.lower() else "fast")
             base_commit = self._run_base_commit
             repo_root = self._run_repo_root
             approved_cmds = list(self._state.get("approved_verify_cmds") or [])
