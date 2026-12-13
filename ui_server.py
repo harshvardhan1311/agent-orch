@@ -245,6 +245,17 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         except ValueError as exc:
             return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=409)
 
+    async def post_plan_retry(request: Request):
+        _, err = await _json_body(request)
+        if err:
+            return err
+        try:
+            return JSONResponse(st.retry_planning(tab_id=_tab_id(request)), status_code=202)
+        except PermissionError as exc:
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=409)
+        except ValueError as exc:
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=400)
+
     async def post_verify_approve(request: Request):
         body, err = await _json_body(request)
         if err:
@@ -595,6 +606,7 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         Route("/api/optimizer/replan", post_optimizer_replan, methods=["POST"]),
         Route("/api/plan/approve", post_plan_approve, methods=["POST"]),
         Route("/api/plan/edit", post_plan_edit, methods=["POST"]),
+        Route("/api/plan/retry", post_plan_retry, methods=["POST"]),
         Route("/api/plan/fix-overlap", post_plan_fix_overlap, methods=["POST"]),
         Route("/api/verify/approve", post_verify_approve, methods=["POST"]),
         Route("/api/agent/add", post_agent_add, methods=["POST"]),

@@ -799,6 +799,7 @@ class SessionStore:
         kind: str = "text",
         extra: dict | None = None,
         engine: str = "",
+        dedupe_group: int | None = None,
     ) -> dict:
         msg = {
             "id": uuid.uuid4().hex[:8],
@@ -811,8 +812,14 @@ class SessionStore:
         if extra:
             msg.update(extra)
         with self._lock:
-            self._state["brain"]["messages"].append(msg)
-            self._state["brain"]["messages"] = self._state["brain"]["messages"][-60:]
+            msgs = list(self._state["brain"]["messages"])
+            if dedupe_group is not None and kind in ("comp_report", "review"):
+                msgs = [
+                    m for m in msgs
+                    if not (m.get("kind") == kind and int(m.get("attempt_group") or 0) == int(dedupe_group))
+                ]
+            msgs.append(msg)
+            self._state["brain"]["messages"] = msgs[-60:]
             link_snap = dict(self._state["brain"]["link"])
             self._persist()
         self._emit("brain.message", {"message": msg, "link": link_snap})
@@ -1484,13 +1491,20 @@ class SessionStore:
                 auto = False
             else:
                 rows = res.get("rows") or []
+                is_fb = bool(res.get("is_fallback"))
                 self._annotate_plan_rows(rows, self._state.get("approved_verify_cmds"))
-                self._state["brain"]["plan"] = {"rows": rows, "approved": False}
+                self._state["brain"]["plan"] = {
+                    "rows": rows,
+                    "approved": False,
+                    "is_fallback": is_fb,
+                    "fallback_reason": str(res.get("fallback_reason") or ""),
+                    "omitted_tests_reason": str(res.get("omitted_tests_reason") or ""),
+                }
                 self._state["brain"]["stage"] = "Plan"
-                self._state["brain"]["review_status"] = "Plan ready"
+                self._state["brain"]["review_status"] = "Fallback plan ready (review before running)" if is_fb else "Plan ready"
                 self._state["run_state"] = "Planning"
                 self._state["attention_pane"] = "brain"
-                auto = bool(self._state.get("auto_approve"))
+                auto = bool(self._state.get("auto_approve")) and not is_fb
                 plan_snap = json.loads(json.dumps(self._state["brain"]["plan"]))
                 msg_txt = res.get("message") or "Plan ready. Review sections or click Approve & run."
                 self._persist()
@@ -1504,6 +1518,37 @@ class SessionStore:
         self._emit_run_state()
         if auto:
             self.approve_plan()
+
+    def retry_planning(self, tab_id: str | None = None) -> dict:
+        self.check_controller_tab(tab_id)
+        with self._lock:
+            if self._state.get("run_state") in ("Running", "Comparing"):
+                raise ValueError("Cannot retry planning while agents are running")
+            prompt = (self._state["brain"].get("active_prompt") or self._state["brain"].get("original_prompt") or "").strip()
+            if not prompt:
+                raise ValueError("No task prompt available to plan")
+            if (tab_id or "").strip():
+                self._state["controller_tab_id"] = str(tab_id).strip()
+            self._global_cancel.clear()
+            run_id_guard = self._state["run_id"]
+            adapter, _ = self._active_adapter(allow_cached=False)
+            comp_mode = self._state["comp_mode"]
+            agents_snap = json.loads(json.dumps(self._state["agents"]))
+            brain_model = self._state["brain"]["model"]
+            ctx_snap = json.loads(json.dumps(self._state["brain"].get("context_files") or []))
+            opt_hints = dict((self._state["brain"].get("optimizer") or {}).get("hints") or {})
+            self._state["brain"]["plan"] = None
+            self._state["brain"]["stage"] = "Plan"
+            self._state["brain"]["review_status"] = "Retrying planner..."
+            self._state["run_state"] = "Planning"
+            self._persist()
+        self._emit_run_state()
+        threading.Thread(
+            target=self._run_planner_worker,
+            args=(prompt, run_id_guard, adapter, comp_mode, agents_snap, brain_model, ctx_snap, opt_hints),
+            daemon=True,
+        ).start()
+        return self.get_state()
 
     def submit_task(
         self,
@@ -2598,6 +2643,7 @@ class SessionStore:
             self._state["output"]["apply_files"] = [s["path"] for s in staged]
             self._state["output"]["applied"] = False
             self._state["brain"]["review_status"] = "Brain reviewing..."
+            attempt_grp = int(self._state.get("attempt_group") or 1)
             self._persist()
             comp_snap = json.loads(json.dumps(comp))
             rep_snap = json.loads(json.dumps(comp_report))
@@ -2607,7 +2653,13 @@ class SessionStore:
         # Step 2: Emit comp.result
         self._emit("comp.result", {"comp_result": comp_snap, "comp_report": rep_snap, "output_tab": "verdict"})
         # Step 3: Post kind=comp_report message into Brain thread (collapsed by default in UI)
-        self._add_message("brain", comp["summary"], kind="comp_report", extra={"comp_report": rep_snap})
+        self._add_message(
+            "brain",
+            comp["summary"],
+            kind="comp_report",
+            extra={"comp_report": rep_snap, "attempt_group": attempt_grp},
+            dedupe_group=attempt_grp,
+        )
         self._emit_run_state()
 
         # Steps 4-7: Call BrainAdapter.review(comp_report), update stepper, store output, handle auto-retry
@@ -2624,6 +2676,7 @@ class SessionStore:
             adapter, _ = self._active_adapter(allow_cached=True)
             t_defs = dict(self._state.get("timeout_defaults") or failover.resolve_timeouts())
             paid_ok = list(self._state.get("approved_paid_providers") or [])
+            attempt_grp = int(self._state.get("attempt_group") or 1)
             self._state["brain"]["stage"] = "Review"
             self._state["brain"]["review_status"] = "Brain reviewing..."
             self._state["brain"]["review_error"] = ""
@@ -2641,13 +2694,14 @@ class SessionStore:
         )
 
         review_engine = str(review_res.get("engine") or f"Brain (model {brain_model or 'unknown'})")
-        auto_retry_target: tuple[str, str] | None = None
+        auto_retry_target: tuple[str, str, str] | None = None
         if not review_res.get("ok"):
             err = review_res.get("error") or "Brain review failed"
             self._add_message(
                 "system",
                 f"Brain review failed: {err}. Use Resend to retry review.",
                 kind="banner",
+                extra={"attempt_group": attempt_grp},
                 engine=review_engine,
             )
             with self._lock:
@@ -2666,10 +2720,18 @@ class SessionStore:
                 "system",
                 f"Ignored unknown RETRY_AGENT '{ign.get('agent_id')}' ({ign.get('reason')}).",
                 kind="info",
+                extra={"attempt_group": attempt_grp},
                 engine=review_engine,
             )
         reaction_txt = review_res.get("reaction") or comp.get("summary") or "Final review ready."
-        self._add_message("brain", reaction_txt, engine=review_engine)
+        self._add_message(
+            "brain",
+            reaction_txt,
+            kind="review",
+            extra={"attempt_group": attempt_grp},
+            engine=review_engine,
+            dedupe_group=attempt_grp,
+        )
 
         with self._lock:
             self._active_adapter(allow_cached=True)
@@ -2685,6 +2747,7 @@ class SessionStore:
             if retry_aid and retry_aid not in valid_ids:
                 retry_aid = None
             retry_reason = review_res.get("retry_reason") or ""
+            retry_tier = str(review_res.get("retry_tier") or "")
             if overall == "PASS":
                 self._state["run_state"] = "Done"
                 self._state["controller_tab_id"] = ""
@@ -2703,13 +2766,14 @@ class SessionStore:
                     "agent_id": target_id,
                     "agent_name": target_name,
                     "reason": reason_txt,
+                    "tier": retry_tier,
                 }
                 self._state["attention_pane"] = target_id or "output"
                 if self._state.get("auto_retry") and target_id and target_ag:
                     cnt = int(self._state.get("retry_counts", {}).get(target_id, 0))
                     max_r = int(self._state.get("max_retries", 2))
                     if cnt < max_r:
-                        auto_retry_target = (target_id, reason_txt)
+                        auto_retry_target = (target_id, reason_txt, retry_tier)
 
             self._persist()
             out_snap = json.loads(json.dumps(self._state["output"]))
@@ -2720,8 +2784,8 @@ class SessionStore:
         self._emit_run_state()
 
         if auto_retry_target:
-            aid, rsn = auto_retry_target
-            self.retry_agent(aid, f"Auto-retry: {rsn}")
+            aid, rsn, r_tier = auto_retry_target
+            self.retry_agent(aid, f"Auto-retry: {rsn}", tier_hint=r_tier)
 
     def resend_brain_review(self) -> dict:
         with self._lock:
@@ -2813,6 +2877,7 @@ class SessionStore:
         resume_partial: bool | None = None,
         timeout_sec: int | None = None,
         model_override: str | None = None,
+        tier_hint: str = "",
     ) -> dict:
         self.check_controller_tab(tab_id)
         t_ovr = failover.validate_timeout_override(timeout_sec) if timeout_sec is not None else None
@@ -2869,6 +2934,10 @@ class SessionStore:
                 use_partial = (policy == "auto") and has_partial
             if model_override and model_override.strip():
                 a["model"] = model_override.strip()
+            elif (tier_hint or "").strip().lower() in ("fast", "reasoning"):
+                clean_th = tier_hint.strip().lower()
+                a["tier"] = clean_th
+                a["model"] = "Auto"
             a["retry_feedback"] = fb
             a["task_id"] = uuid.uuid4().hex[:8]
             a["status"] = "pending"

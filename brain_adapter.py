@@ -96,6 +96,110 @@ class BrainAdapter(ABC):
         """Merge a conflicted file cleanly using the Brain model or deterministic fallback."""
 
 
+_RETRY_AGENT_RE = re.compile(r"RETRY[_\s-]*AGENT\b[*`_]*\s*[:\-]\s*(.+)$", re.I)
+_RETRY_TIER_RE = re.compile(r"^[*`_]*tier\s*[:=]\s*([A-Za-z]+)[*`_]*$", re.I)
+
+
+def parse_retry_agent_line(reply: str) -> tuple[str | None, str, str]:
+    """Parse RETRY_AGENT line tolerating **, backticks, bullets, case, whitespace, and optional | tier=."""
+    for raw_ln in (reply or "").splitlines():
+        ln = re.sub(r"^(?:\s*(?:[-*+•]|\d+\.|>)\s*)+", "", raw_ln.strip())
+        ln = ln.strip().strip("*`_ ")
+        m = _RETRY_AGENT_RE.search(ln)
+        if not m:
+            continue
+        rhs = m.group(1).strip().strip("*`_ ")
+        parts = [p.strip().strip("*`_ ") for p in rhs.split("|")]
+        parts = [p for p in parts if p]
+        if not parts:
+            continue
+        cand_id = re.sub(r"^[*`_<>'\"\[]+|[*`_<>'\"\]]+$", "", parts[0].split()[0] if parts[0] else "").strip()
+        if not cand_id:
+            continue
+        tier_val = ""
+        reason_parts: list[str] = []
+        for p in parts[1:]:
+            tm = _RETRY_TIER_RE.match(p)
+            if tm:
+                t_low = tm.group(1).strip().lower()
+                if t_low in ("fast", "reasoning", "same"):
+                    tier_val = t_low
+            else:
+                clean_p = p.strip().strip("*`_ ")
+                if clean_p:
+                    reason_parts.append(clean_p)
+        reason = " | ".join(reason_parts).strip()
+        return cand_id, reason, tier_val
+    return None, "", ""
+
+
+def _detect_test_cmd(cwd_path: Path, venv_py: str) -> tuple[str, str]:
+    """Return (verify_cmd, label) if a test suite/runner is detectable in cwd_path, else ('', '')."""
+    skip_dirs = {".git", ".orch", ".agent-orch", ".venv", "venv", "node_modules", "__pycache__", "dist", "build"}
+    py_tests: list[Path] = []
+    for root, dirs, fnames in os.walk(cwd_path):
+        dirs[:] = [d for d in dirs if d not in skip_dirs]
+        for fn in fnames:
+            if (fn.startswith("test_") and fn.endswith(".py")) or fn.endswith("_test.py") or fn == "tests.py":
+                py_tests.append(Path(root) / fn)
+        if len(py_tests) >= 4:
+            break
+
+    has_pytest = any((cwd_path / name).is_file() for name in ("pytest.ini", "conftest.py"))
+    if not has_pytest:
+        for cfg_name in ("pyproject.toml", "setup.cfg"):
+            fp = cwd_path / cfg_name
+            if fp.is_file():
+                try:
+                    if "pytest" in fp.read_text(encoding="utf-8", errors="ignore").lower():
+                        has_pytest = True
+                        break
+                except OSError:
+                    pass
+    if not has_pytest:
+        for tf in py_tests[:4]:
+            try:
+                if "import pytest" in tf.read_text(encoding="utf-8", errors="ignore"):
+                    has_pytest = True
+                    break
+            except OSError:
+                pass
+    if has_pytest:
+        return f'"{venv_py}" -m pytest', "pytest"
+    if py_tests:
+        return f'"{venv_py}" -m unittest', "unittest"
+
+    pkg_json = cwd_path / "package.json"
+    if pkg_json.is_file():
+        try:
+            pkg = json.loads(pkg_json.read_text(encoding="utf-8", errors="ignore"))
+            t_script = str(((pkg.get("scripts") or {}).get("test") or "")).strip()
+            if t_script and "no test specified" not in t_script.lower():
+                return "npm test", "npm test"
+        except (OSError, ValueError):
+            pass
+    if (cwd_path / "Cargo.toml").is_file():
+        return "cargo test", "cargo test"
+    if (cwd_path / "go.mod").is_file():
+        for p in cwd_path.glob("*_test.go"):
+            if p.is_file():
+                return "go test ./...", "go test"
+    if list(cwd_path.glob("*.sln")) or list(cwd_path.glob("*.csproj")):
+        return "dotnet test", "dotnet test"
+    return "", ""
+
+
+def _scope_fallback_subtask(prompt: str, ctx_paths: list[str], files: list[str]) -> str:
+    """Summarize user request into a concise scoped subtask instead of dumping the raw prompt."""
+    clean_lines = [ln.strip() for ln in (prompt or "").splitlines() if ln.strip() and not ln.strip().startswith("```")]
+    first = " ".join(clean_lines)[:220].strip()
+    if len(" ".join(clean_lines)) > 220:
+        first = first.rsplit(" ", 1)[0].rstrip(",.;:") + "..."
+    scope_items = ctx_paths[:4] or files[:4]
+    scope_note = f" Target files/modules: {', '.join(scope_items)}." if scope_items else ""
+    return f"Implement requested change cleanly: {first}.{scope_note}".strip()
+
+
 class StandaloneBrainAdapter(BrainAdapter):
     """Runs planning, comp_report review, and conflict resolution locally via OpenCode Brain."""
 
@@ -178,13 +282,23 @@ class StandaloneBrainAdapter(BrainAdapter):
                     "verify_cmd": f'"{venv_py}" -m compileall -q .',
                     "depends_on": [],
                 })
-            return {"kind": "plan", "engine": "local fallback", "message": f"Prepared {len(rows)} isolated Race candidates.", "rows": rows, "context_stats": ctx_stats}
+            return {
+                "kind": "plan",
+                "engine": "local fallback",
+                "is_fallback": False,
+                "fallback_reason": "",
+                "omitted_tests_reason": "",
+                "message": f"Prepared {len(rows)} isolated Race candidates.",
+                "rows": rows,
+                "context_stats": ctx_stats,
+            }
 
         files = runner.repo_files(cwd_path, limit=25)
         cfg = runner.load_config()
         brain_model = (model or "").strip() or cfg.get("tiers", {}).get("brain") or cfg.get("tiers", {}).get("reasoning") or ""
         parsed_rows: list[dict] = []
         note = ""
+        fallback_reason = ""
         used_llm = False
         is_fake = os.environ.get("ORCH_FAKE") == "1"
 
@@ -281,18 +395,38 @@ class StandaloneBrainAdapter(BrainAdapter):
                             "depends_on": deps,
                         })
                     used_llm = bool(parsed_rows)
+                    if not used_llm:
+                        fallback_reason = "Planner model returned invalid or empty JSON."
             except Exception as exc:
-                note = f" (local planner fallback after error: {redact_secrets(str(exc)[:100])})"
+                fallback_reason = redact_secrets(str(exc)[:160]) or "Planner request failed."
+                note = f" (local planner fallback after error: {fallback_reason[:100]})"
+        elif not is_fake:
+            fallback_reason = "No Brain model configured."
 
+        is_fallback = False
+        omitted_tests_reason = ""
         if not parsed_rows:
-            defaults = [
-                ("Core Implementation", "Implementer", f"{prompt}\nFocus on the primary implementation file(s)."),
-                ("Validation & Tests", "Verifier", f"Add/update verification checks or tests for: {prompt}"),
+            is_fallback = True
+            if not fallback_reason:
+                fallback_reason = "Planner model did not produce a valid plan."
+            scoped_core = _scope_fallback_subtask(prompt, ctx_paths, files)
+            test_cmd, test_label = _detect_test_cmd(cwd_path, venv_py)
+            defaults: list[tuple[str, str, str, str, list[int]]] = [
+                ("Core Implementation", "Implementer", scoped_core, "", []),
             ]
-            for idx, (title, role, sub) in enumerate(defaults[: max(1, min(2, len(agents)))]):
+            if test_cmd:
+                defaults.append(
+                    ("Validation & Tests", "Verifier", f"Run and update {test_label} checks covering the implementation.", test_cmd, [0])
+                )
+            else:
+                omitted_tests_reason = "Omitted 'Validation & Tests' agent: no test framework or test files detected in project."
+                note = f"{note}; {omitted_tests_reason}".lstrip("; ")
+
+            for idx, (title, role, sub, vcmd, dep_idxs) in enumerate(defaults[: max(1, len(agents))]):
                 a = agents[idx]
                 chosen = a.get("model") or "Auto"
                 tfiles = list(a.get("target_files") or (ctx_paths if idx == 0 else []))
+                deps = [agents[d]["id"] for d in dep_idxs if d < idx]
                 parsed_rows.append({
                     "id": a["id"],
                     "title": title,
@@ -301,14 +435,23 @@ class StandaloneBrainAdapter(BrainAdapter):
                     "agent_id": a["id"],
                     "model": chosen,
                     "resolved_model": model_config.resolve_auto_model(role, sub, idx, reasoning_depth=r_depth, suggested_sections=s_secs) if chosen == "Auto" else chosen,
-                    "subtask": sub + (f"\nContext: {', '.join(ctx_paths)}" if ctx_paths else ""),
+                    "subtask": sub + (f"\nContext: {', '.join(ctx_paths)}" if ctx_paths and idx == 0 else ""),
                     "target_files": tfiles,
                     "context_files": ctx_paths,
-                    "verify_cmd": f'"{venv_py}" -m compileall -q .' if idx == 1 else "",
-                    "depends_on": [agents[0]["id"]] if idx == 1 else [],
+                    "verify_cmd": vcmd,
+                    "depends_on": deps,
                 })
         engine = f"Brain (model {brain_model or 'fake'})" if used_llm else "local fallback"
-        return {"kind": "plan", "engine": engine, "message": f"Planned {len(parsed_rows)} agent section(s){note}.", "rows": parsed_rows, "context_stats": ctx_stats}
+        return {
+            "kind": "plan",
+            "engine": engine,
+            "is_fallback": is_fallback,
+            "fallback_reason": fallback_reason if is_fallback else "",
+            "omitted_tests_reason": omitted_tests_reason,
+            "message": f"Planned {len(parsed_rows)} agent section(s){note}.",
+            "rows": parsed_rows,
+            "context_stats": ctx_stats,
+        }
 
     def _deterministic_review(self, comp_report: dict, prompt: str, agents: list[dict], model: str = "") -> dict:
         overall = comp_report.get("overall", "FAIL")
@@ -321,12 +464,16 @@ class StandaloneBrainAdapter(BrainAdapter):
         retry_agent_id = None
         retry_reason = ""
         failing_cands = [c for c in cands if not c.get("verify_passed")]
-        if mode == "split" and failing_cands:
-            retry_agent_id = failing_cands[0].get("agent_id")
-            retry_reason = f"{failing_cands[0].get('name')} failed verification."
-        elif mode == "race" and overall != "PASS" and failing_cands:
-            retry_agent_id = failing_cands[0].get("agent_id")
-            retry_reason = f"{failing_cands[0].get('name')} failed verification."
+        if (mode == "split" or overall != "PASS") and failing_cands:
+            fc = failing_cands[0]
+            retry_agent_id = fc.get("agent_id")
+            fk = fc.get("failure_kind") or ""
+            if fk == "rate_limit":
+                retry_reason = f"{fc.get('name')} hit rate limit (infra failure); retry or switch model."
+            elif fk == "timeout":
+                retry_reason = f"{fc.get('name')} timed out (infra failure); raise timeout or split task."
+            else:
+                retry_reason = f"{fc.get('name')} failed verification."
 
         if overall == "PASS":
             if mode == "race":
@@ -384,6 +531,7 @@ class StandaloneBrainAdapter(BrainAdapter):
             "final_text": redact_secrets("\n".join(lines)),
             "retry_agent_id": retry_agent_id,
             "retry_reason": redact_secrets(retry_reason),
+            "retry_tier": "",
             "ignored_retry": None,
             "unmet_criteria": unmet_criteria,
         }
@@ -403,7 +551,7 @@ class StandaloneBrainAdapter(BrainAdapter):
         brain_model = (model or "").strip() or cfg.get("tiers", {}).get("brain") or cfg.get("tiers", {}).get("reasoning") or ""
         if os.environ.get("ORCH_FAKE") == "1":
             if os.environ.get("ORCH_FAKE_BRAIN_FAIL") == "1" or "[FAKE_BRAIN_FAIL]" in prompt:
-                return {"ok": False, "error": "Fake Brain review failure (simulated)", "engine": f"Brain (model {brain_model or 'fake'})", "reaction": "", "final_text": "", "retry_agent_id": None, "retry_reason": "", "ignored_retry": None}
+                return {"ok": False, "error": "Fake Brain review failure (simulated)", "engine": f"Brain (model {brain_model or 'fake'})", "reaction": "", "final_text": "", "retry_agent_id": None, "retry_reason": "", "retry_tier": "", "ignored_retry": None}
             delay = float(os.environ.get("ORCH_FAKE_REVIEW_DELAY", "0.02"))
             if delay > 0:
                 time.sleep(delay)
@@ -428,7 +576,11 @@ class StandaloneBrainAdapter(BrainAdapter):
             + sel_note
             + acc_note
             + f"comp_report:\n{json.dumps(comp_report, indent=2)}\n\n"
-            + "If a specific agent should be retried, include one line `RETRY_AGENT: <agent_id> | <reason>` at the end using an exact agent_id from candidates."
+            + "Rules:\n"
+            + "- For any candidate whose failure_kind is 'rate_limit' or 'timeout', treat it as an infrastructure/capacity failure: do NOT blame the agent's code for failed verification; recommend a retry, timeout raise, or model switch.\n"
+            + "- If a specific agent should be retried, output ONE plain-text line at the end with NO markdown formatting (no ** or backticks):\n"
+            + "  RETRY_AGENT: <agent_id> | <reason> | tier=<fast|reasoning|same>\n"
+            + "  using an exact agent_id from candidates."
         )
         brain_t = int(timeout_override if (timeout_override is not None and int(timeout_override) > 0) else failover.resolve_timeouts(cfg).get("brain", 90))
         try:
@@ -453,21 +605,22 @@ class StandaloneBrainAdapter(BrainAdapter):
                     "final_text": "",
                     "retry_agent_id": None,
                     "retry_reason": "",
+                    "retry_tier": "",
                     "ignored_retry": None,
                 }
             valid_ids = {str(a.get("id")) for a in (agents or []) if a.get("id")}
             retry_id = None
             retry_reason = ""
+            retry_tier = ""
             ignored_retry = None
-            m = re.search(r"RETRY_AGENT:\s*([^\s|]+)\s*\|\s*(.+)", reply)
-            if m:
-                cand_id = m.group(1).strip()
-                cand_reason = m.group(2).strip()
+            cand_id, cand_reason, cand_tier = parse_retry_agent_line(reply)
+            if cand_id:
                 if cand_id in valid_ids:
                     retry_id = cand_id
                     retry_reason = cand_reason
+                    retry_tier = cand_tier
                 else:
-                    ignored_retry = {"agent_id": cand_id, "reason": redact_secrets(cand_reason)}
+                    ignored_retry = {"agent_id": cand_id, "reason": redact_secrets(cand_reason), "tier": cand_tier}
             unmet_criteria = [
                 redact_secrets(um.strip())
                 for um in re.findall(r"UNMET_CRITERIA:\s*(.+)", reply)
@@ -482,12 +635,13 @@ class StandaloneBrainAdapter(BrainAdapter):
                 "final_text": redact_secrets(reply),
                 "retry_agent_id": retry_id,
                 "retry_reason": redact_secrets(retry_reason),
+                "retry_tier": retry_tier,
                 "ignored_retry": ignored_retry,
                 "unmet_criteria": unmet_criteria,
             }
         except Exception as exc:
             err = redact_secrets(str(exc) or "Brain review failed")
-            return {"ok": False, "error": err, "engine": f"Brain (model {brain_model})", "reaction": "", "final_text": "", "retry_agent_id": None, "retry_reason": "", "ignored_retry": None}
+            return {"ok": False, "error": err, "engine": f"Brain (model {brain_model})", "reaction": "", "final_text": "", "retry_agent_id": None, "retry_reason": "", "retry_tier": "", "ignored_retry": None}
 
     def resolve_conflict(
         self,

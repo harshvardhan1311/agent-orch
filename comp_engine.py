@@ -248,17 +248,45 @@ def apply_files(
     return applied
 
 
+def _canonical_failure_kind(agent: dict) -> str:
+    """Normalize agent failure into rate_limit|timeout|verify_failed|out_of_scope|other (or '' if clean)."""
+    st = str(agent.get("status") or "").strip().lower()
+    raw_fk = str(agent.get("failure_kind") or "").strip().lower()
+    v_code = agent.get("verify_exit_code")
+    oos = agent.get("out_of_scope_files") or []
+    v_err = str(agent.get("verify_error") or "").lower()
+    if raw_fk == "rate_limit" or "rate limit" in v_err or "429" in v_err:
+        return "rate_limit"
+    if raw_fk in ("timeout", "idle_timeout") or st == "timeout" or "timed out" in v_err or "idle timeout" in v_err:
+        return "timeout"
+    if st in ("fail", "error", "blocked", "stopped"):
+        if raw_fk == "verify_failed" or (v_code not in (None, 0, -1)):
+            return "verify_failed"
+        return "verify_failed" if v_code == 1 else "other"
+    if oos:
+        return "out_of_scope"
+    if v_code not in (None, 0):
+        return "verify_failed"
+    return ""
+
+
 def _agent_feedback(agent: dict, conflicts_for_agent: list[str] | None = None) -> str:
     reasons: list[str] = []
     status = agent.get("status")
     v_code = agent.get("verify_exit_code")
     v_err = (agent.get("verify_error") or "").strip()
     oos = agent.get("out_of_scope_files") or []
+    fk = _canonical_failure_kind(agent)
     if status in ("fail", "error", "timeout", "stopped", "blocked"):
-        if v_code not in (None, 0):
-            reasons.append(f"Verify exited {v_code}: {v_err.splitlines()[-1] if v_err else 'check verify log'}")
-        elif v_err:
-            reasons.append(v_err.splitlines()[-1])
+        tail = v_err.splitlines()[-1] if v_err else ""
+        if fk == "rate_limit":
+            reasons.append(tail or "Provider rate limit hit")
+        elif fk == "timeout":
+            reasons.append(tail or "Worker timed out")
+        elif fk == "verify_failed" and v_code not in (None, 0):
+            reasons.append(f"Verify exited {v_code}: {tail or 'check verify log'}")
+        elif tail:
+            reasons.append(tail)
         else:
             reasons.append(f"Worker ended with status={status}")
     if oos:
@@ -517,6 +545,9 @@ def _build_split_result(
             "name": a["name"],
             "model_used": a.get("model_used") or a.get("model") or "",
             "status": st,
+            "failure_kind": _canonical_failure_kind(a),
+            "attempts": max(1 if st != "idle" else 0, int(a.get("attempt") or len(a.get("attempt_history") or []) or 0)),
+            "partial_files": list((a.get("partial_work") or {}).get("files") or [])[:8],
             "duration_sec": a.get("duration_sec") or 0.0,
             "files": a.get("files_changed") or [],
             "out_of_scope": a.get("out_of_scope_files") or [],
@@ -551,6 +582,8 @@ def _build_split_result(
         summary = f"All {len(rows)} agent(s) merged cleanly and passed verification."
     elif unresolved:
         summary = f"{len(unresolved)} merge conflict(s) require resolution before applying."
+    elif failing:
+        summary = f"{len(failing)} failing agent(s); inspect verdict or retry."
     elif not int_verify_ok:
         summary = f"Integrated verification failed (exit {int_verify_code})."
     else:
@@ -777,6 +810,9 @@ def compare_race(cwd: str, agents: list[dict], winner_id: str | None = None, run
             "name": a["name"],
             "model_used": a.get("model_used") or a.get("model") or "",
             "status": st,
+            "failure_kind": _canonical_failure_kind(a),
+            "attempts": max(1 if st != "idle" else 0, int(a.get("attempt") or len(a.get("attempt_history") or []) or 0)),
+            "partial_files": list((a.get("partial_work") or {}).get("files") or [])[:8],
             "duration_sec": round(dur, 2),
             "verify_passed": v_ok,
             "verify_exit_code": v_code,
@@ -877,6 +913,16 @@ def build_comp_report(
     candidates = []
     if mode == "race":
         for c in comp_result.get("candidates") or []:
+            fk = str(c.get("failure_kind") or "")
+            if not c.get("verify_passed"):
+                if fk == "rate_limit":
+                    risks.append(f"{c['name']} hit rate limit (infra failure)")
+                elif fk == "timeout":
+                    risks.append(f"{c['name']} timed out (infra failure)")
+                elif fk == "verify_failed":
+                    risks.append(f"{c['name']} failed verification")
+                else:
+                    risks.append(f"{c['name']} failed ({fk or 'other'})")
             candidates.append({
                 "agent_id": c.get("agent_id"),
                 "name": c.get("name"),
@@ -884,21 +930,37 @@ def build_comp_report(
                 "selected": c.get("agent_id") == comp_result.get("winner_id"),
                 "model": c.get("model_used"),
                 "verify_passed": c.get("verify_passed"),
+                "failure_kind": fk or ("" if c.get("verify_passed") else "other"),
+                "attempts": int(c.get("attempts") or 1),
+                "partial_files": list(c.get("partial_files") or [])[:8],
                 "score": c.get("score"),
                 "lines": f"+{c.get('lines_added', 0)}/-{c.get('lines_deleted', 0)}",
                 "files": (c.get("files") or [])[:8],
             })
     else:
         for r in comp_result.get("rows") or []:
+            fk = str(r.get("failure_kind") or "")
             if r.get("out_of_scope"):
                 risks.append(f"{r['name']} touched out-of-scope: {', '.join(r['out_of_scope'][:3])}")
+                if not fk:
+                    fk = "out_of_scope"
             if not r.get("verify_passed"):
-                risks.append(f"{r['name']} failed verification")
+                if fk == "rate_limit":
+                    risks.append(f"{r['name']} hit rate limit (infra failure)")
+                elif fk == "timeout":
+                    risks.append(f"{r['name']} timed out (infra failure)")
+                elif fk == "verify_failed":
+                    risks.append(f"{r['name']} failed verification")
+                else:
+                    risks.append(f"{r['name']} failed ({fk or 'other'})")
             candidates.append({
                 "agent_id": r.get("agent_id"),
                 "name": r.get("name"),
                 "model": r.get("model_used"),
                 "verify_passed": r.get("verify_passed"),
+                "failure_kind": fk or ("" if r.get("verify_passed") else "other"),
+                "attempts": int(r.get("attempts") or 1),
+                "partial_files": list(r.get("partial_files") or [])[:8],
                 "lines": f"+{r.get('lines_added', 0)}/-{r.get('lines_deleted', 0)}",
                 "files": (r.get("files") or [])[:8],
                 "out_of_scope": (r.get("out_of_scope") or [])[:4],
