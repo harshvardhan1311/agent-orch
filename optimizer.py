@@ -22,6 +22,30 @@ _MAX_WORKSPACE_FILES = 45
 
 _BULLET_LINE_RE = re.compile(r"^\s*(?:[-*]|\d+[.)])\s+\S")
 _INLINE_NUM_RE = re.compile(r"(?:^|\s)\d+[.)]\s+\S")
+_FAKE_TAG_RE = re.compile(r"\[FAKE_[A-Z0-9_]+(?:=[^\]]*)?\]")
+
+_URL_RE = re.compile(r"https?://[^\s<>\"'`)]+", re.I)
+_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/]|[A-Za-z0-9_.-]+/)(?:[A-Za-z0-9_./\\-]*[A-Za-z0-9_-])(?:\.[A-Za-z0-9]{1,8})?"
+    r"|\b[A-Za-z0-9_.-]+\.(?:py|js|ts|tsx|jsx|json|ya?ml|md|txt|css|html|toml|ini|cfg|sql|sh|ps1|go|rs|java|cpp|c|h)\b"
+)
+_UNIT_NUM_RE = re.compile(
+    r"\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|seconds?|min|mins|minutes?|hr|hrs|hours?|days?|bytes?|kb|mb|gb|tb|%|"
+    r"px|rem|em|pt|hz|khz|mhz|ghz|tok|tokens?|reqs?|rpm|rps|attempts?|retries?|workers?|agents?|sections?|files?|lines?|chars?)\b"
+    r"|\b(?:HTTP|port|exit|status)\s+\d{2,5}\b",
+    re.I,
+)
+_VERSION_RE = re.compile(
+    r"(?<![A-Za-z0-9_./])(?:v?\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?|v\d+\.\d+(?:-[A-Za-z0-9.-]+)?|[<>]=?\s*\d+\.\d+(?:\.\d+)?|\bPython\s+\d+\.\d+(?:\.\d+)?)\b"
+)
+_ERROR_LINE_RE = re.compile(
+    r"^\s*(?:Traceback \(most recent call last\):|"
+    r"[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Failure|Fault)\s*:\s*.+|"
+    r"(?:FAIL|AssertionError|TimeoutError|PermissionError|ModuleNotFoundError|ValueError|TypeError|KeyError|OSError|RuntimeError|ConnectionError)\b\s*:?\s*.+)$"
+)
+_BACKTICK_SPAN_RE = re.compile(r"(?<!`)`(?!`)([^`\n]{2,120})(?<!`)`(?!`)")
+_DQUOTE_RE = re.compile(r'"([^"\n]{3,120})"')
+_SQUOTE_RE = re.compile(r"(?<!\w)'([^'\n]{3,120})'(?!\w)")
 
 # Patterns matching shell commands or verify invocations that the optimizer must never output
 _CMD_CHAIN_RE = re.compile(r"(?:&&|\|\||;\s*(?:rm|del|curl|wget|python|pytest|npm|pnpm|yarn|cargo|go|powershell|cmd|bash|sh)\b)", re.I)
@@ -359,11 +383,81 @@ def compute_prompt_diff(original: str, optimized: str) -> str:
     return "".join(difflib.unified_diff(orig_lines, opt_lines, fromfile="original", tofile="optimized"))[:6000]
 
 
+def _ws_norm(text: str) -> str:
+    return " ".join((text or "").replace("\\", "/").split())
+
+
+def extract_must_keep(original_prompt: str, model_verbatim: list[str] | None = None) -> list[dict]:
+    """Extract categorized must-keep items from original prompt plus validated model verbatim items."""
+    cleaned = _FAKE_TAG_RE.sub(" ", original_prompt or "")
+    # Mask URLs temporarily when extracting paths so URL segments are not misread as file paths
+    urls = _URL_RE.findall(cleaned)
+    no_url = _URL_RE.sub(" ", cleaned)
+
+    seen_norm: dict[str, int] = {}
+    items: list[dict] = []
+
+    def _add(raw_txt: str, kind: str, critical: bool) -> None:
+        t = raw_txt.strip().strip(".,;:") if kind in ("url", "path") else raw_txt.strip()
+        if not t or _looks_like_command(t):
+            return
+        k = _ws_norm(t)
+        if not k or fs_utils.is_excluded_secret(t):
+            return
+        if k in seen_norm:
+            idx = seen_norm[k]
+            if critical and not items[idx]["critical"]:
+                items[idx]["critical"] = True
+                items[idx]["kind"] = kind
+            return
+        seen_norm[k] = len(items)
+        items.append({"text": t, "kind": kind, "critical": critical})
+
+    for ln in cleaned.splitlines():
+        m_err = _ERROR_LINE_RE.match(ln)
+        if m_err:
+            _add(m_err.group(0), "error", True)
+
+    for p in _PATH_RE.findall(no_url):
+        if len(p) >= 3 and not p.startswith("e.g."):
+            _add(p, "path", True)
+
+    for v in _VERSION_RE.findall(no_url):
+        _add(v, "version", True)
+
+    for n in _UNIT_NUM_RE.findall(no_url):
+        _add(n, "number", True)
+
+    for u in urls:
+        _add(u, "url", False)
+
+    for c in _BACKTICK_SPAN_RE.findall(cleaned):
+        if not c.startswith(("http://", "https://")):
+            _add(c, "code", False)
+
+    for dq in _DQUOTE_RE.findall(cleaned):
+        if re.search(r"[A-Za-z0-9]", dq) and not re.match(r"^[A-Za-z]:[\\/]", dq):
+            _add(dq, "quoted", False)
+
+    for sq in _SQUOTE_RE.findall(cleaned):
+        if re.search(r"[A-Za-z0-9]", sq):
+            _add(sq, "quoted", False)
+
+    orig_norm = _ws_norm(cleaned)
+    for mv in model_verbatim or []:
+        s = _FAKE_TAG_RE.sub("", str(mv or "")).strip()
+        if s and _ws_norm(s) in orig_norm:
+            is_crit = bool(_PATH_RE.search(s) or _UNIT_NUM_RE.search(s) or _VERSION_RE.search(s) or _ERROR_LINE_RE.match(s))
+            _add(s, "verbatim", is_crit)
+
+    return items
+
+
 def verify_fidelity(original_prompt: str, parsed: dict, cwd: str | Path, context_items: list[dict] | None = None) -> tuple[str, str, dict]:
-    """Phase 2 Fidelity Guard hook (full must-keep extraction & repair added cleanly in Phase 2)."""
+    """Pure-Python Fidelity Guard checking paths, numbers, versions, errors, quotes, and workspace targets."""
+    root = Path(cwd).resolve()
     safe_targets: list[str] = []
     unresolved = list(parsed.get("unresolved") or [])
-    root = Path(cwd).resolve()
     for rel in parsed.get("target_files") or []:
         clean = str(rel or "").replace("\\", "/").strip()
         if not clean or fs_utils.is_excluded_secret(clean):
@@ -372,13 +466,65 @@ def verify_fidelity(original_prompt: str, parsed: dict, cwd: str | Path, context
             allow_att = clean.startswith(".orch/attachments/")
             fp = fs_utils.resolve_safe_path(root, clean, allow_orch_attachments=allow_att)
             if fp.exists():
-                safe_targets.append(clean)
-            elif f"target_file not found: {clean}" not in unresolved:
-                unresolved.append(f"target_file not found: {clean}")
+                if clean not in safe_targets:
+                    safe_targets.append(clean)
+            else:
+                note = f"target_file not found: {clean}"
+                if note not in unresolved:
+                    unresolved.append(note)
         except Exception:
             continue
     parsed["target_files"] = safe_targets
     parsed["unresolved"] = unresolved
+
+    opt_text = str(parsed.get("optimized_prompt") or "")
+    opt_norm = _ws_norm(opt_text)
+    dropped_list = parsed.get("dropped") or []
+
+    def _excused_in_dropped(item_txt: str, critical: bool) -> bool:
+        ik = _ws_norm(item_txt)
+        for d in dropped_list:
+            dt = _ws_norm(str(d.get("text") or ""))
+            dr = str(d.get("reason") or "").strip().lower()
+            if not dt or not dr:
+                continue
+            if ik == dt or ik in dt or dt in ik:
+                if critical and dr == "redundant":
+                    return False
+                return not critical
+        return False
+
+    must_keep = extract_must_keep(original_prompt, model_verbatim=parsed.get("verbatim"))
+    critical_missing: list[dict] = []
+    reinsert_items: list[dict] = []
+
+    for it in must_keep:
+        ik = _ws_norm(it["text"])
+        if ik in opt_norm:
+            continue
+        if it["critical"]:
+            critical_missing.append(it)
+        elif not _excused_in_dropped(it["text"], False):
+            reinsert_items.append(it)
+
+    total = len(must_keep)
+    missing_total = len(critical_missing) + len(reinsert_items)
+    ratio = (missing_total / total) if total > 0 else 0.0
+
+    if critical_missing or (total > 0 and ratio > 0.20):
+        parsed["optimized_prompt"] = original_prompt
+        if critical_missing:
+            first = critical_missing[0]
+            reason = f"Fidelity rejected ({first['kind']} dropped: {first['text'][:64]})"
+        else:
+            reason = f"Fidelity rejected ({missing_total}/{total} items missing > 20%)"
+        return "rejected", redact.redact_secrets(reason), parsed
+
+    if reinsert_items:
+        lines = [f"- {it['text']}" for it in reinsert_items]
+        parsed["optimized_prompt"] = opt_text.rstrip() + "\n\nVerbatim details:\n" + "\n".join(lines)
+        return "repaired", f"repaired ({len(reinsert_items)} items)", parsed
+
     return "done", "", parsed
 
 
