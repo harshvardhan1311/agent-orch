@@ -157,6 +157,8 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
                 ),
                 status_code=202,
             )
+        except session_store.ApplyBlockedError as exc:
+            return JSONResponse({"error": redact.redact_secrets(str(exc)), "code": exc.code, **exc.detail}, status_code=409)
         except PermissionError as exc:
             return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=409)
         except ValueError as exc:
@@ -175,6 +177,8 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
                 ),
                 status_code=202,
             )
+        except session_store.ApplyBlockedError as exc:
+            return JSONResponse({"error": redact.redact_secrets(str(exc)), "code": exc.code, **exc.detail}, status_code=409)
         except PermissionError as exc:
             return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=409)
         except ValueError as exc:
@@ -193,6 +197,8 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
                 ),
                 status_code=202,
             )
+        except session_store.ApplyBlockedError as exc:
+            return JSONResponse({"error": redact.redact_secrets(str(exc)), "code": exc.code, **exc.detail}, status_code=409)
         except PermissionError as exc:
             return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=409)
         except ValueError as exc:
@@ -203,7 +209,17 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         if err:
             return err
         try:
-            return JSONResponse(st.approve_plan(rows=body.get("rows"), auto_approve=body.get("auto_approve"), tab_id=_tab_id(request)), status_code=202)
+            return JSONResponse(
+                st.approve_plan(
+                    rows=body.get("rows"),
+                    auto_approve=body.get("auto_approve"),
+                    tab_id=_tab_id(request),
+                    confirm_paid=bool(body.get("confirm_paid")),
+                ),
+                status_code=202,
+            )
+        except session_store.ApplyBlockedError as exc:
+            return JSONResponse({"error": redact.redact_secrets(str(exc)), "code": exc.code, **exc.detail}, status_code=409)
         except PermissionError as exc:
             return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=409)
         except ValueError as exc:
@@ -264,6 +280,8 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
                 ),
                 status_code=202,
             )
+        except session_store.ApplyBlockedError as exc:
+            return JSONResponse({"error": redact.redact_secrets(str(exc)), "code": exc.code, **exc.detail}, status_code=409)
         except PermissionError as exc:
             return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=409)
         except ValueError as exc:
@@ -285,7 +303,11 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         body, err = await _json_body(request)
         if err:
             return err
-        a = st.set_agent_model(request.path_params["agent_id"], str(body.get("model") or "Auto"))
+        a = st.set_agent_model(
+            request.path_params["agent_id"],
+            str(body.get("model") or "Auto"),
+            immediate=bool(body.get("immediate")),
+        )
         return JSONResponse({"agent": a}) if a else JSONResponse({"error": "Agent not found"}, status_code=404)
 
     async def post_agent_subtask(request: Request):

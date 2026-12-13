@@ -258,6 +258,39 @@ def get_chain(tier: str, cfg: dict | None = None) -> list[str]:
     return merged
 
 
+def get_retry_config(cfg: dict | None = None) -> dict:
+    """Return validated retry policy settings from config.yaml."""
+    c = cfg if cfg is not None else runner.load_config()
+    raw = c.get("retry") if isinstance(c.get("retry"), dict) else {}
+    bk = raw.get("backoff") if isinstance(raw.get("backoff"), dict) else {}
+    rl = raw.get("rate_limit") if isinstance(raw.get("rate_limit"), dict) else {}
+    to = raw.get("timeout") if isinstance(raw.get("timeout"), dict) else {}
+    bd = raw.get("brain_driven") if isinstance(raw.get("brain_driven"), dict) else {}
+    legacy_max = int(c.get("max_retries", 2) or 2)
+    return {
+        "auto": bool(raw.get("auto", True)),
+        "max_attempts_per_agent": max(1, min(10, int(raw.get("max_attempts_per_agent", 3) or 3))),
+        "max_retries_per_run": max(0, min(50, int(raw.get("max_retries_per_run", 8) if "max_retries_per_run" in raw else 8))),
+        "backoff": {
+            "base_sec": max(0.0, float(bk.get("base_sec", 5) if "base_sec" in bk else 5)),
+            "max_sec": max(0.5, float(bk.get("max_sec", 60) if "max_sec" in bk else 60)),
+        },
+        "rate_limit": {
+            "prefer_switch": bool(rl.get("prefer_switch", True)),
+            "wait_if_no_alternative_max_sec": max(0, min(600, int(rl.get("wait_if_no_alternative_max_sec", 120) if "wait_if_no_alternative_max_sec" in rl else 120))),
+        },
+        "timeout": {
+            "retries": max(0, min(5, int(to.get("retries", 1) if "retries" in to else 1))),
+            "timeout_multiplier": max(1.0, min(4.0, float(to.get("timeout_multiplier", 1.5) or 1.5))),
+            "switch_model": bool(to.get("switch_model", True)),
+        },
+        "brain_driven": {
+            "enabled": bool(bd.get("enabled", False)),
+            "max": max(0, min(10, int(bd.get("max", legacy_max) if "max" in bd else legacy_max))),
+        },
+    }
+
+
 def get_concurrency_config(cfg: dict | None = None) -> dict:
     c = cfg if cfg is not None else runner.load_config()
     raw = c.get("concurrency") if isinstance(c.get("concurrency"), dict) else {}
@@ -343,6 +376,7 @@ def next_healthy_model(
     approved_paid: set[str] | list[str] | None = None,
     allow_paid: bool = False,
     cfg: dict | None = None,
+    avoid_providers: set[str] | list[str] | None = None,
 ) -> tuple[str | None, dict]:
     """Select next healthy non-cooldown model in tier chain; respects paid-provider confirmation & active providers."""
     c = cfg if cfg is not None else runner.load_config()
@@ -350,6 +384,7 @@ def next_healthy_model(
     if current_model:
         excl.add(current_model.strip())
     paid_ok = {str(p).strip().lower() for p in (approved_paid or []) if str(p).strip()}
+    avoid_p = {str(p).strip().lower() for p in (avoid_providers or []) if str(p).strip()}
     chain = get_chain(tier, c)
     busy_provs = active_providers_snapshot()
 
@@ -369,7 +404,7 @@ def next_healthy_model(
             cooling.append({"model": m, "remaining_sec": rem, "kind": cd_kind})
             continue
         prov = provider_of(m)
-        if prefer_different_provider and prov and busy_provs.get(prov, 0) == 0:
+        if prefer_different_provider and prov and busy_provs.get(prov, 0) == 0 and prov not in avoid_p:
             cands_diff_prov.append(m)
         else:
             cands_same_prov.append(m)

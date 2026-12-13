@@ -99,6 +99,7 @@ def _default_agent(slot: int, agent_id: str | None = None) -> dict:
         "attempt_history": [],
         "retry_wait_until": None,
         "retry_next_model": "",
+        "suggestions": [],
         "subtask": "",
         "target_files": [],
         "verify_cmd": "",
@@ -173,6 +174,8 @@ class SessionStore:
         self._state_cv = threading.Condition(self._lock)
         self._listeners: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = set()
         self._cancel_events: dict[str, threading.Event] = {}
+        self._switch_events: dict[str, threading.Event] = {}
+        self._pipeline_lock = threading.Lock()
         self._active_sandboxes: dict[str, sandbox.Sandbox] = {}
         self._agent_snapshots: dict[str, dict[str, str | None]] = {}
         self._undo_stack: list[dict] = []
@@ -229,7 +232,8 @@ class SessionStore:
     def _fresh_state(self) -> dict:
         cfg = runner.load_config()
         tiers = cfg.get("tiers") or {}
-        max_retries = max(0, int(cfg.get("max_retries", 2)))
+        rcfg = failover.get_retry_config(cfg)
+        max_retries = max(0, int(rcfg["brain_driven"]["max"]))
         max_parallel = max(1, int(cfg.get("max_parallel_agents", 3)))
         max_total_sec = max(10, int(cfg.get("max_total_run_sec", 1800)))
         max_ctx_tokens = fs_utils.get_context_token_budget()
@@ -244,7 +248,7 @@ class SessionStore:
             "controller_tab_id": "",
             "comp_mode": "split",
             "auto_approve": False,
-            "auto_retry": False,
+            "auto_retry": bool(rcfg["brain_driven"]["enabled"]),
             "optimizer_mode": opt_cfg["mode"],
             "optimizer_model": opt_cfg["model"],
             "timeout_defaults": failover.resolve_timeouts(cfg),
@@ -255,9 +259,13 @@ class SessionStore:
                 "max_total_run_sec": max_total_sec,
                 "max_parallel_agents": max_parallel,
                 "max_retries": max_retries,
+                "max_retries_per_run": int(rcfg["max_retries_per_run"]),
+                "max_attempts_per_agent": int(rcfg["max_attempts_per_agent"]),
                 "max_context_tokens": max_ctx_tokens,
             },
             "retry_counts": {},
+            "run_retry_count": 0,
+            "attempt_group": 1,
             "approved_verify_cmds": [],
             "run_base_commit": "",
             "run_base_hashes": {},
@@ -328,11 +336,13 @@ class SessionStore:
                         ag.setdefault("attempt_history", [])
                         ag.setdefault("retry_wait_until", None)
                         ag.setdefault("retry_next_model", "")
+                        ag.setdefault("suggestions", [])
                     # Recover gracefully if server restarted mid-run
                     if data.get("run_state") in ("Running", "Planning", "Comparing", "Clarifying"):
                         for a in data.get("agents") or []:
-                            if a.get("status") in ("running", "pending"):
+                            if a.get("status") in ("running", "pending", "retrying"):
                                 a["status"] = "stopped"
+                                a["retry_wait_until"] = None
                                 a["verify_error"] = "Interrupted by server restart"
                         data["run_state"] = "Idle"
                         data["controller_tab_id"] = ""
@@ -768,6 +778,8 @@ class SessionStore:
             snap["projects"] = _discover_projects(self.cwd)
             snap["models"] = model_config.list_models(refresh=False)
             snap["undo_available"] = bool(self._undo_stack)
+            snap["retry_config"] = failover.get_retry_config()
+            snap["cooldowns"] = failover.all_cooldowns()
             if snap["brain"].get("plan") and snap["brain"]["plan"].get("rows"):
                 self._annotate_plan_rows(snap["brain"]["plan"]["rows"], snap.get("approved_verify_cmds"))
             return snap
@@ -1088,16 +1100,21 @@ class SessionStore:
         self._emit("agent.update", {"agent": ag_snap})
         return ag_snap
 
-    def set_agent_model(self, agent_id: str, model: str) -> dict | None:
+    def set_agent_model(self, agent_id: str, model: str, immediate: bool = False) -> dict | None:
+        clean_m = model.strip() or "Auto"
         with self._lock:
             a = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
             if not a:
                 return None
-            a["model"] = model.strip() or "Auto"
+            a["model"] = clean_m
+            if a.get("status") == "retrying" or immediate:
+                a["retry_next_model"] = "" if clean_m == "Auto" else clean_m
             if self._state["brain"].get("plan"):
                 for r in self._state["brain"]["plan"].get("rows") or []:
                     if r.get("agent_id") == agent_id:
                         r["model"] = a["model"]
+            if immediate and (sw := self._switch_events.get(agent_id)):
+                sw.set()
             self._persist()
             ag_snap = _strip_transient_agent(a)
         self._emit("agent.update", {"agent": ag_snap})
@@ -1772,9 +1789,19 @@ class SessionStore:
         ).start()
         return self.get_state()
 
-    def approve_plan(self, rows: list[dict] | None = None, auto_approve: bool | None = None, tab_id: str | None = None) -> dict:
+    def approve_plan(
+        self,
+        rows: list[dict] | None = None,
+        auto_approve: bool | None = None,
+        tab_id: str | None = None,
+        confirm_paid: bool = False,
+    ) -> dict:
         self.check_controller_tab(tab_id)
         with self._lock:
+            if self._state.get("run_state") in ("Running", "Comparing") or any(
+                a.get("status") in ("running", "retrying") for a in self._state["agents"]
+            ):
+                raise ApplyBlockedError("run_active", "A run is already active; stop it before starting another.")
             if auto_approve is not None:
                 self._state["auto_approve"] = bool(auto_approve)
             if (tab_id or "").strip():
@@ -1791,13 +1818,46 @@ class SessionStore:
                     vchk = safety.check_verify_command(single_cmd, approved_cmds=approved_cmds, extra_allowlist=extra_allow)
                     if not vchk["ok"]:
                         raise ValueError(vchk["reason"])
+
+            approved_paid = {str(p).strip().lower() for p in (self._state.get("approved_paid_providers") or []) if str(p).strip()}
+            need_paid: list[dict] = []
+            for r in use_rows:
+                m_cand = str(r.get("model") or "").strip()
+                if m_cand and m_cand != "Auto" and failover.is_paid_model(m_cand, cfg):
+                    prov = failover.provider_of(m_cand)
+                    if prov not in approved_paid:
+                        need_paid.append({"target": r.get("agent_id") or r.get("title") or "agent", "model": m_cand, "provider": prov})
+            b_mod = str(self._state["brain"].get("model") or "").strip()
+            if b_mod and b_mod != "Auto" and failover.is_paid_model(b_mod, cfg):
+                b_prov = failover.provider_of(b_mod)
+                if b_prov not in approved_paid:
+                    need_paid.append({"target": "brain", "model": b_mod, "provider": b_prov})
+            if need_paid:
+                if confirm_paid:
+                    for item in need_paid:
+                        if item["provider"] not in approved_paid:
+                            approved_paid.add(item["provider"])
+                    self._state["approved_paid_providers"] = sorted(approved_paid)
+                else:
+                    provs = sorted({x["provider"] for x in need_paid})
+                    raise ApplyBlockedError(
+                        "paid_provider",
+                        f"Paid provider confirmation required for {', '.join(provs)}.",
+                        {"providers": provs, "models": [x["model"] for x in need_paid]},
+                    )
+
             plan["rows"] = use_rows
             plan["approved"] = True
             self._global_cancel.clear()
+            self._cancel_events.clear()
+            self._switch_events.clear()
             self._total_timeout_reason = ""
             self._agent_snapshots.clear()
             self._state["run_id"] = uuid.uuid4().hex[:8]
             self._state["run_started_at"] = time.time()
+            self._state["run_retry_count"] = 0
+            self._state["retry_counts"] = {}
+            self._state["attempt_group"] = 1
             run_id = self._state["run_id"]
 
             assigned_ids = {r.get("agent_id") for r in use_rows if r.get("agent_id")}
@@ -1809,6 +1869,7 @@ class SessionStore:
                         "role": str(row.get("role") or a["role"])[:24],
                         "tier": model_config.normalize_section_tier(row.get("tier")),
                         "model": str(row.get("model") or a["model"] or "Auto"),
+                        "model_used": "",
                         "subtask": str(row.get("subtask") or ""),
                         "target_files": list(row.get("target_files") or a.get("target_files") or []),
                         "verify_cmd": str(row.get("verify_cmd") or ""),
@@ -1833,6 +1894,7 @@ class SessionStore:
                         "attempt_history": [],
                         "retry_wait_until": None,
                         "retry_next_model": "",
+                        "suggestions": [],
                         "verify_exit_code": None,
                         "verify_error": "",
                         "retry_feedback": "",
@@ -1891,6 +1953,8 @@ class SessionStore:
         model_override: str | None = None,
         resume_partial: bool = False,
     ) -> dict:
+        cfg = runner.load_config()
+        rcfg = failover.get_retry_config(cfg)
         with self._lock:
             a = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
             if not a:
@@ -1898,230 +1962,482 @@ class SessionStore:
             run_id = self._state["run_id"]
             comp_mode = self._state["comp_mode"]
             cancel_ev = threading.Event()
+            switch_ev = threading.Event()
             self._cancel_events[agent_id] = cancel_ev
-            task_id = a.get("task_id") or uuid.uuid4().hex[:8]
+            self._switch_events[agent_id] = switch_ev
+
             chosen = (model_override or "").strip() or (a.get("model") or "Auto")
             idx = max(0, int(a.get("slot") or a.get("index") or 1) - 1)
             sec_tier = model_config.normalize_section_tier(a.get("tier"))
-            eff_model = (
-                model_config.resolve_auto_model(a.get("role", ""), a.get("subtask", ""), idx, section_tier=sec_tier)
-                if chosen == "Auto"
-                else chosen
-            )
-            spec = a.get("subtask") or ""
-            if extra_feedback.strip():
-                spec = f"{spec}\n\nRetry feedback:\n{extra_feedback.strip()}"
+            approved_paid = list(self._state.get("approved_paid_providers") or [])
+
+            avoid_provs: set[str] = set()
+            race_excl: set[str] = set()
+            for sib in self._state["agents"]:
+                if sib["id"] == agent_id:
+                    continue
+                sib_m = (sib.get("model_used") or "").strip() or ("" if (sib.get("model") or "") in ("", "Auto") else (sib.get("model") or "").strip())
+                if sib_m and sib.get("assigned"):
+                    if sib.get("status") in ("pending", "running", "retrying"):
+                        p = failover.provider_of(sib_m)
+                        if p:
+                            avoid_provs.add(p)
+                    if comp_mode == "race":
+                        race_excl.add(sib_m)
+
+            base_spec = a.get("subtask") or ""
+            if chosen == "Auto":
+                eff_model = model_config.resolve_auto_model(
+                    a.get("role", ""),
+                    base_spec,
+                    idx,
+                    section_tier=sec_tier,
+                    avoid_providers=avoid_provs,
+                    exclude=(race_excl if comp_mode == "race" else None),
+                    approved_paid=approved_paid,
+                )
+            else:
+                eff_model = chosen
+            a["model_used"] = eff_model
+
             target_files = list(a.get("target_files") or []) or None
             verify_cmd = a.get("verify_cmd") or ""
             tier_hint = sec_tier or ("reasoning" if "reason" in str(a.get("role", "")).lower() or "reason" in eff_model.lower() else "fast")
-            t_defs = failover.resolve_timeouts(runner.load_config(), self._state.get("timeout_defaults"))
+            t_defs = failover.resolve_timeouts(cfg, self._state.get("timeout_defaults"))
             hard_cap = int(timeout_override_sec or a.get("timeout_override") or t_defs.get(tier_hint, t_defs["fast"]))
             idle_cap = int(t_defs.get("idle_timeout_sec", 120))
-            prev_partial = dict(a.get("partial_work") or {})
             base_commit = self._run_base_commit
             repo_root = self._run_repo_root
             approved_cmds = list(self._state.get("approved_verify_cmds") or [])
             ctx_files = json.loads(json.dumps(self._state["brain"].get("context_files") or []))
             max_ctx_tok = int((self._state.get("limits") or {}).get("max_context_tokens") or fs_utils.get_context_token_budget())
+            policy = str(self._state.get("resume_partial") or failover.resume_partial_policy(cfg))
 
         ctx_paths = [str(c.get("path") or "") for c in ctx_files if c.get("path")]
         ctx_block = ""
         if ctx_files:
             ctx_block, _ = fs_utils.read_context_snippets(self.cwd, ctx_files, redact_fn=redact.redact_secrets, budget_tokens=max_ctx_tok)
-        if ctx_paths:
-            spec = f"{spec}\n\nAttached context paths: {', '.join(ctx_paths)}"
 
-        sb = sandbox.Sandbox.create(self.cwd, run_id, agent_id, base_commit=base_commit, repo_root=repo_root)
-        if resume_partial and prev_partial.get("count", 0) > 0:
-            applied = sandbox.apply_partial_work(self.cwd, sb.agent_cwd, prev_partial.get("run_id") or run_id, agent_id)
-            if applied.get("applied") or applied.get("deleted"):
-                spec = (
-                    "NOTE: Your previous attempt was interrupted. Saved partial changes from that attempt have "
-                    "already been applied to your workspace; review the applied changes first and finish/verify.\n\n"
-                    + spec
-                )
-        with self._lock:
-            a = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
-            if not a:
-                sb.cleanup(delete_branch=True)
-                return {"status": "stopped"}
-            self._active_sandboxes[agent_id] = sb
-            a.update({
-                "assigned": True,
-                "task_id": task_id,
-                "model_used": eff_model,
-                "status": "running",
-                "started_at": time.time(),
-                "last_activity_ts": time.time(),
-                "timeout_limit": hard_cap,
-                "duration_sec": 0.0,
-                "logs": [],
-                "log_count": 0,
-                "verify_exit_code": None,
-                "verify_error": "",
-                "failure_kind": "",
-                "retry_wait_until": None,
-                "race_workdir": str(sb.agent_cwd) if comp_mode == "race" else "",
-                "branch": sb.branch,
-            })
-            self._persist()
-            ag_snap = _strip_transient_agent(a)
-        self._emit("agent.update", {"agent": ag_snap})
+        local_attempt = 0
+        timeout_retries_used = 0
+        tried_models: set[str] = set()
+        use_partial_this = bool(resume_partial)
+        max_attempts = max(1, int(rcfg["max_attempts_per_agent"]))
+        last_receipt: dict = {"status": "stopped"}
 
-        def on_chunk(chunk: str) -> None:
-            safe_chunk = redact.redact_secrets(chunk)
-            now_wall = time.time()
-            with self._lock:
-                agent_ref = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
-                if not agent_ref:
-                    return
-                lines = safe_chunk.splitlines() or [safe_chunk]
-                agent_ref["logs"].extend(lines)
-                agent_ref["log_count"] = int(agent_ref.get("log_count") or 0) + len(lines)
-                agent_ref["last_activity_ts"] = now_wall
-                if len(agent_ref["logs"]) > MAX_UI_LOG_LINES:
-                    agent_ref["logs"] = agent_ref["logs"][-MAX_UI_LOG_LINES:]
-            self._emit("agent.log", {"agent_id": agent_id, "chunk": safe_chunk, "last_activity_ts": now_wall})
+        try:
+            while True:
+                if cancel_ev.is_set() or self._global_cancel.is_set():
+                    with self._lock:
+                        a_ref = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
+                        if a_ref:
+                            a_ref["status"] = "stopped"
+                            a_ref["retry_wait_until"] = None
+                            a_ref["retry_next_model"] = ""
+                            self._persist()
+                            ag_stop = _strip_transient_agent(a_ref)
+                        else:
+                            ag_stop = None
+                    if ag_stop:
+                        self._emit("agent.update", {"agent": ag_stop})
+                    return {"status": "stopped"}
 
-        def on_activity(ts: float) -> None:
-            with self._lock:
-                agent_ref = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
-                if agent_ref:
-                    agent_ref["last_activity_ts"] = ts
+                local_attempt += 1
+                with self._lock:
+                    a = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
+                    if not a:
+                        return {"status": "stopped"}
+                    task_id = a.get("task_id") if local_attempt == 1 and a.get("task_id") else uuid.uuid4().hex[:8]
+                    prev_partial = dict(a.get("partial_work") or {})
+                    # Refresh sibling models in Race mode so retries never steal another candidate's model
+                    race_excl = set()
+                    if comp_mode == "race":
+                        for sib in self._state["agents"]:
+                            if sib["id"] != agent_id and sib.get("assigned"):
+                                sm = (sib.get("model_used") or "").strip() or (sib.get("model") or "").strip()
+                                if sm and sm != "Auto":
+                                    race_excl.add(sm)
 
-        merged_cancel = threading.Event()
+                spec = base_spec
+                if extra_feedback.strip():
+                    spec = f"{spec}\n\nRetry feedback:\n{extra_feedback.strip()}"
+                if ctx_paths:
+                    spec = f"{spec}\n\nAttached context paths: {', '.join(ctx_paths)}"
 
-        def _watch_cancel() -> None:
-            while not merged_cancel.is_set():
-                if self._global_cancel.is_set() or cancel_ev.is_set():
+                sb = sandbox.Sandbox.create(self.cwd, run_id, agent_id, base_commit=base_commit, repo_root=repo_root)
+                if use_partial_this and prev_partial.get("count", 0) > 0:
+                    applied = sandbox.apply_partial_work(self.cwd, sb.agent_cwd, prev_partial.get("run_id") or run_id, agent_id)
+                    if applied.get("applied") or applied.get("deleted"):
+                        spec = (
+                            "NOTE: Your previous attempt was interrupted. Saved partial changes from that attempt have "
+                            "already been applied to your workspace; review the applied changes first and finish/verify.\n\n"
+                            + spec
+                        )
+                use_partial_this = (policy == "auto")
+
+                attempt_started = time.time()
+                with self._lock:
+                    a = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
+                    if not a:
+                        sb.cleanup(delete_branch=True)
+                        return {"status": "stopped"}
+                    self._active_sandboxes[agent_id] = sb
+                    cur_attempt_num = int(a.get("attempt") or 0) + 1
+                    a.update({
+                        "assigned": True,
+                        "task_id": task_id,
+                        "model_used": eff_model,
+                        "status": "running",
+                        "attempt": cur_attempt_num,
+                        "started_at": attempt_started,
+                        "last_activity_ts": attempt_started,
+                        "timeout_limit": hard_cap,
+                        "duration_sec": 0.0,
+                        "logs": [],
+                        "log_count": 0,
+                        "verify_exit_code": None,
+                        "verify_error": "",
+                        "failure_kind": "",
+                        "suggestions": [],
+                        "retry_wait_until": None,
+                        "retry_next_model": "",
+                        "race_workdir": str(sb.agent_cwd) if comp_mode == "race" else "",
+                        "branch": sb.branch,
+                    })
+                    self._persist()
+                    ag_snap = _strip_transient_agent(a)
+                self._emit("agent.update", {"agent": ag_snap})
+
+                def on_chunk(chunk: str) -> None:
+                    safe_chunk = redact.redact_secrets(chunk)
+                    now_wall = time.time()
+                    with self._lock:
+                        agent_ref = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
+                        if not agent_ref:
+                            return
+                        lines = safe_chunk.splitlines() or [safe_chunk]
+                        agent_ref["logs"].extend(lines)
+                        agent_ref["log_count"] = int(agent_ref.get("log_count") or 0) + len(lines)
+                        agent_ref["last_activity_ts"] = now_wall
+                        if len(agent_ref["logs"]) > MAX_UI_LOG_LINES:
+                            agent_ref["logs"] = agent_ref["logs"][-MAX_UI_LOG_LINES:]
+                    self._emit("agent.log", {"agent_id": agent_id, "chunk": safe_chunk, "last_activity_ts": now_wall})
+
+                def on_activity(ts: float) -> None:
+                    with self._lock:
+                        agent_ref = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
+                        if agent_ref:
+                            agent_ref["last_activity_ts"] = ts
+
+                merged_cancel = threading.Event()
+
+                def _watch_cancel() -> None:
+                    while not merged_cancel.is_set():
+                        if self._global_cancel.is_set() or cancel_ev.is_set():
+                            merged_cancel.set()
+                            return
+                        time.sleep(0.05)
+
+                threading.Thread(target=_watch_cancel, daemon=True).start()
+
+                try:
+                    with safety.worker_context(
+                        approved_verify_cmds=approved_cmds,
+                        run_id=run_id,
+                        agent_id=agent_id,
+                        context_block=ctx_block,
+                        context_paths=ctx_paths,
+                    ):
+                        with failover.acquire_model_slot(eff_model, cfg=cfg, cancel_event=merged_cancel):
+                            receipt = _call_compat(
+                                runner.run_worker,
+                                required={
+                                    "task_spec": spec,
+                                    "cwd": str(sb.agent_cwd),
+                                    "tier": tier_hint,
+                                    "target_files": target_files,
+                                    "verify_cmd": verify_cmd,
+                                    "task_id": task_id,
+                                    "model_override": eff_model,
+                                    "log_callback": on_chunk,
+                                    "cancel_event": merged_cancel,
+                                    "log_root": self.cwd,
+                                },
+                                optional={
+                                    "timeout_sec": hard_cap,
+                                    "idle_timeout_sec": idle_cap,
+                                    "activity_callback": on_activity,
+                                },
+                            )
+                except Exception as exc:
+                    err_msg = redact.redact_secrets(str(exc) or "Worker crashed")
+                    receipt = {"status": "error", "duration_sec": 0.0, "model_used": eff_model, "verify_exit_code": -1, "verify_error_tail": err_msg}
+                finally:
                     merged_cancel.set()
-                    return
-                time.sleep(0.05)
 
-        threading.Thread(target=_watch_cancel, daemon=True).start()
+                last_receipt = receipt
+                with self._lock:
+                    still_exists = any(x["id"] == agent_id for x in self._state["agents"])
+                if not still_exists:
+                    with self._lock:
+                        self._active_sandboxes.pop(agent_id, None)
+                    sb.cleanup(delete_branch=True)
+                    return {"status": "stopped"}
 
-        try:
-            with safety.worker_context(
-                approved_verify_cmds=approved_cmds,
-                run_id=run_id,
-                agent_id=agent_id,
-                context_block=ctx_block,
-                context_paths=ctx_paths,
-            ):
-                with failover.acquire_model_slot(eff_model, cancel_event=merged_cancel):
-                    receipt = _call_compat(
-                        runner.run_worker,
-                        required={
-                            "task_spec": spec,
-                            "cwd": str(sb.agent_cwd),
-                            "tier": tier_hint,
-                            "target_files": target_files,
-                            "verify_cmd": verify_cmd,
-                            "task_id": task_id,
-                            "model_override": eff_model,
-                            "log_callback": on_chunk,
-                            "cancel_event": merged_cancel,
-                            "log_root": self.cwd,
-                        },
-                        optional={
-                            "timeout_sec": hard_cap,
-                            "idle_timeout_sec": idle_cap,
-                            "activity_callback": on_activity,
-                        },
-                    )
-        except Exception as exc:
-            err_msg = redact.redact_secrets(str(exc) or "Worker crashed")
-            receipt = {"status": "error", "duration_sec": 0.0, "model_used": eff_model, "verify_exit_code": -1, "verify_error_tail": err_msg}
-        finally:
-            merged_cancel.set()
+                cfg = runner.load_config()
+                rcfg = failover.get_retry_config(cfg)
+                partial_info = {"count": 0, "files": [], "deleted": [], "diff_preview": "", "run_id": run_id}
+                sb_metrics: dict = {}
+                try:
+                    sb_metrics = sb.finalize(target_files=target_files, max_diff=int(cfg.get("max_diff_chars", 5000)))
+                    if comp_mode == "race":
+                        comp_engine.persist_race_outputs(
+                            self.cwd,
+                            run_id,
+                            agent_id,
+                            sb.agent_cwd,
+                            sb_metrics.get("files_changed") or [],
+                            sb_metrics.get("deleted_files") or [],
+                        )
+                    elif receipt.get("status") in ("timeout", "fail", "error") and (
+                        sb_metrics.get("files_changed") or sb_metrics.get("deleted_files")
+                    ):
+                        pm = sandbox.persist_partial_work(
+                            self.cwd,
+                            run_id,
+                            agent_id,
+                            sb.agent_cwd,
+                            sb_metrics.get("files_changed") or [],
+                            sb_metrics.get("deleted_files") or [],
+                            diff_preview=sb_metrics.get("diff_preview") or "",
+                        )
+                        partial_info = {
+                            "run_id": run_id,
+                            "count": int(pm.get("count", 0)),
+                            "files": list(pm.get("files") or []),
+                            "deleted": list(pm.get("deleted") or []),
+                            "diff_preview": str(pm.get("diff_preview") or ""),
+                        }
+                finally:
+                    with self._lock:
+                        self._active_sandboxes.pop(agent_id, None)
+                    sb.cleanup(delete_branch=(comp_mode == "race"))
 
-        with self._lock:
-            still_exists = any(x["id"] == agent_id for x in self._state["agents"])
-        if not still_exists:
-            with self._lock:
-                self._active_sandboxes.pop(agent_id, None)
-            sb.cleanup(delete_branch=True)
-            return {"status": "stopped"}
+                files_changed = sb_metrics.get("files_changed") or receipt.get("files_changed") or []
+                oos_files = sb_metrics.get("out_of_scope_files") or receipt.get("out_of_scope_files") or []
+                diff_prev = redact.redact_secrets(sb_metrics.get("diff_preview") or receipt.get("diff_preview") or "")
+                added_ln = sb_metrics.get("lines_added") or 0
+                removed_ln = sb_metrics.get("lines_deleted") or 0
+                self._agent_snapshots[agent_id] = sb_metrics.get("snapshots") or {}
 
-        cfg = runner.load_config()
-        partial_info = {"count": 0, "files": [], "deleted": [], "diff_preview": "", "run_id": run_id}
-        try:
-            sb_metrics = sb.finalize(target_files=target_files, max_diff=int(cfg.get("max_diff_chars", 5000)))
-            if comp_mode == "race":
-                comp_engine.persist_race_outputs(
-                    self.cwd,
-                    run_id,
-                    agent_id,
-                    sb.agent_cwd,
-                    sb_metrics.get("files_changed") or [],
-                    sb_metrics.get("deleted_files") or [],
+                was_cancelled = cancel_ev.is_set() or self._global_cancel.is_set() or receipt.get("status") == "stopped"
+                r_st = "stopped" if was_cancelled else receipt.get("status", "fail")
+                r_err = redact.redact_secrets(receipt.get("verify_error_tail") or "")
+                used_m = receipt.get("model_used") or eff_model
+                tried_models.add(used_m)
+                cls_res = (
+                    failover.classify_error(r_err, r_st, receipt.get("verify_exit_code"))
+                    if r_st != "pass"
+                    else {"kind": "", "infra": False, "retry_after_sec": None, "reason": ""}
                 )
-            elif receipt.get("status") in ("timeout", "fail", "error") and (
-                sb_metrics.get("files_changed") or sb_metrics.get("deleted_files")
-            ):
-                pm = sandbox.persist_partial_work(
-                    self.cwd,
-                    run_id,
-                    agent_id,
-                    sb.agent_cwd,
-                    sb_metrics.get("files_changed") or [],
-                    sb_metrics.get("deleted_files") or [],
-                    diff_preview=sb_metrics.get("diff_preview") or "",
-                )
-                partial_info = {
-                    "run_id": run_id,
-                    "count": int(pm.get("count", 0)),
-                    "files": list(pm.get("files") or []),
-                    "deleted": list(pm.get("deleted") or []),
-                    "diff_preview": str(pm.get("diff_preview") or ""),
-                }
-        finally:
-            # Keep git branch for Split integration until comp finishes, but remove worktree directory right away
-            with self._lock:
-                self._active_sandboxes.pop(agent_id, None)
-            sb.cleanup(delete_branch=(comp_mode == "race"))
+                if receipt.get("idle_timed_out"):
+                    cls_res["kind"] = "idle_timeout"
+                    cls_res["infra"] = True
+                f_kind = cls_res.get("kind") or ""
 
-        files_changed = sb_metrics.get("files_changed") or receipt.get("files_changed") or []
-        oos_files = sb_metrics.get("out_of_scope_files") or receipt.get("out_of_scope_files") or []
-        diff_prev = redact.redact_secrets(sb_metrics.get("diff_preview") or receipt.get("diff_preview") or "")
-        added_ln = sb_metrics.get("lines_added") or 0
-        removed_ln = sb_metrics.get("lines_deleted") or 0
-        self._agent_snapshots[agent_id] = sb_metrics.get("snapshots") or {}
-
-        r_st = receipt.get("status", "fail")
-        r_err = redact.redact_secrets(receipt.get("verify_error_tail") or "")
-        cls_res = failover.classify_error(r_err, r_st, receipt.get("verify_exit_code")) if r_st != "pass" else {"kind": ""}
-        if receipt.get("idle_timed_out"):
-            cls_res["kind"] = "idle_timeout"
-
-        with self._lock:
-            a = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
-            if a:
-                a.update({
+                attempt_entry = {
+                    "attempt": cur_attempt_num,
+                    "task_id": task_id,
+                    "model": used_m,
                     "status": r_st,
-                    "duration_sec": receipt.get("duration_sec", 0.0),
-                    "model_used": receipt.get("model_used") or eff_model,
-                    "files_changed": files_changed,
-                    "deleted_files": sb_metrics.get("deleted_files") or [],
-                    "out_of_scope_files": oos_files,
-                    "diff": diff_prev,
-                    "lines_added": added_ln,
-                    "lines_deleted": removed_ln,
-                    "branch": sb_metrics.get("branch") or "",
-                    "commit": sb_metrics.get("commit") or "",
-                    "verify_exit_code": receipt.get("verify_exit_code"),
-                    "verify_error": r_err,
-                    "failure_kind": cls_res.get("kind") or "",
-                    "timeout_limit": receipt.get("timeout_limit") or hard_cap,
-                    "partial_work": partial_info if r_st in ("timeout", "fail", "error") else {"count": 0, "files": [], "deleted": [], "diff_preview": "", "run_id": ""},
-                })
-                self._persist()
-                ag_snap = _strip_transient_agent(a)
-            else:
-                ag_snap = None
-        if ag_snap:
-            self._emit("agent.update", {"agent": ag_snap})
-        return receipt
+                    "failure_kind": f_kind,
+                    "reason": redact.redact_secrets(cls_res.get("reason") or r_err)[:240],
+                    "started": round(attempt_started, 3),
+                    "ended": round(time.time(), 3),
+                    "partial_files": list(partial_info.get("files") or []),
+                }
+
+                # Decide whether an automatic infrastructure retry applies
+                should_retry = False
+                next_model = used_m
+                wait_sec = 0.0
+                suggestions: list[str] = []
+
+                if not was_cancelled and r_st != "pass" and cls_res.get("infra") and rcfg["auto"]:
+                    with self._lock:
+                        run_retries_now = int(self._state.get("run_retry_count") or 0)
+                        max_run_retries = int(rcfg["max_retries_per_run"])
+                    if local_attempt >= max_attempts or run_retries_now >= max_run_retries:
+                        if f_kind in ("timeout", "idle_timeout"):
+                            suggestions = ["Split this task", f"Raise timeout limit ({hard_cap}s)", "Switch to stronger model"]
+                        else:
+                            suggestions = ["Retry budget reached; switch model manually or adjust limits"]
+                    elif f_kind in ("timeout", "idle_timeout"):
+                        if timeout_retries_used >= int(rcfg["timeout"]["retries"]):
+                            suggestions = ["Split this task", f"Raise timeout limit ({hard_cap}s)", "Switch to stronger model"]
+                        else:
+                            timeout_retries_used += 1
+                            failover.mark_cooldown(used_m, f_kind, reason=cls_res.get("reason") or "")
+                            nxt = None
+                            if rcfg["timeout"]["switch_model"]:
+                                nxt, _ = failover.next_healthy_model(
+                                    tier_hint,
+                                    current_model=used_m,
+                                    exclude=tried_models | race_excl,
+                                    prefer_different_provider=True,
+                                    approved_paid=approved_paid,
+                                    cfg=cfg,
+                                )
+                            next_model = nxt or used_m
+                            hard_cap = min(3600, max(hard_cap + 1, int(round(hard_cap * float(rcfg["timeout"]["timeout_multiplier"])))))
+                            should_retry = True
+                    elif f_kind == "rate_limit":
+                        failover.mark_cooldown(used_m, "rate_limit", cls_res.get("retry_after_sec"), reason=cls_res.get("reason") or "")
+                        nxt = None
+                        n_info: dict = {}
+                        if rcfg["rate_limit"]["prefer_switch"]:
+                            nxt, n_info = failover.next_healthy_model(
+                                tier_hint,
+                                current_model=used_m,
+                                exclude=tried_models | race_excl,
+                                prefer_different_provider=True,
+                                approved_paid=approved_paid,
+                                cfg=cfg,
+                            )
+                        if nxt:
+                            next_model = nxt
+                            should_retry = True
+                        else:
+                            max_w = int(rcfg["rate_limit"]["wait_if_no_alternative_max_sec"])
+                            if max_w > 0:
+                                ra = cls_res.get("retry_after_sec")
+                                if ra is not None:
+                                    wait_sec = float(min(max_w, max(1, ra)))
+                                else:
+                                    bk = rcfg["backoff"]
+                                    wait_sec = min(float(bk["max_sec"]), max(0.5, float(bk["base_sec"]) * (2 ** (local_attempt - 1))))
+                                next_model = used_m
+                                should_retry = True
+                            else:
+                                paid_hint = " (confirm paid provider to use paid chain fallback)" if n_info.get("blocked_paid") else ""
+                                suggestions = [f"Switch to a healthy model{paid_hint}"]
+                    elif f_kind in ("auth", "model_not_found", "overloaded"):
+                        failover.mark_cooldown(used_m, f_kind, cls_res.get("retry_after_sec"), reason=cls_res.get("reason") or "")
+                        nxt, n_info = failover.next_healthy_model(
+                            tier_hint,
+                            current_model=used_m,
+                            exclude=tried_models | race_excl,
+                            prefer_different_provider=True,
+                            approved_paid=approved_paid,
+                            cfg=cfg,
+                        )
+                        if nxt:
+                            next_model = nxt
+                            should_retry = True
+                        else:
+                            paid_hint = " (confirm paid provider)" if n_info.get("blocked_paid") else ""
+                            suggestions = [f"No healthy alternative model available{paid_hint}"]
+
+                wait_until = (time.time() + wait_sec) if (should_retry and wait_sec > 0) else None
+                retry_evt = None
+
+                with self._lock:
+                    a = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
+                    if a:
+                        hist = list(a.get("attempt_history") or [])
+                        hist.append(attempt_entry)
+                        a.update({
+                            "status": "retrying" if should_retry else r_st,
+                            "duration_sec": receipt.get("duration_sec", 0.0),
+                            "model_used": next_model if should_retry else used_m,
+                            "files_changed": files_changed,
+                            "deleted_files": sb_metrics.get("deleted_files") or [],
+                            "out_of_scope_files": oos_files,
+                            "diff": diff_prev,
+                            "lines_added": added_ln,
+                            "lines_deleted": removed_ln,
+                            "branch": sb_metrics.get("branch") or "",
+                            "commit": sb_metrics.get("commit") or "",
+                            "verify_exit_code": receipt.get("verify_exit_code"),
+                            "verify_error": r_err,
+                            "failure_kind": f_kind,
+                            "timeout_limit": receipt.get("timeout_limit") or hard_cap,
+                            "partial_work": partial_info if r_st in ("timeout", "fail", "error") else {"count": 0, "files": [], "deleted": [], "diff_preview": "", "run_id": ""},
+                            "attempt_history": hist[-20:],
+                            "retry_wait_until": wait_until,
+                            "retry_next_model": next_model if should_retry else "",
+                            "suggestions": suggestions,
+                        })
+                        if should_retry:
+                            self._state["run_retry_count"] = int(self._state.get("run_retry_count") or 0) + 1
+                            switch_ev.clear()
+                            retry_evt = {
+                                "agent": agent_id,
+                                "agent_id": agent_id,
+                                "attempt": cur_attempt_num + 1,
+                                "from": used_m,
+                                "to": next_model,
+                                "reason": attempt_entry["reason"] or f_kind,
+                                "failure_kind": f_kind,
+                                "wait_until": wait_until,
+                            }
+                        self._persist()
+                        ag_snap = _strip_transient_agent(a)
+                    else:
+                        ag_snap = None
+                if ag_snap:
+                    self._emit("agent.update", {"agent": ag_snap})
+                if retry_evt:
+                    self._emit("agent.retry", retry_evt)
+
+                if not should_retry:
+                    return receipt
+
+                if wait_sec > 0:
+                    deadline = time.monotonic() + wait_sec
+                    while time.monotonic() < deadline:
+                        if cancel_ev.is_set() or self._global_cancel.is_set():
+                            with self._lock:
+                                a_ref = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
+                                if a_ref:
+                                    a_ref["status"] = "stopped"
+                                    a_ref["retry_wait_until"] = None
+                                    a_ref["retry_next_model"] = ""
+                                    self._persist()
+                                    ag_stop = _strip_transient_agent(a_ref)
+                                else:
+                                    ag_stop = None
+                            if ag_stop:
+                                self._emit("agent.update", {"agent": ag_stop})
+                            return {"status": "stopped"}
+                        if switch_ev.is_set():
+                            with self._lock:
+                                a_ref = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
+                                ovr = (a_ref.get("retry_next_model") or "") if a_ref else ""
+                                if ovr:
+                                    next_model = ovr
+                                else:
+                                    alt_m, _ = failover.next_healthy_model(
+                                        tier_hint,
+                                        current_model=used_m,
+                                        exclude=tried_models | race_excl,
+                                        prefer_different_provider=True,
+                                        approved_paid=approved_paid,
+                                        cfg=cfg,
+                                    )
+                                    if alt_m:
+                                        next_model = alt_m
+                            break
+                        time.sleep(0.05)
+
+                eff_model = next_model
+        finally:
+            with self._lock:
+                if self._cancel_events.get(agent_id) is cancel_ev:
+                    self._cancel_events.pop(agent_id, None)
+                if self._switch_events.get(agent_id) is switch_ev:
+                    self._switch_events.pop(agent_id, None)
+        return last_receipt
 
     def _execute_agents(
         self,
@@ -2194,6 +2510,10 @@ class SessionStore:
         self._finish_pipeline()
 
     def _finish_pipeline(self) -> None:
+        with self._pipeline_lock:
+            self._finish_pipeline_locked()
+
+    def _finish_pipeline_locked(self) -> None:
         with self._lock:
             if self._global_cancel.is_set():
                 run_id = self._state["run_id"]
@@ -2496,17 +2816,46 @@ class SessionStore:
     ) -> dict:
         self.check_controller_tab(tab_id)
         t_ovr = failover.validate_timeout_override(timeout_sec) if timeout_sec is not None else None
+        cfg = runner.load_config()
+        rcfg = failover.get_retry_config(cfg)
         with self._lock:
             a = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
             if not a:
                 raise ValueError(f"Unknown agent {agent_id}")
+            if a.get("status") == "running":
+                raise ApplyBlockedError("agent_running", f"{a['name']} is already running.")
+            if a.get("status") == "retrying":
+                if model_override and model_override.strip():
+                    clean_ov = model_override.strip()
+                    approved_paid = {str(p).strip().lower() for p in (self._state.get("approved_paid_providers") or []) if str(p).strip()}
+                    if failover.is_paid_model(clean_ov, cfg) and failover.provider_of(clean_ov) not in approved_paid:
+                        prov = failover.provider_of(clean_ov)
+                        raise ApplyBlockedError("paid_provider", f"Paid provider confirmation required for {prov}.", {"providers": [prov], "models": [clean_ov]})
+                    a["model"] = clean_ov
+                    a["retry_next_model"] = clean_ov
+                if sw := self._switch_events.get(agent_id):
+                    sw.set()
+                self._persist()
+                return self.get_state()
             if not (a.get("subtask") or "").strip():
                 raise ValueError(f"{a['name']} has no subtask yet")
+            if model_override and model_override.strip():
+                clean_ov = model_override.strip()
+                approved_paid = {str(p).strip().lower() for p in (self._state.get("approved_paid_providers") or []) if str(p).strip()}
+                if failover.is_paid_model(clean_ov, cfg) and failover.provider_of(clean_ov) not in approved_paid:
+                    prov = failover.provider_of(clean_ov)
+                    raise ApplyBlockedError("paid_provider", f"Paid provider confirmation required for {prov}.", {"providers": [prov], "models": [clean_ov]})
             cnt = int(self._state.get("retry_counts", {}).get(agent_id, 0))
             max_r = int(self._state.get("max_retries", 2))
             if cnt >= max_r:
                 raise ValueError(f"Max retries ({max_r}) reached for {a['name']}")
+            run_r = int(self._state.get("run_retry_count") or 0)
+            max_run_r = int(rcfg["max_retries_per_run"])
+            if run_r >= max_run_r:
+                raise ValueError(f"Max retries per run ({max_run_r}) reached")
             self._state["retry_counts"][agent_id] = cnt + 1
+            self._state["run_retry_count"] = run_r + 1
+            self._state["attempt_group"] = int(self._state.get("attempt_group") or 1) + 1
             if (tab_id or "").strip():
                 self._state["controller_tab_id"] = str(tab_id).strip()
             fb = feedback.strip() or str(a.get("retry_feedback") or "")
@@ -2555,6 +2904,13 @@ class SessionStore:
             if agent_id:
                 if ev := self._cancel_events.get(agent_id):
                     ev.set()
+                if sw := self._switch_events.get(agent_id):
+                    sw.set()
+                ag = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
+                if ag and ag.get("status") in ("retrying", "pending"):
+                    ag["status"] = "stopped"
+                    ag["retry_wait_until"] = None
+                    ag["retry_next_model"] = ""
                 if sb := self._active_sandboxes.pop(agent_id, None):
                     sandboxes_to_clean.append(sb)
             else:
@@ -2562,6 +2918,13 @@ class SessionStore:
                 self._state["controller_tab_id"] = ""
                 for ev in self._cancel_events.values():
                     ev.set()
+                for sw in self._switch_events.values():
+                    sw.set()
+                for ag in self._state["agents"]:
+                    if ag.get("status") in ("retrying", "pending"):
+                        ag["status"] = "stopped"
+                        ag["retry_wait_until"] = None
+                        ag["retry_next_model"] = ""
                 sandboxes_to_clean = list(self._active_sandboxes.values())
                 self._active_sandboxes.clear()
                 run_id_to_clean = self._state["run_id"]

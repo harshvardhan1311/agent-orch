@@ -10,6 +10,7 @@ import threading
 import time
 import yaml
 
+import failover
 import runner
 
 _LOCK = threading.Lock()
@@ -135,8 +136,11 @@ def resolve_auto_model(
     reasoning_depth: str = "",
     suggested_sections: int = 0,
     section_tier: str = "",
+    avoid_providers: set[str] | list[str] | None = None,
+    exclude: set[str] | list[str] | None = None,
+    approved_paid: set[str] | list[str] | None = None,
 ) -> str:
-    """Pick a healthy model ID automatically honoring validated section tier first, then word-boundary keywords."""
+    """Pick a healthy model ID automatically honoring validated section tier, cooldowns, and provider spread."""
     cfg = runner.load_config()
     tiers = cfg.get("tiers") or {}
     presets = cfg.get("model_presets") or {}
@@ -155,15 +159,42 @@ def resolve_auto_model(
             or depth_l == "high"
             or (int(suggested_sections or 0) >= 3 and depth_l != "low" and index == 0)
         )
+    target_tier = "reasoning" if wants_reason else "fast"
+    cand = ""
     if wants_reason:
         cand = tiers.get("reasoning") or tiers.get("brain") or (reason_list[0] if reason_list else "")
-        if cand:
-            return cand
-    if index > 0 and fast_list:
-        healthy = [m for m in fast_list if not any(x in m for x in ("-free", "3.8-flash", "2.5-flash-lite"))]
-        pool = healthy or fast_list
-        return pool[index % len(pool)]
-    return tiers.get("fast") or (fast_list[0] if fast_list else "") or tiers.get("reasoning") or ""
+    if not cand:
+        if index > 0 and fast_list:
+            healthy = [m for m in fast_list if not any(x in m for x in ("-free", "3.8-flash", "2.5-flash-lite"))]
+            pool = healthy or fast_list
+            cand = pool[index % len(pool)]
+        else:
+            cand = tiers.get("fast") or (fast_list[0] if fast_list else "") or tiers.get("reasoning") or ""
+
+    excl = {str(x).strip() for x in (exclude or []) if str(x).strip()}
+    avoid_p = {str(p).strip().lower() for p in (avoid_providers or []) if str(p).strip()}
+    paid_ok = {str(p).strip().lower() for p in (approved_paid or []) if str(p).strip()}
+    busy_p = failover.active_providers_snapshot()
+
+    cand_blocked_paid = bool(cand and failover.is_paid_model(cand, cfg) and failover.provider_of(cand) not in paid_ok)
+    cand_in_cd = bool(cand and failover.cooldown_info(cand)[0])
+    cand_prov = failover.provider_of(cand) if cand else ""
+    cand_prov_busy = bool(cand_prov and (cand_prov in avoid_p or busy_p.get(cand_prov, 0) > 0))
+    if cand and cand not in excl and not cand_blocked_paid and not cand_in_cd and not cand_prov_busy:
+        return cand
+
+    # Prefer healthy non-cooldown model avoiding busy/sibling providers and excluded models
+    alt, _ = failover.next_healthy_model(
+        target_tier,
+        exclude=excl,
+        prefer_different_provider=True,
+        approved_paid=paid_ok,
+        cfg=cfg,
+        avoid_providers=avoid_p,
+    )
+    if alt:
+        return alt
+    return cand
 
 
 def optimizer_config() -> dict:

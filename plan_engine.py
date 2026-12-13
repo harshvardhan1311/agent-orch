@@ -9,6 +9,7 @@ import time
 import uuid
 from typing import Callable
 
+import failover
 import runner
 
 SLOTS = ("c", "b", "d")
@@ -261,9 +262,13 @@ def retry_node(cwd: str, plan_id: str, node_id: str, tier: str = "reasoning", in
     if not target:
         return None
     lim = _limits()
+    rcfg = failover.get_retry_config()
     attempts = int(target.get("attempts") or 0)
     if attempts >= lim["max_retries"]:
         raise ValueError(f"Max retries ({lim['max_retries']}) reached for node {node_id}")
+    total_attempts = sum(int(n.get("attempts") or 0) for n in nodes)
+    if total_attempts >= int(rcfg.get("max_retries_per_run", 8)):
+        raise ValueError(f"Max retries per run ({rcfg['max_retries_per_run']}) reached for plan {plan_id}")
     extra = f"Retry instruction: {instruction.strip()}" if instruction.strip() else ""
     if target.get("task_id"):
         extra = f"{extra}\nPrevious failure tail:\n{runner.read_task_log(root, target['task_id'], tail_lines=40)}".strip()
