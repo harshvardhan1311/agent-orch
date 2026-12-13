@@ -215,6 +215,21 @@ CHECK_JS = r"""(() => {
     if (!document.querySelector('#brain-plan-card .plan-summary-row')) errs.push('Demo final expected collapsed approved plan summary');
   }
 
+  if (location.search.includes('demo=optimizer_questions')) {
+    const card = document.getElementById('brain-optimizer-card');
+    if (!card) errs.push('Demo optimizer_questions missing #brain-optimizer-card');
+    if (card && card.open) errs.push('Demo optimizer_questions expected collapsed card initially');
+    const qWrap = document.getElementById('brain-optimizer-questions');
+    if (!qWrap || qWrap.hidden || qWrap.querySelectorAll('.opt-q-chip').length < 2) errs.push('Demo optimizer_questions missing question chips');
+    if (!document.getElementById('opt-proceed-assumptions-btn')) errs.push('Demo optimizer_questions missing Proceed with assumptions button');
+  } else if (location.search.includes('demo=optimizer')) {
+    const card = document.getElementById('brain-optimizer-card');
+    if (!card) errs.push('Demo optimizer missing #brain-optimizer-card');
+    if (card && card.open) errs.push('Demo optimizer expected collapsed card initially');
+    if (!card?.textContent.includes('tok')) errs.push('Demo optimizer missing token estimate in card summary');
+    if (!document.getElementById('opt-hint-mode-btn')) errs.push('Demo optimizer missing Suggested mode hint chip');
+  }
+
   const isScrolledOut = (node, r) => {
     let cur = node.parentElement;
     while (cur && cur !== document.body) {
@@ -363,6 +378,8 @@ def run_checks(base_url: str | None = None, out_dir: Path | None = None) -> list
             ("demo_race", "/?demo=race"),
             ("demo_final", "/?demo=final"),
             ("demo_final_race", "/?demo=final_race"),
+            ("demo_optimizer", "/?demo=optimizer"),
+            ("demo_optimizer_questions", "/?demo=optimizer_questions"),
         ]
         for mode, query in modes:
             for w, h in VIEWPORTS:
@@ -408,25 +425,78 @@ def run_checks(base_url: str | None = None, out_dir: Path | None = None) -> list
                 print(f"OK [{mode} {w}x{h}] threadH={val['threadH']:.1f}px brainH={(val.get('brainH') or 0):.1f}px bodyScroll={val['bodyScroll']}px")
 
                 # Below 1100px: also verify opening Brain slide-over drawer cleanly (Ctrl+B / click)
-                if w < 1100 and mode == "demo":
+                if w < 1100 and mode in ("demo", "demo_optimizer", "demo_optimizer_questions"):
                     cdp.send("Runtime.evaluate", {"expression": "document.getElementById('brain-drawer-btn').click()", "returnByValue": True})
                     time.sleep(0.3)
                     dres = cdp.send(
                         "Runtime.evaluate",
                         {
-                            "expression": "(() => { const p = document.getElementById('pane-brain'); const r = p.getBoundingClientRect(); const cl = document.getElementById('brain-drawer-close').getBoundingClientRect(); return {open: p.classList.contains('is-drawer-open'), right: r.right, left: r.left, w: r.width, h: r.height, clW: cl.width}; })()",
+                            "expression": """(() => {
+                              const p = document.getElementById('pane-brain');
+                              const r = p.getBoundingClientRect();
+                              const cl = document.getElementById('brain-drawer-close').getBoundingClientRect();
+                              const errs = [];
+                              const isScrolledOut = (node, br) => {
+                                let cur = node.parentElement;
+                                while (cur && cur !== document.body) {
+                                  const s = getComputedStyle(cur);
+                                  const sr = cur.getBoundingClientRect();
+                                  if (['auto', 'scroll'].includes(s.overflowY) && cur.scrollHeight > cur.clientHeight + 2) {
+                                    if (br.bottom > sr.bottom + 1 || br.top < sr.top - 1) return true;
+                                  }
+                                  if (['auto', 'scroll'].includes(s.overflowX) && cur.scrollWidth > cur.clientWidth + 2) {
+                                    if (br.right > sr.right + 1 || br.left < sr.left - 1) return true;
+                                  }
+                                  cur = cur.parentElement;
+                                }
+                                return false;
+                              };
+                              const hasScrollAncestor = (node) => {
+                                let cur = node;
+                                while (cur && cur !== document.body) {
+                                  const s = getComputedStyle(cur);
+                                  if (['auto', 'scroll'].includes(s.overflowX) || ['auto', 'scroll'].includes(s.overflowY)) return true;
+                                  cur = cur.parentElement;
+                                }
+                                return false;
+                              };
+                              for (const btn of p.querySelectorAll('button')) {
+                                const cs = getComputedStyle(btn);
+                                if (btn.hidden || cs.display === 'none' || cs.visibility === 'hidden') continue;
+                                const br = btn.getBoundingClientRect();
+                                if (br.width < 2 || br.height < 2) continue;
+                                if (isScrolledOut(btn, br)) continue;
+                                if (br.top < 0 || br.bottom > window.innerHeight || br.left < 0 || br.right > window.innerWidth) continue;
+                                const hit = document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2);
+                                if (!hit || (hit !== btn && !btn.contains(hit))) {
+                                  errs.push(`Drawer button overlapped (${btn.id || btn.textContent.trim()}): hit=${hit?.tagName}.${hit?.className}`);
+                                }
+                              }
+                              for (const el of p.querySelectorAll('span,strong,button,select,a,li,p,div,pre,details,summary')) {
+                                const cs = getComputedStyle(el);
+                                if (el.hidden || cs.display === 'none' || cs.visibility === 'hidden' || el.clientWidth === 0 || el.clientHeight === 0) continue;
+                                if (el.scrollWidth > el.clientWidth + 2) {
+                                  const ell = cs.textOverflow === 'ellipsis' && cs.overflowX !== 'visible';
+                                  if (!ell && !hasScrollAncestor(el)) errs.push(`Drawer clipped: <${el.tagName} class="${el.className}"> sw=${el.scrollWidth} cw=${el.clientWidth}`);
+                                }
+                              }
+                              const bs = document.getElementById('brain-scroll');
+                              const threadH = bs ? bs.getBoundingClientRect().height : 0;
+                              if (threadH < 100) errs.push(`Drawer brain-scroll too short: ${threadH}`);
+                              return { open: p.classList.contains('is-drawer-open'), right: r.right, left: r.left, w: r.width, h: r.height, clW: cl.width, errs };
+                            })()""",
                             "returnByValue": True,
                         },
                     )
                     dv = (dres.get("result") or {}).get("value") or {}
-                    if not dv.get("open") or dv.get("left", 9999) >= w or dv.get("w", 0) < 250:
-                        raise AssertionError(f"[drawer {w}x{h}] Brain drawer failed to open cleanly: {dv}")
+                    if not dv.get("open") or dv.get("left", 9999) >= w or dv.get("w", 0) < 250 or dv.get("errs"):
+                        raise AssertionError(f"[drawer {mode} {w}x{h}] Brain drawer layout issues: {dv}")
                     dshot = cdp.send("Page.captureScreenshot", {"format": "png"})
                     dpath = save_dir / f"ui_{w}x{h}_{mode}_drawer.png"
                     dpath.write_bytes(base64.b64decode(dshot["data"]))
                     saved.append(dpath)
                     cdp.send("Runtime.evaluate", {"expression": "document.getElementById('brain-drawer-close').click()", "returnByValue": True})
-                    print(f"OK [drawer {w}x{h}] drawer open width={dv['w']:.1f}px left={dv['left']:.1f}px")
+                    print(f"OK [drawer {mode} {w}x{h}] drawer open width={dv['w']:.1f}px left={dv['left']:.1f}px")
         return saved
     finally:
         if cdp:

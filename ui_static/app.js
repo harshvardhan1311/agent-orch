@@ -10,7 +10,7 @@
   const STEPS = ['Clarify', 'Plan', 'Dispatch', 'Review', 'Final'];
   const DEMO_PARAM = new URLSearchParams(window.location.search).get('demo') || '';
   const DEMO_MODE_PARAM = new URLSearchParams(window.location.search).get('mode') || '';
-  const IS_DEMO = ['1', 'split', 'race', 'final', 'final_split', 'final_race'].includes(DEMO_PARAM);
+  const IS_DEMO = ['1', 'split', 'race', 'final', 'final_split', 'final_race', 'optimizer', 'optimizer_questions'].includes(DEMO_PARAM);
 
   const app = {
     state: null,
@@ -31,6 +31,11 @@
     atIndex: 0,
     atTokenStart: -1,
     confirmCallback: null,
+    optimizerExpanded: false,
+    optimizerView: 'optimized',
+    optimizerEditing: false,
+    optimizerAnswers: {},
+    lastOptimizerRunId: '',
   };
 
   function lsGet(key) {
@@ -817,12 +822,246 @@
     return hits;
   }
 
-  // ---------- Rendering: Brain Pane ----------
+  // ---------- Rendering: Brain Pane & Prompt Optimizer ----------
+  function formatPlannerInputClient(opt) {
+    if (!opt) return '';
+    const status = String(opt.status || 'skipped');
+    const base = String(opt.effective_prompt || opt.optimized_prompt || '').trim();
+    const parts = base ? [base] : [];
+    const clar = String(opt.clarifications_text || '').trim();
+    if (clar) parts.push(`Clarifications:\n${clar}`);
+    if (status === 'done' || status === 'repaired') {
+      const val = (opt.validation || []).map((v) => String(v || '').trim()).filter(Boolean);
+      if (val.length) parts.push(`Acceptance criteria:\n${val.slice(0, 8).map((v) => `- ${v}`).join('\n')}`);
+      const tf = (opt.target_files || []).map((t) => String(t || '').trim()).filter(Boolean);
+      if (tf.length) parts.push(`Target file hints: ${tf.slice(0, 10).join(', ')}`);
+    }
+    return redactText(parts.join('\n\n'));
+  }
+
+  function optimizerStatusInfo(opt) {
+    const status = String((opt && opt.status) || 'idle');
+    const reason = String((opt && opt.reason) || '').trim();
+    if (status === 'done') return { label: 'Optimized', kind: 'ok' };
+    if (status === 'repaired') {
+      const r = /repaired/i.test(reason) ? reason.replace(/^./, (c) => c.toUpperCase()) : 'Repaired';
+      return { label: r, kind: 'warn' };
+    }
+    if (status === 'passthrough') return { label: 'Passthrough', kind: 'idle' };
+    if (status === 'rejected') return { label: 'Rejected', kind: 'warn' };
+    if (status === 'failed') return { label: 'Failed', kind: 'fail' };
+    if (status === 'running') return { label: 'Optimizing...', kind: 'running' };
+    if (status === 'skipped') {
+      const clean = reason.replace(/^Optimizer skipped:\s*/i, '');
+      return { label: clean ? `Skipped: ${clean}` : 'Skipped', kind: 'idle' };
+    }
+    return { label: status, kind: 'idle' };
+  }
+
+  function buildOptimizerCardEl(opt, b, st, lockedOther) {
+    const det = document.createElement('details');
+    det.id = 'brain-optimizer-card';
+    det.className = 'optimizer-card';
+    det.open = Boolean(app.optimizerExpanded || app.optimizerEditing);
+    det.addEventListener('toggle', () => {
+      app.optimizerExpanded = det.open;
+    });
+
+    const sum = document.createElement('summary');
+    sum.className = 'opt-summary';
+    const left = C.make('span', 'opt-summary-left');
+    left.appendChild(C.make('strong', '', 'Prompt optimizer'));
+    const sInfo = optimizerStatusInfo(opt);
+    const chip = C.make('span', 'status-chip', sInfo.label);
+    chip.setAttribute('data-kind', sInfo.kind);
+    chip.title = opt.reason || sInfo.label;
+    left.appendChild(chip);
+
+    const right = C.make('span', 'opt-summary-right');
+    const origTok = Number(opt.original_tokens || 0);
+    const optTok = Number(opt.optimized_tokens || origTok || 0);
+    if (origTok > 0) {
+      const tokEl = C.make('span', 'mono fs-meta', `~${origTok.toLocaleString()} -> ~${optTok.toLocaleString()} tok`);
+      tokEl.title = 'Estimated tokens (original -> planner input)';
+      right.appendChild(tokEl);
+    }
+    if (opt.complexity && !['idle', 'skipped', 'running'].includes(opt.status)) {
+      const cPill = C.make('span', 'pill', opt.complexity);
+      cPill.title = `Estimated complexity: ${opt.complexity}`;
+      right.appendChild(cPill);
+    }
+    sum.appendChild(left);
+    sum.appendChild(right);
+    det.appendChild(sum);
+
+    const body = C.make('div', 'opt-body');
+    const engText = opt.engine || (opt.model ? `Optimizer (model ${opt.model})` : '');
+    if (engText || opt.reason) {
+      const metaRow = C.make('div', 'btn-row');
+      if (engText) {
+        const eng = C.make('span', 'pill msg-engine', engText);
+        eng.title = engText;
+        metaRow.appendChild(eng);
+      }
+      if (opt.reason) {
+        const rEl = C.make('span', 'fs-meta', redactText(opt.reason));
+        metaRow.appendChild(rEl);
+      }
+      body.appendChild(metaRow);
+    }
+
+    const addSection = (title, value) => {
+      if (Array.isArray(value)) {
+        const clean = value.map((x) => redactText(String(x || '').trim())).filter(Boolean);
+        if (!clean.length) return;
+        const sec = C.make('div', 'opt-sec');
+        sec.appendChild(C.make('strong', '', title));
+        const ul = document.createElement('ul');
+        ul.className = 'opt-list';
+        clean.forEach((item) => ul.appendChild(C.make('li', '', item)));
+        sec.appendChild(ul);
+        body.appendChild(sec);
+      } else if (String(value || '').trim()) {
+        const sec = C.make('div', 'opt-sec');
+        sec.appendChild(C.make('strong', '', title));
+        sec.appendChild(C.make('div', '', redactText(String(value).trim())));
+        body.appendChild(sec);
+      }
+    };
+
+    addSection('Objective', opt.objective);
+    addSection('Constraints', opt.constraints);
+    addSection('Assumptions', opt.assumptions);
+    addSection('Missing info', opt.unresolved);
+    addSection('Acceptance criteria', opt.validation);
+
+    if (opt.status !== 'running') {
+      const vHead = C.make('div', 'opt-viewer-head');
+      vHead.appendChild(C.make('strong', '', 'Planner input'));
+      const seg = C.make('div', 'seg-group');
+      seg.setAttribute('role', 'group');
+      seg.setAttribute('aria-label', 'Prompt view mode');
+      const pre = C.make('pre', 'pre-block opt-preview-pre');
+      pre.id = 'opt-preview-pre';
+
+      const viewText = (mode) => {
+        if (mode === 'original') return redactText(b.original_prompt || b.active_prompt || '(empty)');
+        if (mode === 'diff') return redactText(opt.diff || 'No diff (original used verbatim).');
+        return formatPlannerInputClient(opt) || redactText(b.original_prompt || '(empty)');
+      };
+
+      const views = [
+        { id: 'optimized', label: 'Optimized' },
+        { id: 'original', label: 'Original' },
+        { id: 'diff', label: 'Diff' },
+      ];
+      views.forEach((v) => {
+        const bTab = C.make('button', 'seg-btn seg-xs' + (app.optimizerView === v.id ? ' is-active' : ''), v.label);
+        bTab.id = `opt-tab-${v.id}`;
+        bTab.type = 'button';
+        bTab.setAttribute('aria-pressed', app.optimizerView === v.id ? 'true' : 'false');
+        bTab.addEventListener('click', () => {
+          app.optimizerView = v.id;
+          qa('.seg-btn', seg).forEach((x) => {
+            const on = x.id === bTab.id;
+            x.classList.toggle('is-active', on);
+            x.setAttribute('aria-pressed', on ? 'true' : 'false');
+          });
+          pre.textContent = viewText(v.id);
+        });
+        seg.appendChild(bTab);
+      });
+      vHead.appendChild(seg);
+      body.appendChild(vHead);
+      pre.textContent = viewText(app.optimizerView);
+      body.appendChild(pre);
+    }
+
+    const canReplan = (
+      !['Running', 'Comparing'].includes(st.run_state)
+      && !['Dispatch', 'Review', 'Final'].includes(b.stage)
+      && !(st.agents || []).some((a) => a.status && a.status !== 'idle')
+      && opt.status !== 'running'
+    );
+    if (canReplan && b.original_prompt) {
+      if (app.optimizerEditing) {
+        const editBox = C.make('div', 'editable-box opt-edit-box', opt.effective_prompt || opt.optimized_prompt || b.original_prompt || '');
+        editBox.id = 'opt-edit-box';
+        editBox.contentEditable = lockedOther ? 'false' : 'true';
+        editBox.setAttribute('role', 'textbox');
+        editBox.setAttribute('aria-label', 'Edit optimized prompt');
+        body.appendChild(editBox);
+
+        const eRow = C.make('div', 'btn-row');
+        const saveBtn = C.make('button', 'btn btn-xs btn-primary', 'Re-plan with edit');
+        saveBtn.id = 'opt-replan-save-btn';
+        saveBtn.type = 'button';
+        saveBtn.disabled = lockedOther;
+        saveBtn.addEventListener('click', async () => {
+          const txt = (editBox.textContent || '').trim();
+          if (!txt) { showError('Edited prompt cannot be empty'); return; }
+          try {
+            app.optimizerEditing = false;
+            app.state = await postJson('/api/optimizer/replan', { prompt: txt }, saveBtn);
+            renderAll();
+            toast('Re-planning from edited prompt...');
+          } catch (err) { showError(err.message); }
+        });
+        const cancelBtn = C.make('button', 'btn btn-xs', 'Cancel');
+        cancelBtn.id = 'opt-replan-cancel-btn';
+        cancelBtn.type = 'button';
+        cancelBtn.addEventListener('click', () => {
+          app.optimizerEditing = false;
+          renderBrainPane();
+        });
+        eRow.appendChild(saveBtn);
+        eRow.appendChild(cancelBtn);
+        body.appendChild(eRow);
+      } else {
+        const actRow = C.make('div', 'btn-row');
+        const useOrigBtn = C.make('button', 'btn btn-xs', 'Use original instead');
+        useOrigBtn.id = 'opt-use-orig-btn';
+        useOrigBtn.type = 'button';
+        useOrigBtn.disabled = lockedOther;
+        useOrigBtn.title = 'Re-run Brain planner with the raw unmodified prompt';
+        useOrigBtn.addEventListener('click', async () => {
+          try {
+            app.state = await postJson('/api/optimizer/replan', { use_original: true }, useOrigBtn);
+            renderAll();
+            toast('Re-planning from original prompt...');
+          } catch (err) { showError(err.message); }
+        });
+        const editOptBtn = C.make('button', 'btn btn-xs', 'Edit optimized prompt');
+        editOptBtn.id = 'opt-edit-btn';
+        editOptBtn.type = 'button';
+        editOptBtn.disabled = lockedOther;
+        editOptBtn.addEventListener('click', () => {
+          app.optimizerEditing = true;
+          app.optimizerExpanded = true;
+          renderBrainPane();
+          $('opt-edit-box')?.focus();
+        });
+        actRow.appendChild(useOrigBtn);
+        actRow.appendChild(editOptBtn);
+        body.appendChild(actRow);
+      }
+    }
+
+    det.appendChild(body);
+    return det;
+  }
+
   function renderBrainPane() {
     const st = app.state;
     if (!st) return;
     const b = st.brain || {};
     const link = b.link || {};
+
+    if (st.run_id && st.run_id !== app.lastOptimizerRunId) {
+      app.lastOptimizerRunId = st.run_id;
+      app.optimizerAnswers = {};
+      app.optimizerEditing = false;
+    }
 
     const modeSel = $('brain-mode-select');
     if (modeSel) {
@@ -832,10 +1071,16 @@
     const modSel = $('brain-model-select');
     if (modSel) populateModelSelect(modSel, b.model, false);
 
+    const opt = b.optimizer || {};
+    const isOptimizing = opt.status === 'running' || b.review_status === 'Optimizing...';
     const activeIdx = Math.max(0, STEPS.indexOf(b.stage || 'Clarify'));
     qa('#brain-stepper .step-item').forEach((li, idx) => {
       li.classList.toggle('is-done', idx < activeIdx || (st.run_state === 'Done' && idx <= activeIdx));
       li.classList.toggle('is-active', idx === activeIdx && st.run_state !== 'Done');
+      if (idx === 0) {
+        li.textContent = (isOptimizing && activeIdx === 0) ? 'Optimizing...' : 'Clarify';
+        li.title = (isOptimizing && activeIdx === 0) ? 'Clarify — Optimizing prompt...' : 'Clarify';
+      }
     });
 
     const statusTxt = $('brain-status-text');
@@ -851,21 +1096,31 @@
     if (resendBtn) {
       resendBtn.hidden = !b.review_error;
     }
+
+    const lockedOther = isLockedByOtherTab(st);
     if (autoApproveSw) {
       const on = Boolean(st.auto_approve);
       autoApproveSw.setAttribute('aria-checked', on ? 'true' : 'false');
+      autoApproveSw.disabled = lockedOther;
       const pill = autoApproveSw.querySelector('.switch-pill');
       if (pill) pill.textContent = on ? 'On' : 'Off';
     }
     if (autoRetrySw) {
       const on = Boolean(st.auto_retry);
       autoRetrySw.setAttribute('aria-checked', on ? 'true' : 'false');
+      autoRetrySw.disabled = lockedOther;
       const pill = autoRetrySw.querySelector('.switch-pill');
       if (pill) pill.textContent = on ? 'On' : 'Off';
     }
+    const curOptMode = String(st.optimizer_mode || opt.mode || 'auto').toLowerCase();
+    qa('[data-opt-mode]').forEach((btn) => {
+      const on = btn.getAttribute('data-opt-mode') === curOptMode;
+      btn.classList.toggle('is-active', on);
+      btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+      btn.disabled = lockedOther;
+    });
 
     const tabBanner = $('second-tab-banner');
-    const lockedOther = isLockedByOtherTab(st);
     if (tabBanner) tabBanner.hidden = !lockedOther;
     const composerIn = $('brain-input');
     const composerSend = $('brain-send-btn');
@@ -885,7 +1140,9 @@
     const msgBox = $('brain-messages');
     if (msgBox) {
       C.clearEl(msgBox);
-      if (!(b.messages || []).length) {
+      const showOptCard = Boolean(opt && opt.status && opt.status !== 'idle');
+      let optInserted = false;
+      if (!(b.messages || []).length && !showOptCard) {
         const welcome = C.make('div', 'msg msg-brain');
         welcome.appendChild(C.make('div', 'msg-meta', 'Brain'));
         welcome.appendChild(C.make('div', '', 'Describe a coding goal below, attach context files (+ Add / @ / drop), and approve the plan.'));
@@ -924,7 +1181,127 @@
           card.appendChild(metaRow);
           card.appendChild(C.make('div', '', m.text || ''));
           msgBox.appendChild(card);
+          if (showOptCard && !optInserted && m.sender === 'user') {
+            msgBox.appendChild(buildOptimizerCardEl(opt, b, st, lockedOther));
+            optInserted = true;
+          }
         });
+        if (showOptCard && !optInserted) {
+          msgBox.appendChild(buildOptimizerCardEl(opt, b, st, lockedOther));
+        }
+      }
+    }
+
+    const hintWrap = $('brain-optimizer-hints');
+    if (hintWrap) {
+      C.clearEl(hintWrap);
+      const showHint = Boolean(opt && ['done', 'repaired', 'passthrough'].includes(opt.status) && opt.hints);
+      hintWrap.hidden = !showHint;
+      if (showHint) {
+        const sugMode = opt.hints.suggested_mode === 'race' ? 'race' : 'split';
+        const modeLbl = sugMode === 'race' ? 'Race' : 'Split';
+        const secN = Math.max(1, Number(opt.hints.suggested_sections || 1));
+        const hBtn = C.make('button', 'btn btn-xs opt-hint-chip', `Suggested: ${modeLbl} (${secN} section${secN === 1 ? '' : 's'})`);
+        hBtn.id = 'opt-hint-mode-btn';
+        hBtn.type = 'button';
+        const busyRun = ['Running', 'Comparing'].includes(st.run_state) || ['Dispatch', 'Review', 'Final'].includes(b.stage);
+        hBtn.disabled = lockedOther || busyRun;
+        hBtn.title = `Click to switch comparison mode to ${modeLbl} (advisory hint only)`;
+        hBtn.addEventListener('click', async () => {
+          try {
+            app.state = await postJson('/api/comp/mode', { mode: sugMode }, hBtn);
+            renderTopbar();
+            renderOutput();
+            toast(`Switched mode to ${modeLbl}`);
+          } catch (err) { showError(err.message); }
+        });
+        hintWrap.appendChild(hBtn);
+      }
+    }
+
+    const qWrap = $('brain-optimizer-questions');
+    if (qWrap) {
+      C.clearEl(qWrap);
+      const qs = (opt && Array.isArray(opt.questions)) ? opt.questions.slice(0, 3) : [];
+      qWrap.hidden = !qs.length;
+      if (qs.length) {
+        const qHead = C.make('strong', '', 'Clarifying questions (1 round)');
+        qWrap.appendChild(qHead);
+        const submitBtn = C.make('button', 'btn btn-xs btn-primary', 'Apply answers & plan');
+        submitBtn.id = 'opt-submit-answers-btn';
+        submitBtn.type = 'button';
+
+        const refreshSubmitDisabled = () => {
+          const count = Object.values(app.optimizerAnswers || {}).filter((v) => String(v || '').trim()).length;
+          submitBtn.disabled = lockedOther || count === 0;
+        };
+
+        qs.forEach((qObj, qIdx) => {
+          const qTxt = String(qObj.q || '').trim();
+          const block = C.make('div', 'opt-q-block');
+          block.appendChild(C.make('div', 'opt-q-text', qTxt));
+          const optsRow = C.make('div', 'opt-q-opts');
+          (qObj.options || []).slice(0, 4).forEach((optTxt, oIdx) => {
+            const btn = C.make('button', 'chip-choice opt-q-chip', optTxt);
+            btn.type = 'button';
+            btn.setAttribute('data-q-index', String(qIdx));
+            btn.setAttribute('data-opt-index', String(oIdx));
+            const active = app.optimizerAnswers[qTxt] === optTxt;
+            btn.classList.toggle('is-selected', active);
+            btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+            btn.disabled = lockedOther;
+            btn.addEventListener('click', () => {
+              if (app.optimizerAnswers[qTxt] === optTxt) {
+                delete app.optimizerAnswers[qTxt];
+              } else {
+                app.optimizerAnswers[qTxt] = optTxt;
+              }
+              qa('.opt-q-chip', optsRow).forEach((sib) => {
+                const on = app.optimizerAnswers[qTxt] === sib.textContent;
+                sib.classList.toggle('is-selected', on);
+                sib.setAttribute('aria-pressed', on ? 'true' : 'false');
+              });
+              refreshSubmitDisabled();
+            });
+            optsRow.appendChild(btn);
+          });
+          block.appendChild(optsRow);
+          qWrap.appendChild(block);
+        });
+
+        const assumpList = (opt.assumptions || []).map((a) => redactText(String(a || '').trim())).filter(Boolean);
+        if (assumpList.length) {
+          qWrap.appendChild(C.make('div', 'opt-assumptions-note', `Assumptions if skipped: ${assumpList.join('; ')}`));
+        }
+
+        const actRow = C.make('div', 'opt-q-actions');
+        refreshSubmitDisabled();
+        submitBtn.addEventListener('click', async () => {
+          const payloadAns = {};
+          Object.entries(app.optimizerAnswers || {}).forEach(([k, v]) => {
+            if (String(v || '').trim()) payloadAns[k] = v;
+          });
+          try {
+            app.state = await postJson('/api/optimizer/answer', { answers: payloadAns }, submitBtn);
+            app.optimizerAnswers = {};
+            renderAll();
+          } catch (err) { showError(err.message); }
+        });
+        const assumpBtn = C.make('button', 'btn btn-xs', 'Proceed with assumptions');
+        assumpBtn.id = 'opt-proceed-assumptions-btn';
+        assumpBtn.type = 'button';
+        assumpBtn.disabled = lockedOther;
+        assumpBtn.title = assumpList.length ? `Assumptions: ${assumpList.join('; ')}` : 'Proceed using default assumptions';
+        assumpBtn.addEventListener('click', async () => {
+          try {
+            app.state = await postJson('/api/optimizer/answer', { proceed_with_assumptions: true }, assumpBtn);
+            app.optimizerAnswers = {};
+            renderAll();
+          } catch (err) { showError(err.message); }
+        });
+        actRow.appendChild(submitBtn);
+        actRow.appendChild(assumpBtn);
+        qWrap.appendChild(actRow);
       }
     }
 
@@ -1830,11 +2207,15 @@
       toast(`Removed ${app.state.demo_undo.agent_name}`, { duration: 60000, onUndo: async () => toast('Restored agent') });
     }
     const hydroTag = IS_DEMO
-      ? (DEMO_PARAM === 'final_race' || (DEMO_PARAM === 'final' && DEMO_MODE_PARAM === 'race')
-        ? 'demo-final-race'
-        : (DEMO_PARAM === 'final' || DEMO_PARAM === 'final_split'
-          ? 'demo-final'
-          : (DEMO_PARAM === 'race' ? 'demo-race' : 'demo')))
+      ? (DEMO_PARAM === 'optimizer_questions'
+        ? 'demo-optimizer-questions'
+        : (DEMO_PARAM === 'optimizer'
+          ? 'demo-optimizer'
+          : (DEMO_PARAM === 'final_race' || (DEMO_PARAM === 'final' && DEMO_MODE_PARAM === 'race')
+            ? 'demo-final-race'
+            : (DEMO_PARAM === 'final' || DEMO_PARAM === 'final_split'
+              ? 'demo-final'
+              : (DEMO_PARAM === 'race' ? 'demo-race' : 'demo')))))
       : 'live';
     document.body.dataset.hydrated = hydroTag;
   }
@@ -1893,6 +2274,28 @@
       if (d.link) app.state.brain.link = d.link;
       if (window.innerWidth < 1100 && !app.drawerOpen) app.unreadBrainCount += 1;
       renderTopbar();
+      renderBrainPane();
+    });
+
+    es.addEventListener('optimizer.started', (ev) => {
+      const d = JSON.parse(ev.data || '{}');
+      if (!app.state || !app.state.brain) return;
+      app.state.brain.review_status = 'Optimizing...';
+      app.state.brain.optimizer = Object.assign(app.state.brain.optimizer || {}, {
+        status: 'running',
+        model: d.model || '',
+        mode: d.mode || 'auto',
+        engine: d.model ? `Optimizer (model ${d.model})` : 'Optimizer',
+        original_tokens: d.original_tokens || 0,
+      });
+      renderBrainPane();
+    });
+
+    es.addEventListener('optimizer.done', (ev) => {
+      const d = JSON.parse(ev.data || '{}');
+      if (!app.state || !app.state.brain || !d.optimizer) return;
+      app.state.brain.optimizer = d.optimizer;
+      app.optimizerEditing = false;
       renderBrainPane();
     });
 
@@ -2165,6 +2568,18 @@
         app.state = await postJson('/api/brain/config', { auto_retry: next }, $('auto-retry-switch'));
         renderBrainPane();
       } catch (err) { showError(err.message); }
+    });
+
+    qa('[data-opt-mode]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const mode = btn.getAttribute('data-opt-mode');
+        if (!mode) return;
+        try {
+          app.state = await postJson('/api/brain/config', { optimizer_mode: mode }, btn);
+          renderBrainPane();
+          toast(`Optimizer mode: ${mode}`);
+        } catch (err) { showError(err.message, 'Retry optimizer setting'); }
+      });
     });
 
     $('brain-resend-btn')?.addEventListener('click', async () => {

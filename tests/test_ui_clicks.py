@@ -394,6 +394,75 @@ class UIClickTests(unittest.TestCase):
 
         self._assert_no_console_errors()
 
+    def test_optimizer_ui_flows(self) -> None:
+        self.cdp.send("Emulation.setDeviceMetricsOverride", {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+        self.cdp.send("Page.navigate", {"url": f"http://127.0.0.1:{self.port}/"})
+        self.cdp.wait_js("document.body && document.body.dataset.hydrated === 'live'")
+
+        # 1. Settings popover Optimizer mode toggle persists across page reload
+        self.cdp.eval_js("document.getElementById('brain-settings-btn').click()")
+        self.cdp.wait_js("!document.getElementById('brain-settings-popover').hidden")
+        self.cdp.eval_js("document.getElementById('opt-mode-always').click()")
+        self.cdp.wait_js("(async () => { const s = await (await fetch('/api/state')).json(); return s.optimizer_mode === 'always'; })()")
+        self.cdp.send("Page.reload")
+        self.cdp.wait_js("document.body && document.body.dataset.hydrated === 'live'")
+        self.cdp.eval_js("document.getElementById('brain-settings-btn').click()")
+        self.cdp.wait_js("!document.getElementById('brain-settings-popover').hidden && document.getElementById('opt-mode-always').classList.contains('is-active') && document.getElementById('opt-mode-always').getAttribute('aria-pressed') === 'true'")
+        self.cdp.eval_js("document.getElementById('brain-settings-btn').click()")
+        self.cdp.wait_js("document.getElementById('brain-settings-popover').hidden")
+
+        # 2. Submit prompt -> Prompt optimizer card (collapsed) + Question chips
+        self.cdp.eval_js("""(() => {
+          const el = document.getElementById('brain-input');
+          el.value = 'Add JSON parser support in app.py [FAKE_OPT_QUESTIONS]';
+          document.getElementById('brain-send-btn').click();
+        })()""")
+        self.cdp.wait_js("Boolean(document.getElementById('brain-optimizer-card')) && !document.getElementById('brain-optimizer-questions').hidden && document.querySelectorAll('#brain-optimizer-questions .opt-q-chip').length >= 2")
+        self.assertFalse(bool(self.cdp.eval_js("document.getElementById('brain-optimizer-card').open")))
+
+        # 3. Expand & collapse card, switch Optimized | Original | Diff tabs
+        self.cdp.eval_js("document.querySelector('#brain-optimizer-card > summary').click()")
+        self.cdp.wait_js("Boolean(document.getElementById('brain-optimizer-card').open) && Boolean(document.getElementById('opt-preview-pre'))")
+        self.cdp.eval_js("document.querySelector('#brain-optimizer-card > summary').click()")
+        self.cdp.wait_js("!document.getElementById('brain-optimizer-card').open")
+        self.cdp.eval_js("document.querySelector('#brain-optimizer-card > summary').click()")
+        self.cdp.wait_js("Boolean(document.getElementById('brain-optimizer-card').open)")
+
+        opt_txt = self.cdp.eval_js("document.getElementById('opt-preview-pre').textContent")
+        self.assertIn("Acceptance criteria:", opt_txt)
+        self.cdp.eval_js("document.getElementById('opt-tab-original').click()")
+        orig_txt = self.cdp.eval_js("document.getElementById('opt-preview-pre').textContent")
+        self.assertIn("Add JSON parser support in app.py", orig_txt)
+        self.cdp.eval_js("document.getElementById('opt-tab-diff').click()")
+        diff_txt = self.cdp.eval_js("document.getElementById('opt-preview-pre').textContent")
+        self.assertTrue(len(diff_txt) > 0)
+        self.cdp.eval_js("document.getElementById('opt-tab-optimized').click()")
+
+        # 4. Answer a question chip -> Apply answers & plan -> Plan proposed
+        self.cdp.eval_js("document.querySelector('#brain-optimizer-questions .opt-q-chip').click()")
+        self.cdp.wait_js("document.querySelector('#brain-optimizer-questions .opt-q-chip').classList.contains('is-selected') && !document.getElementById('opt-submit-answers-btn').disabled")
+        self.cdp.eval_js("document.getElementById('opt-submit-answers-btn').click()")
+        self.cdp.wait_js("document.getElementById('brain-optimizer-questions').hidden && !document.getElementById('brain-plan-card').hidden")
+
+        # 5. "Use original instead" re-plans from original
+        self.cdp.wait_js("Boolean(document.getElementById('opt-use-orig-btn'))")
+        self.cdp.eval_js("document.getElementById('opt-use-orig-btn').click()")
+        self.cdp.wait_js("document.getElementById('brain-optimizer-card').textContent.includes('Skipped') && !document.getElementById('brain-plan-card').hidden")
+
+        # 6. Second prompt -> "Proceed with assumptions" lists assumptions & proceeds
+        self.cdp.eval_js("""(() => {
+          const el = document.getElementById('brain-input');
+          el.value = 'Update helpers in app.py [FAKE_OPT_QUESTIONS]';
+          document.getElementById('brain-send-btn').click();
+        })()""")
+        self.cdp.wait_js("!document.getElementById('brain-optimizer-questions').hidden && Boolean(document.getElementById('opt-proceed-assumptions-btn'))")
+        assump_note = self.cdp.eval_js("document.querySelector('#brain-optimizer-questions .opt-assumptions-note')?.textContent || ''")
+        self.assertIn("Raise ValueError", assump_note)
+        self.cdp.eval_js("document.getElementById('opt-proceed-assumptions-btn').click()")
+        self.cdp.wait_js("document.getElementById('brain-optimizer-questions').hidden && !document.getElementById('brain-plan-card').hidden")
+
+        self._assert_no_console_errors()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

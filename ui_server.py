@@ -86,11 +86,12 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         if denied := _check_origin(request):
             return denied
         demo_q = (request.query_params.get("demo") or "").strip().lower()
-        if demo_q in ("1", "split", "race", "final", "final_split", "final_race"):
+        if demo_q in ("1", "split", "race", "final", "final_split", "final_race", "optimizer", "optimizer_questions"):
             mode_param = (request.query_params.get("mode") or "").strip().lower()
             is_final = demo_q in ("final", "final_split", "final_race")
             mode = "race" if (demo_q in ("race", "final_race") or mode_param == "race") else "split"
-            return JSONResponse(st.get_demo_state(mode=mode, final=is_final))
+            opt_demo = demo_q if demo_q in ("optimizer", "optimizer_questions") else ""
+            return JSONResponse(st.get_demo_state(mode=mode, final=is_final, optimizer_demo=opt_demo))
         refresh = request.query_params.get("refresh") == "1"
         return JSONResponse(st.get_state(refresh_link=refresh))
 

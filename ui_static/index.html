@@ -219,6 +219,14 @@
               <span>Auto-retry worker</span>
               <span class="switch-pill">Off</span>
             </button>
+            <div class="settings-opt-row" role="group" aria-label="Prompt optimizer mode">
+              <span class="settings-opt-lbl">Optimizer</span>
+              <div class="seg-group settings-opt-seg">
+                <button id="opt-mode-off" class="seg-btn seg-xs" type="button" data-opt-mode="off" aria-pressed="false">Off</button>
+                <button id="opt-mode-auto" class="seg-btn seg-xs is-active" type="button" data-opt-mode="auto" aria-pressed="true">Auto</button>
+                <button id="opt-mode-always" class="seg-btn seg-xs" type="button" data-opt-mode="always" aria-pressed="false">Always</button>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -240,6 +248,8 @@
 
       <div id="brain-scroll" class="pane-body brain-scroll">
         <div id="brain-messages" class="brain-messages" aria-live="polite"></div>
+        <div id="brain-optimizer-hints" class="optimizer-hints" role="group" aria-label="Optimizer suggestions" hidden></div>
+        <div id="brain-optimizer-questions" class="optimizer-questions" role="region" aria-label="Clarifying questions" hidden></div>
         <div id="brain-chips" class="choice-chips" role="group" aria-label="Quick choices" hidden></div>
         <section id="brain-plan-card" class="plan-card" aria-label="Proposed execution plan" hidden></section>
       </div>

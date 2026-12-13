@@ -375,8 +375,8 @@ class SessionStore:
                 return self._antigravity, link
             return self._standalone, link
 
-    def get_demo_state(self, mode: str = "split", final: bool = False) -> dict:
-        """Return deterministic rich demo state for ?demo=1|race|final|final_race layout checks."""
+    def get_demo_state(self, mode: str = "split", final: bool = False, optimizer_demo: str = "") -> dict:
+        """Return deterministic rich demo state for ?demo=1|race|final|final_race|optimizer|optimizer_questions."""
         long_model = "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning-super-long-enterprise-preview-v2.5"
         long_path = "src/services/authentication/providers/very_long_nested_directory_name/oauth2_pkce_token_refresh_handler_implementation.py"
         long_logs = [f"[{i:02d}:12] [opencode] Step {i}: inspecting workspace and validating {long_path}" for i in range(1, 56)]
@@ -538,6 +538,122 @@ class SessionStore:
         ]
         ctx_stats = {"count": 2, "total_size": 37200, "total_tokens": 9300, "budget_tokens": fs_utils.get_context_token_budget(), "over_budget": False}
 
+        opt_state = optimizer.empty_optimizer_state(mode="auto")
+        orig_prompt_val = goal_prompt
+        plan_obj = {"approved": True, "rows": rows}
+        att_pane = "output"
+
+        if optimizer_demo in ("optimizer", "optimizer_questions"):
+            self._annotate_plan_rows(rows, None)
+            orig_prompt_val = (
+                f"Please update our OAuth 2.1 PKCE token refresh flow across {long_path}, "
+                "src/api/routes.py, and tests/test_auth_flow.py. Validate S256 verifier hashes "
+                "before minting tokens, enforce a 300s refresh token TTL, keep existing /login "
+                "JSON response fields backward compatible, and verify with unittest."
+            )
+            opt_prompt_txt = (
+                f"Implement OAuth 2.1 PKCE S256 validation and 300s refresh token TTL across {long_path}, "
+                "src/api/routes.py, and tests/test_auth_flow.py while preserving /login response compatibility."
+            )
+            opt_diff = optimizer.compute_prompt_diff(orig_prompt_val, opt_prompt_txt)
+            opt_model_demo = "google/gemini-3.5-flash-lite"
+            is_q_demo = optimizer_demo == "optimizer_questions"
+            opt_questions = (
+                [
+                    {
+                        "q": "Expire old refresh tokens immediately on rotation or keep a 30s grace window?",
+                        "options": ["Expire immediately", "30s grace window", "Configurable TTL"],
+                    },
+                    {
+                        "q": "Enforce PKCE S256 verification on /refresh as well as /login?",
+                        "options": ["Both /login and /refresh", "Only /login"],
+                    },
+                ]
+                if is_q_demo
+                else []
+            )
+            opt_state = {
+                "status": "done",
+                "reason": "",
+                "mode": "auto",
+                "model": opt_model_demo,
+                "engine": f"Optimizer (model {opt_model_demo})",
+                "question_round_used": is_q_demo,
+                "original_tokens": 1240,
+                "optimized_tokens": 610,
+                "complexity": "medium",
+                "hints": {
+                    "reasoning_depth": "medium",
+                    "needs_tools_or_research": False,
+                    "parallelizable": True,
+                    "suggested_sections": 3,
+                    "suggested_mode": "split",
+                },
+                "objective": "Implement OAuth 2.1 PKCE S256 verification and 300s refresh token TTL without breaking /login responses.",
+                "constraints": [
+                    "Enforce 300s refresh token TTL",
+                    "Keep existing /login JSON response fields backward compatible",
+                ],
+                "assumptions": [
+                    "Expire previous refresh tokens immediately on rotation",
+                    "Enforce PKCE S256 check on both /login and /refresh",
+                ],
+                "unresolved": (
+                    ["Refresh token revocation grace window not specified."]
+                    if is_q_demo
+                    else []
+                ),
+                "questions": opt_questions,
+                "answers": {},
+                "validation": [
+                    "PKCE S256 verifier validated before refresh minting",
+                    "Refresh tokens enforce 300s expiry",
+                    "tests/test_auth_flow.py integration tests pass",
+                ],
+                "dropped": [],
+                "target_files": [long_path, "src/api/routes.py", "tests/test_auth_flow.py"],
+                "verbatim": ["OAuth 2.1", "S256", "300s", "/login", "/refresh", "src/api/routes.py", "tests/test_auth_flow.py"],
+                "optimized_prompt": opt_prompt_txt,
+                "effective_prompt": opt_prompt_txt,
+                "diff": opt_diff,
+            }
+            for ag in agents:
+                ag["status"] = "idle"
+                ag["logs"] = []
+                ag["log_count"] = 0
+                ag["files_changed"] = []
+                ag["lines_added"] = 0
+                ag["lines_deleted"] = 0
+                ag["diff"] = ""
+                ag["duration_sec"] = 0.0
+                ag["started_at"] = 0.0
+                ag["verify_exit_code"] = None
+                ag["verify_error"] = ""
+                ag["retry_feedback"] = ""
+                if is_q_demo:
+                    ag["subtask"] = ""
+                    ag["assigned"] = False
+            goal_prompt = opt_prompt_txt
+            msgs = [{"id": "m1", "sender": "user", "text": orig_prompt_val, "kind": "text", "ts": "12:10:01"}]
+            if is_q_demo:
+                stage = "Clarify"
+                run_state = "Clarifying"
+                review_status = "Clarifying questions ready"
+                plan_obj = None
+            else:
+                stage = "Plan"
+                run_state = "Planning"
+                review_status = "Plan ready"
+                plan_obj = {"approved": False, "rows": rows}
+                msgs.append({"id": "m2", "sender": "brain", "text": "Proposed 3-section Split plan from optimized prompt.", "kind": "text", "engine": f"Brain (model {long_model})", "ts": "12:10:04"})
+            comp = None
+            comp_report = None
+            final_txt = ""
+            out_tab = "verdict"
+            banner_err = None
+            demo_undo = None
+            att_pane = "brain"
+
         return {
             "run_id": "demo0001",
             "project_name": self.cwd.name,
@@ -550,6 +666,8 @@ class SessionStore:
             "auto_approve": False,
             "auto_retry": False,
             "max_retries": 2,
+            "optimizer_mode": "auto",
+            "optimizer_model": "auto",
             "brain": {
                 "adapter_pref": "auto",
                 "model": long_model,
@@ -560,8 +678,10 @@ class SessionStore:
                 "choice_chips": [],
                 "context_files": ctx_items,
                 "context_stats": ctx_stats,
-                "plan": {"approved": True, "rows": rows},
+                "plan": plan_obj,
+                "original_prompt": orig_prompt_val,
                 "active_prompt": goal_prompt,
+                "optimizer": opt_state,
                 "link": self._antigravity.check_link(str(self.cwd)),
             },
             "agents": agents,
@@ -570,15 +690,15 @@ class SessionStore:
             "output": {
                 "active_tab": out_tab,
                 "final_text": final_txt,
-                "verdict": comp["summary"],
-                "diff": comp["diff"],
-                "verify_log": comp["verify_log"],
-                "staged_files": comp.get("staged_files") or [],
-                "staged_unverified": bool(comp.get("staged_unverified", False)),
-                "apply_files": [s["path"] for s in (comp.get("staged_files") or [])] or [long_path, "src/api/routes.py", "tests/test_auth_flow.py"],
+                "verdict": comp["summary"] if comp else "Run not executed yet.",
+                "diff": (comp.get("diff") or "") if comp else "",
+                "verify_log": (comp.get("verify_log") or "") if comp else "",
+                "staged_files": (comp.get("staged_files") or []) if comp else [],
+                "staged_unverified": bool(comp.get("staged_unverified", False)) if comp else False,
+                "apply_files": ([s["path"] for s in (comp.get("staged_files") or [])] or [long_path, "src/api/routes.py", "tests/test_auth_flow.py"]) if comp else [],
                 "applied": False,
             },
-            "attention_pane": "output",
+            "attention_pane": att_pane,
             "banner_error": banner_err,
             "projects": _discover_projects(self.cwd),
             "models": model_config.list_models(refresh=False),
