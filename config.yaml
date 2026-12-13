@@ -20,6 +20,14 @@ tiers:
   brain: opencode/big-pickle
   fast: google/gemini-3.5-flash-lite
   reasoning: nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
+  optimizer: google/gemini-3.5-flash-lite
+optimizer:
+  mode: auto
+  model: auto
+  timeout_sec: 20
+  min_chars: 400
+  fidelity_check: true
+  max_questions: 3
 model_presets:
   brain:
   - google/gemini-3-flash-preview

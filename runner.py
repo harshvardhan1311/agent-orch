@@ -251,8 +251,16 @@ def _kill_proc(proc: subprocess.Popen) -> None:
     safety.kill_proc_tree(proc)
 
 
-def run_prompt(prompt: str, cwd: str, model: str, timeout: int = 90) -> str:
+def run_prompt(
+    prompt: str,
+    cwd: str,
+    model: str,
+    timeout: int = 90,
+    cancel_event: threading.Event | None = None,
+) -> str:
     """Single shared `opencode run` prompt call path (returns stdout or raises)."""
+    if cancel_event and cancel_event.is_set():
+        raise RuntimeError("Cancelled by user")
     if os.environ.get("ORCH_FAKE") == "1":
         if os.environ.get("ORCH_FAKE_PROMPT_FAIL") == "1":
             raise RuntimeError("Fake OpenCode prompt failure")
@@ -321,6 +329,9 @@ def run_prompt(prompt: str, cwd: str, model: str, timeout: int = 90) -> str:
             t.start()
         deadline = time.monotonic() + timeout
         while proc.poll() is None:
+            if cancel_event and cancel_event.is_set():
+                safety.kill_proc_tree(proc)
+                raise RuntimeError("Cancelled by user")
             if abort_reason:
                 safety.kill_proc_tree(proc)
                 raise RuntimeError(f"Model error: {abort_reason[0]}")

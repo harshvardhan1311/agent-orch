@@ -115,31 +115,84 @@ def list_models(refresh: bool = False) -> dict:
     }
 
 
-def resolve_auto_model(role: str = "fast", task_spec: str = "", index: int = 0) -> str:
-    """Pick a healthy model ID automatically from presets/tiers based on role and task."""
+def resolve_auto_model(
+    role: str = "fast",
+    task_spec: str = "",
+    index: int = 0,
+    reasoning_depth: str = "",
+    suggested_sections: int = 0,
+) -> str:
+    """Pick a healthy model ID automatically from presets/tiers based on role, task, and optimizer hints."""
     cfg = runner.load_config()
     tiers = cfg.get("tiers") or {}
     presets = cfg.get("model_presets") or {}
     fast_list = [m for m in (presets.get("fast") or []) if m]
     reason_list = [m for m in (presets.get("reasoning") or []) if m]
     role_l = f"{role} {task_spec}".lower()
-    if any(k in role_l for k in ("arch", "reason", "complex", "bug", "security", "concurren", "comp", "review", "brain")):
+    depth_l = str(reasoning_depth or "").lower()
+    wants_reason = (
+        any(k in role_l for k in ("arch", "reason", "complex", "bug", "security", "concurren", "comp", "review", "brain"))
+        or depth_l == "high"
+        or (int(suggested_sections or 0) >= 3 and depth_l != "low" and index == 0)
+    )
+    if wants_reason:
         cand = tiers.get("reasoning") or tiers.get("brain") or (reason_list[0] if reason_list else "")
         if cand:
             return cand
     if index > 0 and fast_list:
-        healthy = [m for m in fast_list if not any(x in m for x in ("-free", "3.8-flash"))]
+        healthy = [m for m in fast_list if not any(x in m for x in ("-free", "3.8-flash", "2.5-flash-lite"))]
         pool = healthy or fast_list
         return pool[index % len(pool)]
     return tiers.get("fast") or (fast_list[0] if fast_list else "") or tiers.get("reasoning") or ""
+
+
+def optimizer_config() -> dict:
+    """Return optimizer settings from config.yaml merged with safe defaults."""
+    cfg = runner.load_config()
+    raw = cfg.get("optimizer") if isinstance(cfg.get("optimizer"), dict) else {}
+    mode = str(raw.get("mode") or "auto").strip().lower()
+    if mode not in ("off", "auto", "always"):
+        mode = "auto"
+    return {
+        "mode": mode,
+        "model": str(raw.get("model") or "auto").strip() or "auto",
+        "timeout_sec": max(3, min(60, int(raw.get("timeout_sec", 20)))),
+        "min_chars": max(50, int(raw.get("min_chars", 400))),
+        "fidelity_check": bool(raw.get("fidelity_check", True)),
+        "max_questions": max(1, min(3, int(raw.get("max_questions", 3)))),
+    }
+
+
+def resolve_optimizer_model(override: str = "") -> str:
+    """Resolve cheap fast model for prompt optimizer honoring auto health filtering."""
+    cfg = runner.load_config()
+    tiers = cfg.get("tiers") or {}
+    opt = optimizer_config()
+    presets = cfg.get("model_presets") or {}
+    fast_list = [m for m in (presets.get("fast") or []) if m]
+    healthy = [m for m in fast_list if not any(x in m for x in ("-free", "3.8-flash", "2.5-flash-lite", "3.6-flash"))]
+
+    ov = (override or "").strip()
+    if ov and ov.lower() != "auto":
+        return ov
+    cfg_m = str(opt.get("model") or "").strip()
+    if cfg_m and cfg_m.lower() != "auto":
+        return cfg_m
+    t_opt = str(tiers.get("optimizer") or "").strip()
+    if t_opt and not any(x in t_opt for x in ("-free", "3.8-flash", "2.5-flash-lite")):
+        return t_opt
+    if healthy:
+        return healthy[0]
+    return str(tiers.get("fast") or tiers.get("brain") or "")
 
 
 def set_tiers(
     fast: str | None = None,
     reasoning: str | None = None,
     brain: str | None = None,
+    optimizer: str | None = None,
 ) -> dict:
-    """Persist updated brain/fast/reasoning model IDs into config.yaml."""
+    """Persist updated brain/fast/reasoning/optimizer model IDs into config.yaml."""
     with _LOCK:
         cfg = runner.load_config()
         tiers = dict(cfg.get("tiers") or {})
@@ -149,6 +202,8 @@ def set_tiers(
             tiers["fast"] = fast.strip()
         if reasoning is not None and reasoning.strip():
             tiers["reasoning"] = reasoning.strip()
+        if optimizer is not None and optimizer.strip():
+            tiers["optimizer"] = optimizer.strip()
         cfg["tiers"] = tiers
         cfg_path = Path(__file__).resolve().parent / "config.yaml"
         cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
