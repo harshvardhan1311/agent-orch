@@ -22,11 +22,30 @@ python -m venv .venv
 
 - `opencode_bin`: OpenCode CLI binary name or path (`opencode`)
 - `attach_url`: Optional OpenCode server URL
-- `timeout_sec`: Per-worker timeout in seconds
-- `max_diff_chars`: Diff capture character budget
+- `timeout_sec`: Legacy default worker timeout in seconds (`240`)
+- `timeouts`: Tier hard timeouts (`fast: 240`, `reasoning: 900`, `brain: 90`, `optimizer: 30`)
+- `idle_timeout_sec`: Kill workers that emit zero stdout/stderr/tool activity for N seconds (`120`; actively streaming workers are not killed by idle timeout)
+- `resume_partial`: Partial work policy after timeout/limit (`ask | never | auto`, default `ask`)
+- `retry`: Automatic infrastructure retry policy and Brain-driven retry cap (`auto`, `max_attempts_per_agent`, `max_retries_per_run`, `backoff`, `rate_limit`, `timeout`, `brain_driven`)
+- `concurrency`: Per-model/per-provider throttling (`max_concurrent_per_model: 1`, `max_concurrent_per_provider: 2`, `limited_models: []`)
+- `paid_providers` / `paid_provider_confirm`: Require explicit in-UI confirmation before dispatching or failing over to paid providers (`anthropic`, `openai`)
+- `chains`: Ordered failover model lists per tier (`fast`, `reasoning`, `brain`, `optimizer`)
+- `env_passthrough`: Environment variable names forwarded into restricted `opencode` subprocesses (and scrubbed from logs/state by `redact.py`)
+- `verify_allowlist`: Extra verification commands allowed without per-project UI approval
+- `max_total_run_sec` / `max_parallel_agents` / `max_retries` / `max_context_tokens` / `max_diff_chars`: Run-wide wall clock (`1800s`), DAG parallelism (`3`), manual/MCP retry cap (`2`), context budget (`12000`), diff cap (`5000`)
 - `tiers`: Default model IDs for `brain`, `fast`, `reasoning`, and `optimizer`
-- `optimizer`: Prompt optimizer settings (`mode: off|auto|always` [default `off`], `model: auto|<id>`, `timeout_sec: 20`, `min_chars: 400`, `fidelity_check: true`, `max_questions: 3`)
+- `optimizer`: Prompt optimizer settings (`mode: off|auto|always` [default `off`], `model: auto|<id>`, `timeout_sec: 30`, `min_chars: 400`, `fidelity_check: true`, `max_questions: 3`)
 - `model_presets`: Curated model lists shown in the UI and used by `Auto` model routing
+
+## Timeouts, Auto-Retry & Concurrency Caps
+
+- **Idle vs Hard Timeouts:** Workers track stdout/stderr activity timestamps continuously. Silent stalls exceeding `idle_timeout_sec` terminate early as `idle_timeout`; actively streaming workers stay alive up to their tier hard cap (`timeouts.<tier>` or per-agent UI override `3m`/`6m`/`10m`/`15m`). Prior to sandbox cleanup on timeout or rate limit, partial diffs/deletions are saved to `.orch/partial/<run>/` so you can inspect or click **Retry from partial work**.
+- **Infrastructure Auto-Retry (`retry`):**
+  - `rate_limit`: Cooldowns the failing model (`Retry-After` or backoff), immediately switches to the next healthy chain model if one is available (`prefer_switch: true`), or performs a cancellable countdown wait (up to `wait_if_no_alternative_max_sec: 120`) if none exist.
+  - `timeout` / `idle_timeout`: Retries once (`retry.timeout.retries: 1`) with the next healthy chain model and `1.5x` timeout; a second timeout stops with `Needs attention` and recovery actions (`Retry (10 min)`, `Retry with <model>`, `Split this task`, `Retry from partial work`).
+  - `auth` / `model_not_found` / `overloaded`: Switched immediately to the next healthy chain model; `verify_failed` is **not** auto-retried by infra retry (handled manually or by opt-in `brain_driven`).
+  - **Stop**, **Stop all**, and page refresh respect pending retry timers (`Stop` cancels timers immediately) and every attempt runs in a fresh sandbox with persistent `attempt_history`. Race mode never substitutes a model another candidate already uses.
+- **Concurrency Caps (Mitigation, Not a Guarantee):** Parallel workers stagger launches, prefer distinct providers, respect `max_concurrent_per_model` / `max_concurrent_per_provider` (shared with Brain and optimizer calls), and serialize `limited_models`. Because `agent-orch` invokes `opencode` as an external CLI process and cannot observe or throttle individual HTTP requests inside `opencode`, concurrency caps are a **best-effort mitigation, not a hard guarantee** against upstream rate limits.
 
 ## Prompt Optimizer (Clarify Stage)
 
