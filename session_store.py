@@ -14,6 +14,7 @@ import brain_adapter
 import comp_engine
 import fs_utils
 import model_config
+import optimizer
 import plan_engine
 import redact
 import runner
@@ -199,6 +200,7 @@ class SessionStore:
         max_parallel = max(1, int(cfg.get("max_parallel_agents", 3)))
         max_total_sec = max(10, int(cfg.get("max_total_run_sec", 1800)))
         max_ctx_tokens = fs_utils.get_context_token_budget()
+        opt_cfg = model_config.optimizer_config()
         return {
             "run_id": uuid.uuid4().hex[:8],
             "project_name": self.cwd.name or str(self.cwd),
@@ -210,6 +212,8 @@ class SessionStore:
             "comp_mode": "split",
             "auto_approve": False,
             "auto_retry": False,
+            "optimizer_mode": opt_cfg["mode"],
+            "optimizer_model": opt_cfg["model"],
             "max_retries": max_retries,
             "limits": {
                 "max_total_run_sec": max_total_sec,
@@ -232,7 +236,9 @@ class SessionStore:
                 "context_files": [],
                 "context_stats": {"count": 0, "total_size": 0, "total_tokens": 0, "budget_tokens": max_ctx_tokens, "over_budget": False},
                 "plan": None,
+                "original_prompt": "",
                 "active_prompt": "",
+                "optimizer": optimizer.empty_optimizer_state(mode=opt_cfg["mode"]),
                 "link": {"available": False, "mode": "standalone", "fallback": False, "reason": "Checking..."},
             },
             "agents": [_default_agent(1), _default_agent(2), _default_agent(3)],
@@ -283,7 +289,11 @@ class SessionStore:
                                 a["verify_error"] = "Interrupted by server restart"
                         data["run_state"] = "Idle"
                         data["controller_tab_id"] = ""
-                        if "running" in str(data["brain"].get("review_status") or "").lower() or "review" in str(data["brain"].get("review_status") or "").lower():
+                        opt = data["brain"].get("optimizer")
+                        if isinstance(opt, dict) and opt.get("status") == "running":
+                            opt["status"] = "skipped"
+                            opt["reason"] = "Interrupted by restart"
+                        if "running" in str(data["brain"].get("review_status") or "").lower() or "optimiz" in str(data["brain"].get("review_status") or "").lower() or "review" in str(data["brain"].get("review_status") or "").lower():
                             data["brain"]["review_status"] = "Interrupted by restart"
                     data["is_git_repo"] = fs_utils.validate_directory(str(self.cwd)).get("is_git_repo", False)
                     return data
@@ -757,7 +767,11 @@ class SessionStore:
         auto_retry: bool | None = None,
         max_retries: int | None = None,
         auto_approve: bool | None = None,
+        optimizer_mode: str | None = None,
+        optimizer_model: str | None = None,
+        tab_id: str | None = None,
     ) -> dict:
+        self.check_controller_tab(tab_id)
         banner_msg = None
         with self._lock:
             if mode in ("auto", "antigravity", "standalone"):
@@ -773,6 +787,18 @@ class SessionStore:
                 self._state["auto_approve"] = bool(auto_approve)
             if max_retries is not None:
                 self._state["max_retries"] = max(0, min(5, int(max_retries)))
+            if optimizer_mode is not None:
+                om = str(optimizer_mode).strip().lower()
+                if om not in ("off", "auto", "always"):
+                    raise ValueError(f"Unsupported optimizer_mode: {optimizer_mode}")
+                self._state["optimizer_mode"] = om
+                if isinstance(self._state["brain"].get("optimizer"), dict):
+                    self._state["brain"]["optimizer"]["mode"] = om
+            if optimizer_model is not None:
+                om_mod = str(optimizer_model).strip() or "auto"
+                self._state["optimizer_model"] = om_mod
+                if om_mod != "auto":
+                    model_config.set_tiers(optimizer=om_mod)
             _, link = self._active_adapter(allow_cached=False)
             if link.get("fallback") and mode != "standalone":
                 banner_msg = f"Antigravity link unavailable ({link.get('reason')}). Switched to Standalone Brain ({self._state['brain']['model']})."
@@ -1164,17 +1190,103 @@ class SessionStore:
                 self._persist()
         return self.get_state()
 
-    def submit_task(self, prompt: str, auto_approve: bool | None = None, tab_id: str | None = None) -> dict:
+    def _run_planner_worker(
+        self,
+        planner_prompt: str,
+        run_id_guard: str,
+        adapter,
+        comp_mode: str,
+        agents_snap: list[dict],
+        brain_model: str,
+        ctx_snap: list[dict],
+        opt_hints: dict | None = None,
+    ) -> None:
+        with self._lock:
+            if self._state.get("run_id") != run_id_guard or self._global_cancel.is_set():
+                return
+        res = adapter.plan_prompt(
+            planner_prompt,
+            str(self.cwd),
+            comp_mode,
+            agents_snap,
+            brain_model,
+            context_items=ctx_snap,
+            optimizer_hints=opt_hints,
+        )
+        kind = res.get("kind")
+        with self._lock:
+            if self._state.get("run_id") != run_id_guard or self._global_cancel.is_set():
+                return
+            self._active_adapter(allow_cached=True)
+            if kind == "trivial":
+                self._state["run_state"] = "Idle"
+                self._state["brain"]["stage"] = "Clarify"
+                self._state["brain"]["review_status"] = "Idle"
+                self._state["brain"]["plan"] = None
+                self._state["attention_pane"] = ""
+                self._persist()
+                msg_txt = res.get("message") or ""
+                auto = False
+            elif kind == "clarify":
+                self._state["run_state"] = "Clarifying"
+                self._state["brain"]["stage"] = "Clarify"
+                self._state["brain"]["review_status"] = "Clarifying..."
+                self._state["brain"]["choice_chips"] = res.get("chips") or []
+                self._state["brain"]["plan"] = None
+                self._state["attention_pane"] = "brain"
+                self._persist()
+                msg_txt = res.get("message") or "Choose how to proceed:"
+                chips_snap = list(self._state["brain"]["choice_chips"])
+                auto = False
+            else:
+                rows = res.get("rows") or []
+                self._annotate_plan_rows(rows, self._state.get("approved_verify_cmds"))
+                self._state["brain"]["plan"] = {"rows": rows, "approved": False}
+                self._state["brain"]["stage"] = "Plan"
+                self._state["brain"]["review_status"] = "Plan ready"
+                self._state["run_state"] = "Planning"
+                self._state["attention_pane"] = "brain"
+                auto = bool(self._state.get("auto_approve"))
+                plan_snap = json.loads(json.dumps(self._state["brain"]["plan"]))
+                msg_txt = res.get("message") or "Plan ready. Review sections or click Approve & run."
+                self._persist()
+
+        eng_label = str(res.get("engine") or "local fallback")
+        self._add_message("brain", msg_txt, engine=eng_label)
+        if kind == "clarify":
+            self._emit("plan.proposed", {"plan": None, "choice_chips": chips_snap})
+        elif kind not in ("trivial", "clarify"):
+            self._emit("plan.proposed", {"plan": plan_snap, "choice_chips": []})
+        self._emit_run_state()
+        if auto:
+            self.approve_plan()
+
+    def submit_task(
+        self,
+        prompt: str,
+        auto_approve: bool | None = None,
+        tab_id: str | None = None,
+        optimize: bool | str | None = None,
+    ) -> dict:
         self.check_controller_tab(tab_id)
         text = (prompt or "").strip()
         if not text:
             raise ValueError("Prompt cannot be empty")
         with self._lock:
+            self._global_cancel.clear()
             if auto_approve is not None:
                 self._state["auto_approve"] = bool(auto_approve)
             if (tab_id or "").strip():
                 self._state["controller_tab_id"] = str(tab_id).strip()
+            if isinstance(optimize, bool):
+                eff_opt_mode = "always" if optimize else "off"
+            elif isinstance(optimize, str) and optimize.strip().lower() in ("off", "auto", "always"):
+                eff_opt_mode = optimize.strip().lower()
+            else:
+                eff_opt_mode = str(self._state.get("optimizer_mode") or model_config.optimizer_config()["mode"])
+            opt_model_pref = str(self._state.get("optimizer_model") or model_config.optimizer_config()["model"])
             self._state["run_id"] = uuid.uuid4().hex[:8]
+            run_id_guard = self._state["run_id"]
             self._state["run_started_at"] = time.time()
             self._total_timeout_reason = ""
             self._state["retry_counts"] = {}
@@ -1185,7 +1297,11 @@ class SessionStore:
             self._state["brain"]["review_status"] = "Planning..."
             self._state["brain"]["review_error"] = ""
             self._state["brain"]["choice_chips"] = []
-            self._state["brain"]["active_prompt"] = redact.redact_secrets(text)
+            self._state["brain"]["plan"] = None
+            safe_orig = redact.redact_secrets(text)
+            self._state["brain"]["original_prompt"] = safe_orig
+            self._state["brain"]["active_prompt"] = safe_orig
+            self._state["brain"]["optimizer"] = optimizer.empty_optimizer_state(mode=eff_opt_mode)
             adapter, _ = self._active_adapter(allow_cached=False)
             comp_mode = self._state["comp_mode"]
             agents_snap = json.loads(json.dumps(self._state["agents"]))
@@ -1195,55 +1311,231 @@ class SessionStore:
         self._add_message("user", text)
         self._emit_run_state()
 
-        def _plan_worker() -> None:
-            res = adapter.plan_prompt(text, str(self.cwd), comp_mode, agents_snap, brain_model, context_items=ctx_snap)
-            kind = res.get("kind")
-            with self._lock:
-                self._active_adapter(allow_cached=True)
-                if kind == "trivial":
-                    self._state["run_state"] = "Idle"
-                    self._state["brain"]["stage"] = "Clarify"
-                    self._state["brain"]["review_status"] = "Idle"
-                    self._state["brain"]["plan"] = None
-                    self._state["attention_pane"] = ""
+        def _clarify_and_plan() -> None:
+            # Step 1: Trivial/greeting fast path runs first without calling optimizer
+            fast = self._standalone._classify_fast_path(text, str(self.cwd))
+            if fast and (fast.get("kind") == "trivial" or eff_opt_mode != "always"):
+                opt_skip = optimizer._failure_state(safe_orig, eff_opt_mode, "", "Optimizer skipped: fast path", status="skipped")
+                with self._lock:
+                    if self._state.get("run_id") != run_id_guard or self._global_cancel.is_set():
+                        return
+                    self._state["brain"]["optimizer"] = opt_skip
                     self._persist()
-                    msg_txt = res.get("message") or ""
-                    auto = False
-                elif kind == "clarify":
-                    self._state["run_state"] = "Clarifying"
-                    self._state["brain"]["stage"] = "Clarify"
-                    self._state["brain"]["review_status"] = "Clarifying..."
-                    self._state["brain"]["choice_chips"] = res.get("chips") or []
-                    self._state["brain"]["plan"] = None
-                    self._state["attention_pane"] = "brain"
+                self._emit("optimizer.done", {"optimizer": opt_skip})
+                self._run_planner_worker(text, run_id_guard, adapter, comp_mode, agents_snap, brain_model, ctx_snap, opt_hints=None)
+                return
+
+            # Step 2: Conditional Prompt Optimizer
+            should_run, skip_reason = optimizer.should_run_optimizer(safe_orig, ctx_snap, mode=eff_opt_mode)
+            opt_model_eff = model_config.resolve_optimizer_model(opt_model_pref)
+            if not should_run:
+                opt_res = optimizer._failure_state(safe_orig, eff_opt_mode, opt_model_eff, f"Optimizer skipped: {skip_reason}", status="skipped")
+                with self._lock:
+                    if self._state.get("run_id") != run_id_guard or self._global_cancel.is_set():
+                        return
+                    self._state["brain"]["optimizer"] = opt_res
                     self._persist()
-                    msg_txt = res.get("message") or "Choose how to proceed:"
-                    chips_snap = list(self._state["brain"]["choice_chips"])
-                    auto = False
+                self._emit("optimizer.done", {"optimizer": opt_res})
+            else:
+                orig_tok = optimizer.estimate_tokens(safe_orig)
+                with self._lock:
+                    if self._state.get("run_id") != run_id_guard or self._global_cancel.is_set():
+                        return
+                    self._state["brain"]["review_status"] = "Optimizing..."
+                    self._state["brain"]["optimizer"].update({
+                        "status": "running",
+                        "model": opt_model_eff,
+                        "engine": f"Optimizer (model {opt_model_eff})",
+                        "original_tokens": orig_tok,
+                    })
+                    self._persist()
+                self._emit("optimizer.started", {"model": opt_model_eff, "mode": eff_opt_mode, "original_tokens": orig_tok})
+                self._emit_run_state()
+
+                opt_res = optimizer.optimize_prompt(
+                    safe_orig,
+                    self.cwd,
+                    context_items=ctx_snap,
+                    mode=eff_opt_mode,
+                    model=opt_model_pref,
+                    cancel_event=self._global_cancel,
+                )
+                with self._lock:
+                    if self._state.get("run_id") != run_id_guard:
+                        return
+                    cancelled_now = self._global_cancel.is_set()
+                    if cancelled_now:
+                        opt_res["status"] = "skipped"
+                        opt_res["reason"] = "Stopped by user"
+                        self._state["brain"]["optimizer"] = opt_res
+                        self._persist()
+                    else:
+                        if opt_res.get("questions"):
+                            opt_res["question_round_used"] = True
+                            self._state["brain"]["optimizer"] = opt_res
+                            self._state["brain"]["active_prompt"] = opt_res.get("effective_prompt") or safe_orig
+                            self._state["brain"]["stage"] = "Clarify"
+                            self._state["brain"]["review_status"] = "Clarifying questions ready"
+                            self._state["run_state"] = "Clarifying"
+                            self._persist()
+                            paused = True
+                        else:
+                            paused = False
+                            self._state["brain"]["optimizer"] = opt_res
+                            self._state["brain"]["active_prompt"] = opt_res.get("effective_prompt") or safe_orig
+                            self._state["brain"]["review_status"] = "Planning..."
+                            self._persist()
+                self._emit("optimizer.done", {"optimizer": opt_res})
+                if cancelled_now:
+                    self._emit_run_state()
+                    return
+                if paused:
+                    self._emit_run_state()
+                    return
+                self._emit_run_state()
+
+            # Step 3: Run Brain planner on effective optimized prompt + criteria
+            planner_input = optimizer.build_planner_prompt(opt_res)
+            self._run_planner_worker(planner_input, run_id_guard, adapter, comp_mode, agents_snap, brain_model, ctx_snap, opt_hints=opt_res.get("hints"))
+
+        threading.Thread(target=_clarify_and_plan, daemon=True).start()
+        return self.get_state()
+
+    def answer_optimizer_questions(
+        self,
+        answers: dict | None = None,
+        proceed_with_assumptions: bool = False,
+        tab_id: str | None = None,
+    ) -> dict:
+        """Apply user's one-round blocking question answers or assumptions and invoke planner once."""
+        self.check_controller_tab(tab_id)
+        with self._lock:
+            if self._state.get("run_state") in ("Running", "Comparing"):
+                raise ValueError("Cannot answer clarifying questions while workers are running")
+            opt = self._state["brain"].get("optimizer") or {}
+            if not isinstance(opt, dict):
+                raise ValueError("No active optimizer state")
+            orig = self._state["brain"].get("original_prompt") or self._state["brain"].get("active_prompt") or ""
+            questions = list(opt.get("questions") or [])
+            assumptions = list(opt.get("assumptions") or [])
+
+            clar_lines: list[str] = []
+            stored_answers: dict[str, str] = {}
+            if proceed_with_assumptions:
+                if assumptions:
+                    clar_lines.extend(f"- Assumption: {redact.redact_secrets(str(a))}" for a in assumptions)
                 else:
-                    rows = res.get("rows") or []
-                    self._annotate_plan_rows(rows, self._state.get("approved_verify_cmds"))
-                    self._state["brain"]["plan"] = {"rows": rows, "approved": False}
-                    self._state["brain"]["stage"] = "Plan"
-                    self._state["brain"]["review_status"] = "Plan ready"
-                    self._state["run_state"] = "Planning"
-                    self._state["attention_pane"] = "brain"
-                    auto = bool(self._state.get("auto_approve"))
-                    plan_snap = json.loads(json.dumps(self._state["brain"]["plan"]))
-                    msg_txt = res.get("message") or "Plan ready. Review sections or click Approve & run."
-                    self._persist()
+                    clar_lines.append("- Proceed with stated default assumptions.")
+                opt["reason"] = "Proceeded with assumptions"
+            else:
+                ans_in = answers or {}
+                for q_obj in questions:
+                    q_txt = str(q_obj.get("q") or "").strip()
+                    val = str(ans_in.get(q_txt) or "").strip()
+                    if val:
+                        safe_val = redact.redact_secrets(val[:220])
+                        stored_answers[q_txt] = safe_val
+                        clar_lines.append(f"- {q_txt} -> {safe_val}")
+                if not clar_lines:
+                    raise ValueError("Provide at least one answer or choose Proceed with assumptions")
 
-            eng_label = str(res.get("engine") or "local fallback")
-            self._add_message("brain", msg_txt, engine=eng_label)
-            if kind == "clarify":
-                self._emit("plan.proposed", {"plan": None, "choice_chips": chips_snap})
-            elif kind not in ("trivial", "clarify"):
-                self._emit("plan.proposed", {"plan": plan_snap, "choice_chips": []})
-            self._emit_run_state()
-            if auto:
-                self.approve_plan()
+            clar_txt = "\n".join(clar_lines)
+            opt["questions"] = []
+            opt["question_round_used"] = True
+            opt["answers"] = stored_answers
+            opt["clarifications_text"] = clar_txt
+            planner_input = optimizer.build_planner_prompt(opt, clarifications=clar_txt)
+            self._state["brain"]["active_prompt"] = planner_input or orig
+            self._state["brain"]["review_status"] = "Planning..."
+            self._state["run_state"] = "Planning"
+            run_id_guard = self._state["run_id"]
+            adapter, _ = self._active_adapter(allow_cached=True)
+            comp_mode = self._state["comp_mode"]
+            agents_snap = json.loads(json.dumps(self._state["agents"]))
+            brain_model = self._state["brain"]["model"]
+            ctx_snap = json.loads(json.dumps(self._state["brain"].get("context_files") or []))
+            opt_hints = dict(opt.get("hints") or {})
+            opt_snap = json.loads(json.dumps(opt))
+            self._persist()
 
-        threading.Thread(target=_plan_worker, daemon=True).start()
+        self._add_message("user", f"Clarifications:\n{clar_txt}")
+        self._emit("optimizer.done", {"optimizer": opt_snap})
+        self._emit_run_state()
+        threading.Thread(
+            target=self._run_planner_worker,
+            args=(planner_input, run_id_guard, adapter, comp_mode, agents_snap, brain_model, ctx_snap, opt_hints),
+            daemon=True,
+        ).start()
+        return self.get_state()
+
+    def replan_from_optimizer(
+        self,
+        use_original: bool = False,
+        edited_prompt: str | None = None,
+        tab_id: str | None = None,
+    ) -> dict:
+        """Re-plan using original prompt or edited optimized prompt without calling optimizer again."""
+        self.check_controller_tab(tab_id)
+        with self._lock:
+            if self._state.get("run_state") in ("Running", "Comparing"):
+                raise ValueError("Cannot re-plan after agents have started")
+            if self._state["brain"].get("stage") in ("Dispatch", "Review", "Final"):
+                raise ValueError("Cannot re-plan after agents have started")
+            if any(a.get("status") not in ("idle", None) for a in self._state["agents"]):
+                raise ValueError("Cannot re-plan after agents have started")
+            opt = self._state["brain"].get("optimizer") or optimizer.empty_optimizer_state()
+            orig = self._state["brain"].get("original_prompt") or self._state["brain"].get("active_prompt") or ""
+            clar_txt = str(opt.get("clarifications_text") or "")
+
+            if use_original:
+                if not orig.strip():
+                    raise ValueError("No original prompt available")
+                opt["status"] = "skipped"
+                opt["reason"] = "User selected original prompt"
+                opt["questions"] = []
+                opt["optimized_prompt"] = orig
+                opt["effective_prompt"] = orig
+                opt["optimized_tokens"] = optimizer.estimate_tokens(orig)
+                opt["diff"] = ""
+            elif edited_prompt is not None:
+                clean_ed = redact.redact_secrets(str(edited_prompt).strip())
+                if not clean_ed:
+                    raise ValueError("Edited prompt cannot be empty")
+                opt["optimized_prompt"] = clean_ed
+                opt["effective_prompt"] = clean_ed
+                opt["optimized_tokens"] = optimizer.estimate_tokens(clean_ed)
+                opt["questions"] = []
+                opt["diff"] = optimizer.compute_prompt_diff(orig, clean_ed)
+                if opt.get("status") in ("skipped", "failed", "rejected", "passthrough"):
+                    opt["status"] = "done"
+                    opt["reason"] = "Edited manually"
+            else:
+                raise ValueError("Specify use_original=True or a new prompt")
+
+            planner_input = optimizer.build_planner_prompt(opt, clarifications=clar_txt)
+            self._state["brain"]["optimizer"] = opt
+            self._state["brain"]["active_prompt"] = planner_input or orig
+            self._state["brain"]["plan"] = None
+            self._state["brain"]["stage"] = "Clarify"
+            self._state["brain"]["review_status"] = "Planning..."
+            self._state["run_state"] = "Planning"
+            run_id_guard = self._state["run_id"]
+            adapter, _ = self._active_adapter(allow_cached=True)
+            comp_mode = self._state["comp_mode"]
+            agents_snap = json.loads(json.dumps(self._state["agents"]))
+            brain_model = self._state["brain"]["model"]
+            ctx_snap = json.loads(json.dumps(self._state["brain"].get("context_files") or []))
+            opt_hints = dict(opt.get("hints") or {})
+            opt_snap = json.loads(json.dumps(opt))
+            self._persist()
+
+        self._emit("optimizer.done", {"optimizer": opt_snap})
+        self._emit_run_state()
+        threading.Thread(
+            target=self._run_planner_worker,
+            args=(planner_input, run_id_guard, adapter, comp_mode, agents_snap, brain_model, ctx_snap, opt_hints),
+            daemon=True,
+        ).start()
         return self.get_state()
 
     def approve_plan(self, rows: list[dict] | None = None, auto_approve: bool | None = None, tab_id: str | None = None) -> dict:
@@ -1602,6 +1894,7 @@ class SessionStore:
                 mode = self._state["comp_mode"]
                 run_id = self._state["run_id"]
                 prompt = self._state["brain"].get("active_prompt") or ""
+                acc_criteria = list((self._state["brain"].get("optimizer") or {}).get("validation") or [])[:8]
                 approved_cmds = list(self._state.get("approved_verify_cmds") or [])
                 agents_snap = [
                     dict(json.loads(json.dumps(a)), snapshots=self._agent_snapshots.get(a["id"], {}))
@@ -1631,7 +1924,7 @@ class SessionStore:
                 approved_verify_cmds=approved_cmds,
             )
 
-        comp_report = comp_engine.build_comp_report(comp, agents_snap, prompt)
+        comp_report = comp_engine.build_comp_report(comp, agents_snap, prompt, acceptance_criteria=acc_criteria)
 
         with self._lock:
             row_map = {r["agent_id"]: r for r in (comp.get("rows") or comp.get("candidates") or [])}
@@ -1904,6 +2197,12 @@ class SessionStore:
                     self._state["run_state"] = "Idle"
                     self._state["brain"]["review_status"] = "Stopped"
                     self._state["attention_pane"] = ""
+                    opt = self._state["brain"].get("optimizer")
+                    if isinstance(opt, dict):
+                        if opt.get("status") == "running":
+                            opt["status"] = "skipped"
+                            opt["reason"] = "Stopped by user"
+                        opt["questions"] = []
             self._persist()
 
         if sandboxes_to_clean:

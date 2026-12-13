@@ -834,3 +834,23 @@ def optimize_prompt(
         "diff": compute_prompt_diff(orig_safe, effective) if status != "rejected" else "",
     })
     return redact.redact_obj(st)
+
+
+def build_planner_prompt(opt_state: dict, clarifications: str = "") -> str:
+    """Assemble compact planner input from optimizer state without duplicating original or 7-section dump."""
+    if not opt_state:
+        return ""
+    status = str(opt_state.get("status") or "skipped")
+    base = str(opt_state.get("effective_prompt") or opt_state.get("optimized_prompt") or "").strip()
+    parts = [base] if base else []
+    extra = redact.redact_secrets((clarifications or "").strip())
+    if extra:
+        parts.append(f"Clarifications:\n{extra}")
+    if status in ("done", "repaired"):
+        val = [str(v).strip() for v in (opt_state.get("validation") or []) if str(v).strip()]
+        if val:
+            parts.append("Acceptance criteria:\n" + "\n".join(f"- {v}" for v in val[:8]))
+        tf = [str(t).strip() for t in (opt_state.get("target_files") or []) if str(t).strip()]
+        if tf:
+            parts.append("Target file hints: " + ", ".join(tf[:10]))
+    return redact.redact_secrets("\n\n".join(parts))

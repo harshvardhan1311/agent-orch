@@ -147,7 +147,51 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         if err:
             return err
         try:
-            return JSONResponse(st.submit_task(str(body.get("prompt") or ""), body.get("auto_approve"), tab_id=_tab_id(request)), status_code=202)
+            return JSONResponse(
+                st.submit_task(
+                    str(body.get("prompt") or ""),
+                    body.get("auto_approve"),
+                    tab_id=_tab_id(request),
+                    optimize=body.get("optimize"),
+                ),
+                status_code=202,
+            )
+        except PermissionError as exc:
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=409)
+        except ValueError as exc:
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=400)
+
+    async def post_optimizer_answer(request: Request):
+        body, err = await _json_body(request)
+        if err:
+            return err
+        try:
+            return JSONResponse(
+                st.answer_optimizer_questions(
+                    answers=body.get("answers") if isinstance(body.get("answers"), dict) else None,
+                    proceed_with_assumptions=bool(body.get("proceed_with_assumptions")),
+                    tab_id=_tab_id(request),
+                ),
+                status_code=202,
+            )
+        except PermissionError as exc:
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=409)
+        except ValueError as exc:
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=400)
+
+    async def post_optimizer_replan(request: Request):
+        body, err = await _json_body(request)
+        if err:
+            return err
+        try:
+            return JSONResponse(
+                st.replan_from_optimizer(
+                    use_original=bool(body.get("use_original")),
+                    edited_prompt=body.get("prompt") if "prompt" in body else None,
+                    tab_id=_tab_id(request),
+                ),
+                status_code=202,
+            )
         except PermissionError as exc:
             return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=409)
         except ValueError as exc:
@@ -340,16 +384,24 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
             return err
         if body.get("action") == "handoff":
             return JSONResponse(st.handoff_to_antigravity())
-        return JSONResponse(
-            st.set_brain_config(
-                body.get("mode"),
-                body.get("model"),
-                body.get("simulate_unlink"),
-                body.get("auto_retry"),
-                body.get("max_retries"),
-                auto_approve=body.get("auto_approve"),
+        try:
+            return JSONResponse(
+                st.set_brain_config(
+                    body.get("mode"),
+                    body.get("model"),
+                    body.get("simulate_unlink"),
+                    body.get("auto_retry"),
+                    body.get("max_retries"),
+                    auto_approve=body.get("auto_approve"),
+                    optimizer_mode=body.get("optimizer_mode"),
+                    optimizer_model=body.get("optimizer_model"),
+                    tab_id=_tab_id(request),
+                )
             )
-        )
+        except PermissionError as exc:
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=409)
+        except ValueError as exc:
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=400)
 
     async def post_brain_resend(request: Request):
         _, err = await _json_body(request)
@@ -487,6 +539,8 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         Route("/api/models", models_get, methods=["GET"]),
         Route("/api/models", models_post, methods=["POST"]),
         Route("/api/task", post_task, methods=["POST"]),
+        Route("/api/optimizer/answer", post_optimizer_answer, methods=["POST"]),
+        Route("/api/optimizer/replan", post_optimizer_replan, methods=["POST"]),
         Route("/api/plan/approve", post_plan_approve, methods=["POST"]),
         Route("/api/plan/edit", post_plan_edit, methods=["POST"]),
         Route("/api/plan/fix-overlap", post_plan_fix_overlap, methods=["POST"]),

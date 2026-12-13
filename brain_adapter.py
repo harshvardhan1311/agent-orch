@@ -62,6 +62,7 @@ class BrainAdapter(ABC):
         agents: list[dict],
         model: str,
         context_items: list[dict] | None = None,
+        optimizer_hints: dict | None = None,
     ) -> dict:
         """Classify trivial/ambiguous prompts or decompose into an editable execution plan."""
 
@@ -127,6 +128,7 @@ class StandaloneBrainAdapter(BrainAdapter):
         agents: list[dict],
         model: str,
         context_items: list[dict] | None = None,
+        optimizer_hints: dict | None = None,
     ) -> dict:
         if quick := self._classify_fast_path(prompt, cwd):
             return quick
@@ -136,6 +138,9 @@ class StandaloneBrainAdapter(BrainAdapter):
         ctx_items = list(context_items or [])
         ctx_paths = [str(c.get("path")) for c in ctx_items if c.get("path")]
         ctx_block, ctx_stats = fs_utils.read_context_snippets(cwd_path, ctx_items, redact_fn=redact_secrets)
+        hints = dict(optimizer_hints or {})
+        r_depth = str(hints.get("reasoning_depth") or "")
+        s_secs = int(hints.get("suggested_sections") or 0)
 
         if comp_mode == "race":
             racers = agents[:3]
@@ -143,7 +148,7 @@ class StandaloneBrainAdapter(BrainAdapter):
             sub_ctx = f"\n\nContext files: {', '.join(ctx_paths)}" if ctx_paths else ""
             for idx, a in enumerate(racers):
                 chosen = a.get("model") or "Auto"
-                eff_model = model_config.resolve_auto_model("fast", prompt, idx) if chosen == "Auto" else chosen
+                eff_model = model_config.resolve_auto_model("fast", prompt, idx, reasoning_depth=r_depth, suggested_sections=s_secs) if chosen == "Auto" else chosen
                 rows.append({
                     "id": a["id"],
                     "title": f"Candidate {idx + 1}: {prompt[:48]}",
@@ -179,7 +184,7 @@ class StandaloneBrainAdapter(BrainAdapter):
             for idx, (title, role, sub, tfiles, vcmd, dep_idxs) in enumerate(fake_specs[: len(agents)]):
                 a = agents[idx]
                 chosen = a.get("model") or "Auto"
-                eff = model_config.resolve_auto_model(role, sub, idx) if chosen == "Auto" else chosen
+                eff = model_config.resolve_auto_model(role, sub, idx, reasoning_depth=r_depth, suggested_sections=s_secs) if chosen == "Auto" else chosen
                 deps = [agents[d]["id"] for d in dep_idxs if d < idx]
                 parsed_rows.append({
                     "id": a["id"],
@@ -216,7 +221,7 @@ class StandaloneBrainAdapter(BrainAdapter):
                         a = agents[idx]
                         role = str(item.get("role") or ("Tests" if idx == 2 else ("Core" if idx == 0 else "Checks")))[:20]
                         chosen = a.get("model") or "Auto"
-                        eff_model = model_config.resolve_auto_model(role, str(item.get("subtask") or ""), idx) if chosen == "Auto" else chosen
+                        eff_model = model_config.resolve_auto_model(role, str(item.get("subtask") or ""), idx, reasoning_depth=r_depth, suggested_sections=s_secs) if chosen == "Auto" else chosen
                         deps_raw = item.get("depends_on") or []
                         deps = [agents[d]["id"] for d in deps_raw if isinstance(d, int) and 0 <= d < idx]
                         tfiles = [str(f) for f in (item.get("target_files") or []) if isinstance(f, str)] or list(a.get("target_files") or [])
@@ -256,7 +261,7 @@ class StandaloneBrainAdapter(BrainAdapter):
                     "role": role,
                     "agent_id": a["id"],
                     "model": chosen,
-                    "resolved_model": model_config.resolve_auto_model(role, sub, idx) if chosen == "Auto" else chosen,
+                    "resolved_model": model_config.resolve_auto_model(role, sub, idx, reasoning_depth=r_depth, suggested_sections=s_secs) if chosen == "Auto" else chosen,
                     "subtask": sub + (f"\nContext: {', '.join(ctx_paths)}" if ctx_paths else ""),
                     "target_files": tfiles,
                     "context_files": ctx_paths,
@@ -320,6 +325,16 @@ class StandaloneBrainAdapter(BrainAdapter):
             lines.extend(["", "Conflicts:"] + [f"- {c['path']} ({'resolved' if c['resolved'] else 'UNRESOLVED'})" for c in conflicts])
         if risks:
             lines.extend(["", "Risks:"] + [f"- {r}" for r in risks])
+        acc = comp_report.get("acceptance_criteria") or []
+        unmet_criteria: list[str] = []
+        if acc:
+            lines.extend(["", "Acceptance Criteria:"])
+            for c in acc:
+                if overall == "PASS":
+                    lines.append(f"- [MET] {c}")
+                else:
+                    unmet_criteria.append(c)
+                    lines.append(f"- [UNMET] {c}")
 
         engine = f"Brain (model {model or 'fake'})"
         return {
@@ -331,6 +346,7 @@ class StandaloneBrainAdapter(BrainAdapter):
             "retry_agent_id": retry_agent_id,
             "retry_reason": redact_secrets(retry_reason),
             "ignored_retry": None,
+            "unmet_criteria": unmet_criteria,
         }
 
     def review(
@@ -358,9 +374,18 @@ class StandaloneBrainAdapter(BrainAdapter):
         sel_note = ""
         if comp_report.get("selected_by_user") and comp_report.get("winner_id"):
             sel_note = f"\nUser explicitly selected candidate `{comp_report.get('winner_id')}` via 'Use this one'. Evaluate that choice.\n"
+        acc = comp_report.get("acceptance_criteria") or []
+        acc_note = ""
+        if acc:
+            acc_note = (
+                "\nAcceptance criteria to check:\n"
+                + "\n".join(f"- {c}" for c in acc)
+                + "\nEvaluate the result against every criterion above. For any unmet criterion, include `UNMET_CRITERIA: <criterion>` line(s); otherwise state `All acceptance criteria met`.\n"
+            )
         review_prompt = (
             "You are the Brain reviewer in agent-orch. Review this compact comp_report and produce a concise user-facing summary.\n"
             + sel_note
+            + acc_note
             + f"comp_report:\n{json.dumps(comp_report, indent=2)}\n\n"
             + "If a specific agent should be retried, include one line `RETRY_AGENT: <agent_id> | <reason>` at the end using an exact agent_id from candidates."
         )
@@ -390,6 +415,11 @@ class StandaloneBrainAdapter(BrainAdapter):
                     retry_reason = cand_reason
                 else:
                     ignored_retry = {"agent_id": cand_id, "reason": redact_secrets(cand_reason)}
+            unmet_criteria = [
+                redact_secrets(um.strip())
+                for um in re.findall(r"UNMET_CRITERIA:\s*(.+)", reply)
+                if um.strip()
+            ]
             first_line = next((ln.strip() for ln in reply.splitlines() if ln.strip() and not ln.startswith("#")), comp_report.get("summary") or "Review complete.")
             return {
                 "ok": True,
@@ -400,6 +430,7 @@ class StandaloneBrainAdapter(BrainAdapter):
                 "retry_agent_id": retry_id,
                 "retry_reason": redact_secrets(retry_reason),
                 "ignored_retry": ignored_retry,
+                "unmet_criteria": unmet_criteria,
             }
         except Exception as exc:
             err = redact_secrets(str(exc) or "Brain review failed")
@@ -578,9 +609,10 @@ class AntigravityBrainAdapter(BrainAdapter):
         agents: list[dict],
         model: str,
         context_items: list[dict] | None = None,
+        optimizer_hints: dict | None = None,
     ) -> dict:
         link = self.check_link(cwd)
-        out = self._standalone.plan_prompt(prompt, cwd, comp_mode, agents, model, context_items=context_items)
+        out = self._standalone.plan_prompt(prompt, cwd, comp_mode, agents, model, context_items=context_items, optimizer_hints=optimizer_hints)
         out["link"] = link
         return out
 

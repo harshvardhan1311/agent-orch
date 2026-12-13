@@ -855,7 +855,13 @@ def compare_race(cwd: str, agents: list[dict], winner_id: str | None = None, run
     }) | {"staged_files": staged}
 
 
-def build_comp_report(comp_result: dict, agents: list[dict], prompt: str, max_chars: int = 3200) -> dict:
+def build_comp_report(
+    comp_result: dict,
+    agents: list[dict],
+    prompt: str,
+    max_chars: int = 3200,
+    acceptance_criteria: list[str] | None = None,
+) -> dict:
     """Build a compact, size-capped, secret-redacted comp_report for Brain review."""
     mode = comp_result.get("mode", "split")
     overall = comp_result.get("overall", "FAIL")
@@ -902,6 +908,7 @@ def build_comp_report(comp_result: dict, agents: list[dict], prompt: str, max_ch
     diff_excerpt = _redact(str(comp_result.get("diff") or ""))[: max(400, max_chars // 2)]
     win_id = comp_result.get("winner_id")
     sel_cand = next((c for c in candidates if c.get("agent_id") == win_id), None)
+    acc_clean = [_redact(str(c).strip())[:220] for c in (acceptance_criteria or [])[:8] if str(c).strip()]
     report = {
         "mode": mode,
         "overall": overall,
@@ -912,6 +919,7 @@ def build_comp_report(comp_result: dict, agents: list[dict], prompt: str, max_ch
         "selected_candidate": sel_cand,
         "candidates": candidates[:8],
         "conflicts": conflicts[:12],
+        "acceptance_criteria": acc_clean,
         "risks": [_redact(rk)[:160] for rk in risks[:8]],
         "diff_excerpt": diff_excerpt,
     }
