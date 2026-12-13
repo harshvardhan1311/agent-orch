@@ -626,12 +626,22 @@ class StandaloneBrainAdapter(BrainAdapter):
                 for um in re.findall(r"UNMET_CRITERIA:\s*(.+)", reply)
                 if um.strip()
             ]
-            first_line = next((ln.strip() for ln in reply.splitlines() if ln.strip() and not ln.startswith("#")), comp_report.get("summary") or "Review complete.")
+            body_lines = [
+                ln.strip()
+                for ln in reply.splitlines()
+                if ln.strip()
+                and not ln.strip().startswith("#")
+                and not re.fullmatch(r"[*_`]*\s*(?:summary|overview|review)\s*:?[*_`]*", ln.strip(), re.I)
+                and not re.fullmatch(r"[-*_]{3,}", ln.strip())
+                and not ln.strip().upper().startswith(("RETRY_AGENT:", "UNMET_CRITERIA:"))
+            ]
+            summary_excerpt = " ".join(body_lines[:2]).strip()
+            first_line = summary_excerpt or (comp_report.get("summary") or "Review complete.")
             return {
                 "ok": True,
                 "error": "",
                 "engine": f"Brain (model {brain_model})",
-                "reaction": redact_secrets(first_line[:240]),
+                "reaction": redact_secrets(first_line[:320]),
                 "final_text": redact_secrets(reply),
                 "retry_agent_id": retry_id,
                 "retry_reason": redact_secrets(retry_reason),

@@ -1,0 +1,46 @@
+{
+  "ts": "2026-12-14 03:11:02",
+  "run1b_split_apply": {
+    "comp_overall": "PASS",
+    "run_state": "Done",
+    "brain_reaction": "Both agents successfully completed their assigned tasks: - **Agent 1** (google/gemini-3.5-flash-lite): Fixed `calc.py` \u2014 changed `add(a, b)` to return `a + b` (verified with `python -m py_compile calc.py`)",
+    "review_engine": "Brain (model nvidia/nvidia/nemotron-3.5-lightning-30b-a3b)",
+    "applied_files": [
+      "calc.py",
+      "ops.py"
+    ],
+    "backup_files": [
+      ".orch\\backup\\201e726a\\calc.py",
+      ".orch\\backup\\201e726a\\ops.py"
+    ],
+    "post_apply_unittest_rc": 0,
+    "post_apply_unittest_out": ".\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK"
+  },
+  "run4b_crash_recovery": {
+    "approve_code": 202,
+    "pids_during_run": [
+      {
+        "pid": 21340,
+        "create_time": 134416717616999364,
+        "cmd_hash": "339d8c7db6677a6e30648672",
+        "exe": "opencode.cmd",
+        "task_id": "201f2cf6",
+        "agent_id": "agent-1",
+        "run_id": "20b4fa82",
+        "ts": 1797198161.7121253
+      }
+    ],
+    "worktrees_during_run": [
+      "C:/Users/harsh/AppData/Local/Temp/orch_live4b_mhb50k_f                              c4156e0 [main]",
+      "C:/Users/harsh/AppData/Local/Temp/orch_live4b_mhb50k_f/.orch/work/20b4fa82/agent-1  6b577fd [orch/20b4fa82/agent-1]"
+    ],
+    "server_lock_existed_after_kill": true,
+    "worker_pids_alive_right_after_server_kill": [],
+    "restart_boot_ok": true,
+    "worktrees_after_restart": [
+      "C:/Users/harsh/AppData/Local/Temp/orch_live4b_mhb50k_f  c4156e0 [main]"
+    ],
+    "pids_after_restart": [],
+    "work_dirs_after_restart": []
+  }
+}

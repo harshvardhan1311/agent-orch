@@ -217,6 +217,18 @@ class Phase4ReviewAndPlannerTests(unittest.TestCase):
         self.assertIsNone(rev["retry_agent_id"])
         self.assertEqual(rev["ignored_retry"]["agent_id"], "agent-99")
 
+        # Reaction skips label-only headers like '**Summary**'
+        with mock.patch.dict(os.environ, {"ORCH_FAKE": "0"}), mock.patch("runner.load_config", return_value=cfg), mock.patch("runner.run_prompt", return_value="**Summary**\n\nAgents 1 and 2 passed verification."):
+            rev2 = brain_adapter.StandaloneBrainAdapter().review(
+                {"mode": "split", "overall": "PASS", "candidates": [], "conflicts": [], "risks": []},
+                "Fix",
+                [{"id": "agent-1", "name": "Agent 1"}],
+                model="m/brain",
+                cwd=str(self.tmp),
+            )
+        self.assertIn("Agents 1 and 2 passed", rev2["reaction"])
+        self.assertNotEqual(rev2["reaction"].strip(), "Summary")
+
     def test_4c_planner_fallback_honesty_never_auto_approves_and_retry_planning(self) -> None:
         os.environ["ORCH_FAKE"] = "0"
         cfg = {"timeouts": {"brain": 30}, "chains": {"brain": ["m/brain"]}, "tiers": {"brain": "m/brain"}}

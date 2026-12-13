@@ -113,6 +113,8 @@ class FailoverUnitTests(unittest.TestCase):
 
         rl_m = failover.classify_error("HTTP 429 Too Many Requests. Wait: 2 min")
         self.assertEqual(rl_m["kind"], "rate_limit")
+        rl_usage = failover.classify_error("Error: Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.")
+        self.assertEqual(rl_usage["kind"], "rate_limit")
         self.assertEqual(rl_m["retry_after_sec"], 120)
 
         idle = failover.classify_error("Idle timeout: no worker output for 5s", status="timeout")

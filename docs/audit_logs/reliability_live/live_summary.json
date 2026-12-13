@@ -1,0 +1,180 @@
+{
+  "ts": "2026-12-14 03:02:56",
+  "runs": {
+    "run1_split": {
+      "link": {
+        "available": true,
+        "mode": "handoff_only",
+        "handoff_only": true,
+        "fallback": false,
+        "mcp_seen": false,
+        "last_verified_ts": 1797197582.117075,
+        "reason": "Antigravity: handoff only (Plan & Review use selected Brain model)"
+      },
+      "plan_valid_json": true,
+      "fallback_reason": "",
+      "verify_cmds": [
+        {
+          "title": "Fix add function in calc.py",
+          "verify_cmd": "C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -m py_compile calc.py",
+          "needs_approval": false
+        },
+        {
+          "title": "Add explanation line for add() in notes.md",
+          "verify_cmd": "C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -c \"f=open('notes.md'); assert 'add' in f.read()\"",
+          "needs_approval": true
+        },
+        {
+          "title": "Run unit tests to verify fix",
+          "verify_cmd": "C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -m unittest tests.test_calc",
+          "needs_approval": false
+        }
+      ],
+      "agents": [
+        {
+          "id": "agent-1",
+          "model_used": "google/gemini-3.5-flash-lite",
+          "status": "pass",
+          "failure_kind": "",
+          "verify_exit_code": 0,
+          "files_changed": [
+            "calc.py"
+          ]
+        },
+        {
+          "id": "agent-2",
+          "model_used": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+          "status": "fail",
+          "failure_kind": "verify_failed",
+          "verify_exit_code": 1,
+          "files_changed": [
+            "notes.md"
+          ]
+        },
+        {
+          "id": "agent-3",
+          "model_used": "google/gemini-3.5-flash-lite",
+          "status": "pass",
+          "failure_kind": "",
+          "verify_exit_code": 0,
+          "files_changed": [
+            "tests/test_calc.py"
+          ]
+        }
+      ],
+      "comp_overall": "FAIL",
+      "review_engine": "Brain (model nvidia/nvidia/nemotron-3.5-lightning-30b-a3b)",
+      "final_text_len": 887,
+      "apply_backup_files": [],
+      "post_apply_unittest_rc": null,
+      "apply_err": "SessionStore.apply_output() missing 1 required positional argument: 'confirmed'",
+      "handoff": null,
+      "run_state": "Error"
+    },
+    "run2_race": {
+      "plan_valid_json": true,
+      "candidates": [
+        {
+          "agent_id": "agent-2",
+          "model": null,
+          "status": "pass",
+          "verify_passed": true,
+          "score": 111.2
+        },
+        {
+          "agent_id": "agent-1",
+          "model": null,
+          "status": "pass",
+          "verify_passed": true,
+          "score": 110.0
+        }
+      ],
+      "winner_selected": "agent-2",
+      "selected_by_user": true,
+      "review_engine": "Brain (model nvidia/nvidia/nemotron-3.5-lightning-30b-a3b)",
+      "final_text_len": 825
+    },
+    "run3_timeouts": {
+      "hard_test": {
+        "attempt_count": 2,
+        "final_status": "timeout",
+        "failure_kind": "timeout",
+        "verify_error": "Timed out after 18s while still active",
+        "partial_work": {
+          "count": 0,
+          "files": [],
+          "deleted": [],
+          "diff_preview": "",
+          "run_id": "003dc629"
+        },
+        "attempt_history": [
+          {
+            "attempt": 1,
+            "task_id": "f9406f8d",
+            "model": "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+            "status": "timeout",
+            "failure_kind": "timeout",
+            "reason": "Timed out after 12s while still active",
+            "started": 1797197831.431,
+            "ended": 1797197844.255,
+            "partial_files": []
+          },
+          {
+            "attempt": 2,
+            "task_id": "71987a08",
+            "model": "nvidia/mistralai/mistral-large-4-1t-a52b",
+            "status": "timeout",
+            "failure_kind": "timeout",
+            "reason": "Timed out after 18s while still active",
+            "started": 1797197844.379,
+            "ended": 1797197863.211,
+            "partial_files": []
+          }
+        ]
+      },
+      "idle_test": {
+        "attempt_count": 2,
+        "final_status": "timeout",
+        "failure_kind": "idle_timeout",
+        "verify_error": "Idle timeout: no worker output for 8s",
+        "attempt_history": [
+          {
+            "attempt": 1,
+            "task_id": "05b96f85",
+            "model": "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+            "status": "timeout",
+            "failure_kind": "idle_timeout",
+            "reason": "Idle timeout: no worker output for 8s",
+            "started": 1797197878.553,
+            "ended": 1797197902.179,
+            "partial_files": []
+          },
+          {
+            "attempt": 2,
+            "task_id": "3c3ad52f",
+            "model": "nvidia/mistralai/mistral-large-4-1t-a52b",
+            "status": "timeout",
+            "failure_kind": "idle_timeout",
+            "reason": "Idle timeout: no worker output for 8s",
+            "started": 1797197902.309,
+            "ended": 1797197940.165,
+            "partial_files": []
+          }
+        ]
+      }
+    },
+    "run4_crash_restart": {
+      "pids_during_run": [],
+      "worktrees_during_run": [
+        "C:/Users/harsh/AppData/Local/Temp/orch_live4_crash_44bsr927  92d8834 [main]"
+      ],
+      "server_lock_existed_after_kill": true,
+      "restart_boot_ok": true,
+      "worktrees_after_restart": [
+        "C:/Users/harsh/AppData/Local/Temp/orch_live4_crash_44bsr927  92d8834 [main]"
+      ],
+      "pids_after_restart": [],
+      "work_dirs_after_restart": []
+    }
+  }
+}

@@ -26,7 +26,7 @@ _RETRY_AFTER_RE = re.compile(
     re.I,
 )
 _RATE_LIMIT_RE = re.compile(
-    r"(rate[-_\s]*limit(?:ed|s|ing)?(?:\s+exceeded)?|too many requests|req(?:uests?)?(?:\s+per|\s*/\s*)min(?:ute)?|free[-\s]*tier\s+.*?\blimit\b|quota(?:\s+exceeded)?|resource[_\s-]*exhausted|http\s*429|\b429\b)",
+    r"(rate[-_\s]*limit(?:ed|s|ing)?(?:\s+exceeded)?|too many requests|req(?:uests?)?(?:\s+per|\s*/\s*)min(?:ute)?|free[-\s]*(?:tier|usage)\s+.*?\blimit\b|usage\s+limit(?:\s+reached|\s+exceeded)?|quota(?:\s+exceeded)?|resource[_\s-]*exhausted|http\s*429|\b429\b)",
     re.I,
 )
 _AUTH_RE = re.compile(

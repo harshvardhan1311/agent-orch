@@ -1,0 +1,469 @@
+{
+  "run_id": "003dc629",
+  "project_name": "orch_live3_timeout_qyak620p",
+  "cwd": "C:\\Users\\harsh\\AppData\\Local\\Temp\\orch_live3_timeout_qyak620p",
+  "is_git_repo": true,
+  "state_seq": 18,
+  "run_state": "Error",
+  "run_started_at": 1797197830.940562,
+  "controller_tab_id": "",
+  "comp_mode": "split",
+  "auto_approve": false,
+  "auto_retry": false,
+  "optimizer_mode": "off",
+  "optimizer_model": "auto",
+  "timeout_defaults": {
+    "fast": 240,
+    "reasoning": 900,
+    "brain": 90,
+    "optimizer": 30,
+    "idle_timeout_sec": 120,
+    "default": 240
+  },
+  "resume_partial": "ask",
+  "approved_paid_providers": [],
+  "max_retries": 2,
+  "limits": {
+    "max_total_run_sec": 1800,
+    "max_parallel_agents": 3,
+    "max_retries": 2,
+    "max_retries_per_run": 8,
+    "max_attempts_per_agent": 3,
+    "max_context_tokens": 12000
+  },
+  "retry_counts": {},
+  "run_retry_count": 1,
+  "attempt_group": 1,
+  "approved_verify_cmds": [],
+  "run_base_commit": "2039d83502a73c9159d5262dfd2b096a58acfe9e",
+  "run_base_hashes": {
+    "calc.py": "1899b14515c51f46121cd26b2468b10c02ced81c64fb9e2ea19cacf8b1e94b03",
+    "formatter.py": "bf6e221ba7b48565c497611f07542a49e671a22ba6eff8441836c42e9bba1435",
+    "parser.py": "f9a15876fc61e0a5ece5e0cff80a241ce0a58060e43a0285791689ddcfc8ca71",
+    "tests/test_all.py": "7310bf378da90527d5fdb177975675df3fceabc36fe13e720bb4fd377e98b4d2"
+  },
+  "brain": {
+    "adapter_pref": "standalone",
+    "model": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+    "stage": "Final",
+    "review_status": "Final ready",
+    "review_error": "",
+    "messages": [
+      {
+        "id": "9e86cc37",
+        "sender": "brain",
+        "text": "1 failing agent(s); inspect verdict or retry.",
+        "kind": "comp_report",
+        "engine": "",
+        "ts": "03:07:43",
+        "comp_report": {
+          "mode": "split",
+          "overall": "FAIL",
+          "prompt": "Large multi-module rewrite",
+          "summary": "1 failing agent(s); inspect verdict or retry.",
+          "winner_id": null,
+          "selected_by_user": false,
+          "selected_candidate": null,
+          "candidates": [
+            {
+              "agent_id": "agent-1",
+              "name": "Agent 1",
+              "model": "nvidia/mistralai/mistral-large-4-1t-a52b",
+              "verify_passed": false,
+              "failure_kind": "timeout",
+              "attempts": 2,
+              "partial_files": [],
+              "lines": "+0/-0",
+              "files": [],
+              "out_of_scope": []
+            }
+          ],
+          "conflicts": [],
+          "acceptance_criteria": [],
+          "risks": [
+            "Agent 1 timed out (infra failure)"
+          ],
+          "diff_excerpt": ""
+        },
+        "attempt_group": 1
+      },
+      {
+        "id": "ef37ea6e",
+        "sender": "brain",
+        "text": "**Summary**",
+        "kind": "review",
+        "engine": "Brain (model nvidia/nvidia/nemotron-3.5-lightning-30b-a3b)",
+        "ts": "03:07:53",
+        "attempt_group": 1
+      }
+    ],
+    "choice_chips": [],
+    "context_files": [],
+    "context_stats": {
+      "count": 0,
+      "total_size": 0,
+      "total_tokens": 0,
+      "budget_tokens": 12000,
+      "over_budget": false
+    },
+    "plan": {
+      "approved": true,
+      "rows": [
+        {
+          "agent_id": "agent-1",
+          "title": "Full AST & Formatter",
+          "model": "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+          "tier": "reasoning",
+          "subtask": "Implement a complete recursive-descent arithmetic AST parser in parser.py, evaluator with operator precedence, functions, variables and error diagnostics in calc.py, aligned ASCII + JSON + CSV formatter in formatter.py, and 15 unit tests in tests/test_all.py verifying every feature thoroughly.",
+          "verify_cmd": "python -m unittest tests/test_all.py",
+          "files": [
+            "calc.py",
+            "parser.py",
+            "formatter.py",
+            "tests/test_all.py"
+          ],
+          "depends_on": [],
+          "verify_needs_approval": false,
+          "verify_reason": ""
+        }
+      ]
+    },
+    "original_prompt": "",
+    "active_prompt": "Large multi-module rewrite",
+    "optimizer": {
+      "status": "idle",
+      "reason": "",
+      "mode": "off",
+      "model": "",
+      "engine": "",
+      "question_round_used": false,
+      "original_tokens": 0,
+      "optimized_tokens": 0,
+      "complexity": "low",
+      "hints": {
+        "reasoning_depth": "low",
+        "needs_tools_or_research": false,
+        "parallelizable": false,
+        "suggested_sections": 1,
+        "suggested_mode": "split"
+      },
+      "objective": "",
+      "constraints": [],
+      "assumptions": [],
+      "unresolved": [],
+      "questions": [],
+      "answers": {},
+      "validation": [],
+      "dropped": [],
+      "target_files": [],
+      "verbatim": [],
+      "optimized_prompt": "",
+      "effective_prompt": "",
+      "diff": ""
+    },
+    "link": {
+      "available": false,
+      "mode": "standalone",
+      "fallback": false,
+      "last_verified_ts": 0.0,
+      "reason": "Standalone Brain selected"
+    }
+  },
+  "agents": [
+    {
+      "id": "agent-1",
+      "slot": 1,
+      "index": 1,
+      "name": "Agent 1",
+      "role": "Core",
+      "tier": "reasoning",
+      "model": "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+      "model_used": "nvidia/mistralai/mistral-large-4-1t-a52b",
+      "timeout_override": 12,
+      "timeout_limit": 18,
+      "last_activity_ts": 1797197862.8691218,
+      "failure_kind": "timeout",
+      "partial_work": {
+        "count": 0,
+        "files": [],
+        "deleted": [],
+        "diff_preview": "",
+        "run_id": "003dc629"
+      },
+      "attempt": 2,
+      "attempt_history": [
+        {
+          "attempt": 1,
+          "task_id": "f9406f8d",
+          "model": "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+          "status": "timeout",
+          "failure_kind": "timeout",
+          "reason": "Timed out after 12s while still active",
+          "started": 1797197831.431,
+          "ended": 1797197844.255,
+          "partial_files": []
+        },
+        {
+          "attempt": 2,
+          "task_id": "71987a08",
+          "model": "nvidia/mistralai/mistral-large-4-1t-a52b",
+          "status": "timeout",
+          "failure_kind": "timeout",
+          "reason": "Timed out after 18s while still active",
+          "started": 1797197844.379,
+          "ended": 1797197863.211,
+          "partial_files": []
+        }
+      ],
+      "retry_wait_until": null,
+      "retry_next_model": "",
+      "suggestions": [
+        "Split this task",
+        "Raise timeout limit (18s)",
+        "Switch to stronger model"
+      ],
+      "subtask": "Implement a complete recursive-descent arithmetic AST parser in parser.py, evaluator with operator precedence, functions, variables and error diagnostics in calc.py, aligned ASCII + JSON + CSV formatter in formatter.py, and 15 unit tests in tests/test_all.py verifying every feature thoroughly.",
+      "target_files": [],
+      "verify_cmd": "python -m unittest tests/test_all.py",
+      "depends_on": [],
+      "assigned": true,
+      "status": "timeout",
+      "task_id": "71987a08",
+      "started_at": 1797197844.3794475,
+      "duration_sec": 18.53,
+      "logs": [
+        "[stderr] ",
+        "[stderr] > build \u00b7 mistralai/mistral-large-4-1t-a52b",
+        "[stderr] \u2731 Glob \"**/*\" 4 matches",
+        "[stderr] $ dir",
+        "[stderr] Directory: C:\\Users\\harsh\\AppData\\Local\\Temp\\orch_live3_timeout_qyak620p\\.orch\\work\\003dc629\\agent-1",
+        "[stderr] ",
+        "[stderr] ",
+        "[stderr] Mode                 LastWriteTime         Length Name                                                                 ",
+        "[stderr] ----                 -------------         ------ ----                                                                 ",
+        "[stderr] d-----        14-12-2026     03:07                tests                                                                ",
+        "[stderr] -a----        14-12-2026     03:07             33 calc.py                                                              ",
+        "[stderr] -a----        14-12-2026     03:07             44 formatter.py                                                         ",
+        "[stderr] -a----        14-12-2026     03:07             40 parser.py",
+        "[stderr] > build \u00b7 mistralai/mistral-large-4-1t-a52b",
+        "[stderr] \u2192 Read formatter.py ",
+        "[stderr] \u2192 Read calc.py ",
+        "[stderr] \u2192 Read parser.py ",
+        "[stderr] \u2192 Read tests/test_all.py ",
+        "",
+        "TIMEOUT"
+      ],
+      "log_count": 20,
+      "files_changed": [],
+      "deleted_files": [],
+      "out_of_scope_files": [],
+      "diff": "",
+      "lines_added": 0,
+      "lines_deleted": 0,
+      "verify_exit_code": null,
+      "verify_error": "Timed out after 18s while still active",
+      "retry_feedback": "Timed out after 18s while still active",
+      "race_workdir": "",
+      "branch": "orch/003dc629/agent-1",
+      "commit": "2039d83502a73c9159d5262dfd2b096a58acfe9e"
+    }
+  ],
+  "comp_result": {
+    "mode": "split",
+    "overall": "FAIL",
+    "summary": "1 failing agent(s); inspect verdict or retry.",
+    "rows": [
+      {
+        "agent_id": "agent-1",
+        "name": "Agent 1",
+        "model_used": "nvidia/mistralai/mistral-large-4-1t-a52b",
+        "status": "timeout",
+        "failure_kind": "timeout",
+        "attempts": 2,
+        "partial_files": [],
+        "duration_sec": 18.53,
+        "files": [],
+        "out_of_scope": [],
+        "verify_passed": false,
+        "verify_exit_code": null,
+        "lines_added": 0,
+        "lines_deleted": 0,
+        "diff": "",
+        "collision_files": [],
+        "retry_feedback": "Timed out after 18s while still active"
+      }
+    ],
+    "file_table": [],
+    "merged_files": [],
+    "staged_unverified": false,
+    "collisions": {},
+    "conflicts": [],
+    "failing_agents": [
+      {
+        "agent_id": "agent-1",
+        "name": "Agent 1",
+        "reason": "Timed out after 18s while still active"
+      }
+    ],
+    "diff": "",
+    "integrated_verify_passed": true,
+    "integrated_verify_code": 0,
+    "verify_log": "[Agent 1] status=timeout verify_cmd=python -m unittest tests/test_all.py exit=None\nTimed out after 18s while still active",
+    "staged_files": []
+  },
+  "comp_report": {
+    "mode": "split",
+    "overall": "FAIL",
+    "prompt": "Large multi-module rewrite",
+    "summary": "1 failing agent(s); inspect verdict or retry.",
+    "winner_id": null,
+    "selected_by_user": false,
+    "selected_candidate": null,
+    "candidates": [
+      {
+        "agent_id": "agent-1",
+        "name": "Agent 1",
+        "model": "nvidia/mistralai/mistral-large-4-1t-a52b",
+        "verify_passed": false,
+        "failure_kind": "timeout",
+        "attempts": 2,
+        "partial_files": [],
+        "lines": "+0/-0",
+        "files": [],
+        "out_of_scope": []
+      }
+    ],
+    "conflicts": [],
+    "acceptance_criteria": [],
+    "risks": [
+      "Agent 1 timed out (infra failure)"
+    ],
+    "diff_excerpt": ""
+  },
+  "output": {
+    "active_tab": "final",
+    "final_text": "**Summary**\n\nThe compact comp_report indicates a **FAIL** result for the \"Large multi-module rewrite\" prompt. One agent (agent-1) failed verification after 2 attempts, with the failure kind classified as **timeout**. The risks field confirms this as an infrastructure/capacity failure (\"Agent 1 timed out (infra failure)\"), not a code-quality issue. No candidate passed verification. The recommendation is to retry the failed agent, potentially with a raised timeout or model-tier adjustment.\n\nRETRY_AGENT: agent-1 | timeout (infra failure) | tier=same",
+    "verdict": "1 failing agent(s); inspect verdict or retry.",
+    "diff": "",
+    "verify_log": "[Agent 1] status=timeout verify_cmd=python -m unittest tests/test_all.py exit=None\nTimed out after 18s while still active",
+    "staged_files": [],
+    "staged_unverified": false,
+    "apply_files": [],
+    "applied": false
+  },
+  "attention_pane": "agent-1",
+  "banner_error": {
+    "agent_id": "agent-1",
+    "agent_name": "Agent 1",
+    "reason": "timeout (infra failure)",
+    "tier": "same"
+  },
+  "projects": [
+    {
+      "name": "orch_live3_timeout_qyak620p",
+      "path": "C:\\Users\\harsh\\AppData\\Local\\Temp\\orch_live3_timeout_qyak620p",
+      "is_git_repo": true
+    },
+    {
+      "name": "UI",
+      "path": "C:\\Users\\harsh\\Downloads\\UI",
+      "is_git_repo": false
+    },
+    {
+      "name": "UsersharshDownloadstest_1VHDL_LEARNALUALUNEW2",
+      "path": "C:\\Users\\harsh\\UsersharshDownloadstest_1VHDL_LEARNALUALUNEW2",
+      "is_git_repo": true
+    },
+    {
+      "name": "iit_rpr",
+      "path": "C:\\Users\\harsh\\iit_rpr",
+      "is_git_repo": true
+    },
+    {
+      "name": "harsh",
+      "path": "C:\\Users\\harsh",
+      "is_git_repo": true
+    }
+  ],
+  "models": {
+    "tiers": {
+      "brain": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+      "fast": "google/gemini-3.5-flash-lite",
+      "reasoning": "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+      "optimizer": "google/gemini-3.5-flash-lite"
+    },
+    "presets": {
+      "brain": [
+        "google/gemini-3-flash-preview",
+        "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        "google/gemini-3.6-flash",
+        "google/gemini-3.1-pro-preview",
+        "nvidia/mistralai/mistral-large-4-1t-a52b",
+        "opencode/big-pickle"
+      ],
+      "fast": [
+        "google/gemini-3.5-flash-lite",
+        "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+        "google/gemini-3-flash-preview",
+        "google/gemini-flash-latest",
+        "google/gemini-flash-lite-latest",
+        "opencode/deepseek-v4.1-flash-free",
+        "nvidia/z-ai/glm-5.3-flash",
+        "ollama/qwen3.5:9b"
+      ],
+      "reasoning": [
+        "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        "google/gemini-3.1-pro-preview",
+        "google/gemini-3.1-pro-preview-customtools",
+        "google/gemini-pro-latest",
+        "google/gemini-4-hydrogen",
+        "nvidia/mistralai/mistral-large-4-1t-a52b",
+        "nvidia/moonshotai/kimi-k3.1-pro",
+        "opencode/big-pickle"
+      ]
+    },
+    "available": [
+      "google/gemini-3-flash-preview",
+      "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+      "google/gemini-3.6-flash",
+      "google/gemini-3.1-pro-preview",
+      "nvidia/mistralai/mistral-large-4-1t-a52b",
+      "opencode/big-pickle",
+      "google/gemini-3.5-flash-lite",
+      "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+      "google/gemini-flash-latest",
+      "google/gemini-flash-lite-latest",
+      "opencode/deepseek-v4.1-flash-free",
+      "nvidia/z-ai/glm-5.3-flash",
+      "ollama/qwen3.5:9b",
+      "google/gemini-3.1-pro-preview-customtools",
+      "google/gemini-pro-latest",
+      "google/gemini-4-hydrogen",
+      "nvidia/moonshotai/kimi-k3.1-pro"
+    ]
+  },
+  "undo_available": true,
+  "retry_config": {
+    "auto": true,
+    "max_attempts_per_agent": 3,
+    "max_retries_per_run": 8,
+    "backoff": {
+      "base_sec": 5.0,
+      "max_sec": 60.0
+    },
+    "rate_limit": {
+      "prefer_switch": true,
+      "wait_if_no_alternative_max_sec": 120
+    },
+    "timeout": {
+      "retries": 1,
+      "timeout_multiplier": 1.5,
+      "switch_model": true
+    },
+    "brain_driven": {
+      "enabled": false,
+      "max": 2
+    }
+  },
+  "cooldowns": {}
+}

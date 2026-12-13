@@ -35,6 +35,7 @@ _FAKE_DELAY_RE = re.compile(r"\[FAKE_DELAY=([0-9.]+)\]")
 _FAKE_LIMIT_RE = re.compile(r"\[FAKE_LIMIT=([^\]]+)\]")
 _FATAL_OUTPUT_RE = re.compile(
     r"(rate limit exceeded|too many requests|requests per minute|quota exceeded|resource_exhausted|"
+    r"free usage limit|usage limit reached|"
     r"is no longer available|please retry in \d+[hm]|invalid api key|authentication failed|model_not_found)",
     re.I,
 )
@@ -440,7 +441,7 @@ def run_prompt(
                     last_activity[0] = time.monotonic()
                 buf.append(line)
                 clean = strip_ansi(line).strip()
-                if is_err and clean and _FATAL_OUTPUT_RE.search(clean) and not abort_reason:
+                if (is_err or clean.startswith("Error:")) and clean and _FATAL_OUTPUT_RE.search(clean) and not abort_reason:
                     abort_reason.append(redact.redact_secrets(clean))
         except (OSError, ValueError):
             pass
@@ -455,7 +456,7 @@ def run_prompt(
         ]
         for t in threads:
             t.start()
-        status, err_msg, _ = _poll_process(
+        status, err_msg, _ = _poll_proc(
             proc,
             hard_timeout=timeout,
             idle_timeout=idle_timeout_sec,
@@ -705,7 +706,7 @@ def run_worker(
                 try:
                     for line in stream:
                         clean = redact.redact_secrets(strip_ansi(prefix + line))
-                        if prefix and _FATAL_OUTPUT_RE.search(clean) and not abort_reason:
+                        if (prefix or clean.strip().startswith("Error:")) and _FATAL_OUTPUT_RE.search(clean) and not abort_reason:
                             abort_reason.append(clean.strip())
                         with lock:
                             last_activity[0] = time.monotonic()
@@ -749,7 +750,7 @@ def run_worker(
                 t.start()
 
             try:
-                status, fatal_err, idle_timed_out = _poll_process(
+                status, fatal_err, idle_timed_out = _poll_proc(
                     proc,
                     hard_timeout=timeout,
                     idle_timeout=idle_cap,
