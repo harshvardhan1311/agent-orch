@@ -9,6 +9,7 @@ import time
 import urllib.error
 import urllib.request
 
+import failover
 import fs_utils
 import model_config
 import redact
@@ -63,6 +64,8 @@ class BrainAdapter(ABC):
         model: str,
         context_items: list[dict] | None = None,
         optimizer_hints: dict | None = None,
+        timeout_override: int | None = None,
+        approved_paid: set[str] | list[str] | None = None,
     ) -> dict:
         """Classify trivial/ambiguous prompts or decompose into an editable execution plan."""
 
@@ -75,11 +78,21 @@ class BrainAdapter(ABC):
         model: str,
         cwd: str = ".",
         context_items: list[dict] | None = None,
+        timeout_override: int | None = None,
+        approved_paid: set[str] | list[str] | None = None,
     ) -> dict:
         """Review comp_report and return final summary plus optional retry recommendation."""
 
     @abstractmethod
-    def resolve_conflict(self, conflict: dict, prompt: str, model: str, cwd: str = ".") -> str:
+    def resolve_conflict(
+        self,
+        conflict: dict,
+        prompt: str,
+        model: str,
+        cwd: str = ".",
+        timeout_override: int | None = None,
+        approved_paid: set[str] | list[str] | None = None,
+    ) -> str:
         """Merge a conflicted file cleanly using the Brain model or deterministic fallback."""
 
 
@@ -129,6 +142,8 @@ class StandaloneBrainAdapter(BrainAdapter):
         model: str,
         context_items: list[dict] | None = None,
         optimizer_hints: dict | None = None,
+        timeout_override: int | None = None,
+        approved_paid: set[str] | list[str] | None = None,
     ) -> dict:
         if quick := self._classify_fast_path(prompt, cwd):
             return quick
@@ -211,8 +226,19 @@ class StandaloneBrainAdapter(BrainAdapter):
                 "NEVER use grep, test -f, /tmp, or background '&'.\n"
                 'Return ONLY a JSON array of objects with keys: title, role, tier ("fast" or "reasoning"), subtask, target_files (list), verify_cmd, depends_on (list of 0-based indices or empty).'
             )
+            brain_t = int(timeout_override if (timeout_override is not None and int(timeout_override) > 0) else failover.resolve_timeouts(cfg).get("brain", 90))
             try:
-                out = runner.run_prompt(spec_prompt, cwd=str(cwd_path), model=brain_model, timeout=45)
+                out, used_brain, _ = failover.run_prompt_with_failover(
+                    spec_prompt,
+                    cwd=str(cwd_path),
+                    model=brain_model,
+                    tier="brain",
+                    timeout=brain_t,
+                    call_fn=runner.run_prompt,
+                    approved_paid=approved_paid,
+                    cfg=cfg,
+                )
+                brain_model = used_brain or brain_model
                 raw = re.sub(r"```[a-zA-Z]*", "", out).strip()
                 m = re.search(r"\[.*\]", raw, re.S)
                 data = json.loads(m.group(0) if m else raw)
@@ -370,6 +396,8 @@ class StandaloneBrainAdapter(BrainAdapter):
         model: str,
         cwd: str = ".",
         context_items: list[dict] | None = None,
+        timeout_override: int | None = None,
+        approved_paid: set[str] | list[str] | None = None,
     ) -> dict:
         cfg = runner.load_config()
         brain_model = (model or "").strip() or cfg.get("tiers", {}).get("brain") or cfg.get("tiers", {}).get("reasoning") or ""
@@ -402,8 +430,20 @@ class StandaloneBrainAdapter(BrainAdapter):
             + f"comp_report:\n{json.dumps(comp_report, indent=2)}\n\n"
             + "If a specific agent should be retried, include one line `RETRY_AGENT: <agent_id> | <reason>` at the end using an exact agent_id from candidates."
         )
+        brain_t = int(timeout_override if (timeout_override is not None and int(timeout_override) > 0) else failover.resolve_timeouts(cfg).get("brain", 90))
         try:
-            reply = runner.run_prompt(review_prompt, cwd=cwd, model=brain_model, timeout=45).strip()
+            reply, used_brain, _ = failover.run_prompt_with_failover(
+                review_prompt,
+                cwd=cwd,
+                model=brain_model,
+                tier="brain",
+                timeout=brain_t,
+                call_fn=runner.run_prompt,
+                approved_paid=approved_paid,
+                cfg=cfg,
+            )
+            brain_model = used_brain or brain_model
+            reply = reply.strip()
             if not reply:
                 return {
                     "ok": False,
@@ -449,7 +489,15 @@ class StandaloneBrainAdapter(BrainAdapter):
             err = redact_secrets(str(exc) or "Brain review failed")
             return {"ok": False, "error": err, "engine": f"Brain (model {brain_model})", "reaction": "", "final_text": "", "retry_agent_id": None, "retry_reason": "", "ignored_retry": None}
 
-    def resolve_conflict(self, conflict: dict, prompt: str, model: str, cwd: str = ".") -> str:
+    def resolve_conflict(
+        self,
+        conflict: dict,
+        prompt: str,
+        model: str,
+        cwd: str = ".",
+        timeout_override: int | None = None,
+        approved_paid: set[str] | list[str] | None = None,
+    ) -> str:
         ver_a = conflict.get("version_a") or ""
         ver_b = conflict.get("version_b") or ""
         base = conflict.get("base") or ""
@@ -474,7 +522,17 @@ class StandaloneBrainAdapter(BrainAdapter):
             f"--- VERSION B ({conflict.get('agent_b_name')}) ---\n{ver_b[:3000]}\n"
             "Return ONLY the resolved file contents without markdown fences."
         )
-        out = runner.run_prompt(merge_prompt, cwd=cwd, model=brain_model, timeout=45)
+        brain_t = int(timeout_override if (timeout_override is not None and int(timeout_override) > 0) else failover.resolve_timeouts(cfg).get("brain", 90))
+        out, _, _ = failover.run_prompt_with_failover(
+            merge_prompt,
+            cwd=cwd,
+            model=brain_model,
+            tier="brain",
+            timeout=brain_t,
+            call_fn=runner.run_prompt,
+            approved_paid=approved_paid,
+            cfg=cfg,
+        )
         cleaned = re.sub(r"^```[a-zA-Z]*\n|\n```$", "", out.strip())
         return cleaned + ("\n" if cleaned and not cleaned.endswith("\n") else "")
 
@@ -623,9 +681,21 @@ class AntigravityBrainAdapter(BrainAdapter):
         model: str,
         context_items: list[dict] | None = None,
         optimizer_hints: dict | None = None,
+        timeout_override: int | None = None,
+        approved_paid: set[str] | list[str] | None = None,
     ) -> dict:
         link = self.check_link(cwd)
-        out = self._standalone.plan_prompt(prompt, cwd, comp_mode, agents, model, context_items=context_items, optimizer_hints=optimizer_hints)
+        out = self._standalone.plan_prompt(
+            prompt,
+            cwd,
+            comp_mode,
+            agents,
+            model,
+            context_items=context_items,
+            optimizer_hints=optimizer_hints,
+            timeout_override=timeout_override,
+            approved_paid=approved_paid,
+        )
         out["link"] = link
         return out
 
@@ -637,12 +707,38 @@ class AntigravityBrainAdapter(BrainAdapter):
         model: str,
         cwd: str = ".",
         context_items: list[dict] | None = None,
+        timeout_override: int | None = None,
+        approved_paid: set[str] | list[str] | None = None,
     ) -> dict:
         # Phase 0 verified ConversationService does not return replies; keep link handoff-only and review via Standalone Brain model.
         link = self.check_link(cwd, allow_cached=True)
-        out = self._standalone.review(comp_report, prompt, agents, model, cwd=cwd, context_items=context_items)
+        out = self._standalone.review(
+            comp_report,
+            prompt,
+            agents,
+            model,
+            cwd=cwd,
+            context_items=context_items,
+            timeout_override=timeout_override,
+            approved_paid=approved_paid,
+        )
         out["link"] = link
         return out
 
-    def resolve_conflict(self, conflict: dict, prompt: str, model: str, cwd: str = ".") -> str:
-        return self._standalone.resolve_conflict(conflict, prompt, model, cwd=cwd)
+    def resolve_conflict(
+        self,
+        conflict: dict,
+        prompt: str,
+        model: str,
+        cwd: str = ".",
+        timeout_override: int | None = None,
+        approved_paid: set[str] | list[str] | None = None,
+    ) -> str:
+        return self._standalone.resolve_conflict(
+            conflict,
+            prompt,
+            model,
+            cwd=cwd,
+            timeout_override=timeout_override,
+            approved_paid=approved_paid,
+        )

@@ -1139,6 +1139,8 @@
 
     const msgBox = $('brain-messages');
     if (msgBox) {
+      const prevOptDet = $('brain-optimizer-card');
+      if (prevOptDet) app.optimizerExpanded = Boolean(prevOptDet.open);
       C.clearEl(msgBox);
       const showOptCard = Boolean(opt && opt.status && opt.status !== 'idle');
       let optInserted = false;
@@ -2024,11 +2026,30 @@
     if (!text || app.busy) return;
     hideAtMenu();
     app.busy = true;
+    app.optimizerExpanded = false;
+    app.optimizerEditing = false;
     const btn = triggerBtn || $('brain-send-btn');
+    if (app.state && app.state.brain) {
+      app.state.brain.original_prompt = text;
+    }
     try {
       const res = await postJson('/api/task', { prompt: text, auto_approve: app.state?.auto_approve }, btn);
       if (explicitPrompt === undefined && input) input.value = '';
-      app.state = res;
+      if (app.state && app.state.run_id === res.run_id && app.state.brain?.optimizer && app.state.brain.optimizer.status !== 'skipped') {
+        const newerOpt = app.state.brain.optimizer;
+        const newerActive = app.state.brain.active_prompt;
+        const newerStage = app.state.brain.stage;
+        const newerStatus = app.state.brain.review_status;
+        const newerRunState = app.state.run_state;
+        app.state = res;
+        app.state.brain.optimizer = newerOpt;
+        if (newerActive) app.state.brain.active_prompt = newerActive;
+        if (newerStage) app.state.brain.stage = newerStage;
+        if (newerStatus) app.state.brain.review_status = newerStatus;
+        if (newerRunState) app.state.run_state = newerRunState;
+      } else {
+        app.state = res;
+      }
       renderAll();
     } catch (err) {
       showError(err.message, 'Edit prompt and resend');
@@ -2280,6 +2301,8 @@
     es.addEventListener('optimizer.started', (ev) => {
       const d = JSON.parse(ev.data || '{}');
       if (!app.state || !app.state.brain) return;
+      if (d.run_id) app.state.run_id = d.run_id;
+      if (d.original_prompt) app.state.brain.original_prompt = d.original_prompt;
       app.state.brain.review_status = 'Optimizing...';
       app.state.brain.optimizer = Object.assign(app.state.brain.optimizer || {}, {
         status: 'running',
@@ -2294,6 +2317,9 @@
     es.addEventListener('optimizer.done', (ev) => {
       const d = JSON.parse(ev.data || '{}');
       if (!app.state || !app.state.brain || !d.optimizer) return;
+      if (d.run_id) app.state.run_id = d.run_id;
+      if (d.original_prompt) app.state.brain.original_prompt = d.original_prompt;
+      if (d.active_prompt) app.state.brain.active_prompt = d.active_prompt;
       app.state.brain.optimizer = d.optimizer;
       app.optimizerEditing = false;
       renderBrainPane();

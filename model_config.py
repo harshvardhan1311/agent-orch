@@ -170,13 +170,16 @@ def optimizer_config() -> dict:
     """Return optimizer settings from config.yaml merged with safe defaults."""
     cfg = runner.load_config()
     raw = cfg.get("optimizer") if isinstance(cfg.get("optimizer"), dict) else {}
-    mode = str(raw.get("mode") or "off").strip().lower()
+    raw_m = raw.get("mode")
+    mode = "off" if raw_m is False else str(raw_m or "off").strip().lower()
     if mode not in ("off", "auto", "always"):
         mode = "off"
+    raw_t = raw.get("timeout_sec")
+    default_opt_t = int(((cfg.get("timeouts") or {}).get("optimizer")) or 30)
     return {
         "mode": mode,
         "model": str(raw.get("model") or "auto").strip() or "auto",
-        "timeout_sec": max(3, min(60, int(raw.get("timeout_sec", 20)))),
+        "timeout_sec": max(3, min(120, int(raw_t if raw_t is not None else default_opt_t))),
         "min_chars": max(50, int(raw.get("min_chars", 400))),
         "fidelity_check": bool(raw.get("fidelity_check", True)),
         "max_questions": max(1, min(3, int(raw.get("max_questions", 3)))),

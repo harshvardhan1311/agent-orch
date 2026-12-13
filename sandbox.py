@@ -1,6 +1,7 @@
 """Unified workspace isolation Sandbox for Split and Race modes (git worktrees + copy fallback)."""
 
 import difflib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -484,3 +485,125 @@ def cleanup_orphaned_worktrees(cwd: str | Path, require_lock: bool = False) -> N
         stale_race = repo_root / ".agent-orch" / "race"
         if stale_race.is_dir():
             _rmtree_win(stale_race)
+        stale_partial = repo_root / ".orch" / "partial"
+        if stale_partial.is_dir():
+            _rmtree_win(stale_partial)
+
+
+MAX_PARTIAL_BYTES = 200 * 1024
+
+
+def persist_partial_work(
+    ws: str | Path,
+    run_id: str,
+    agent_id: str,
+    workdir: str | Path,
+    changed: list[str],
+    deleted: list[str],
+    diff_preview: str = "",
+    max_diff_bytes: int = MAX_PARTIAL_BYTES,
+) -> dict:
+    """Persist redacted partial files + diff before sandbox cleanup on timeout/limit failure."""
+    ws_root = Path(ws).resolve()
+    p_root = ws_root / ".orch" / "partial" / str(run_id) / str(agent_id)
+    files_dir = p_root / "files"
+    if p_root.exists():
+        _rmtree_win(p_root)
+    if not changed and not deleted:
+        return {"count": 0, "files": [], "deleted": [], "diff_preview": "", "truncated": False}
+
+    files_dir.mkdir(parents=True, exist_ok=True)
+    work_root = Path(workdir).resolve()
+    del_set = {Path(d).as_posix().lstrip("/") for d in (deleted or []) if d}
+    kept: list[str] = []
+    total_b = 0
+    truncated = False
+
+    for rel in changed or []:
+        norm = Path(str(rel)).as_posix().lstrip("/")
+        if not norm or norm.startswith("..") or norm in del_set:
+            continue
+        sp = (work_root / norm).resolve()
+        if not sp.is_relative_to(work_root) or not sp.is_file():
+            continue
+        sz = sp.stat().st_size
+        if total_b + sz > max_diff_bytes:
+            truncated = True
+            continue
+        dp = (files_dir / norm).resolve()
+        if not dp.is_relative_to(files_dir.resolve()):
+            continue
+        dp.parent.mkdir(parents=True, exist_ok=True)
+        raw_bytes = sp.read_bytes()
+        try:
+            txt = redact.redact_secrets(raw_bytes.decode("utf-8"))
+            dp.write_text(txt, encoding="utf-8")
+            total_b += len(txt.encode("utf-8"))
+        except UnicodeDecodeError:
+            dp.write_bytes(raw_bytes)
+            total_b += sz
+        kept.append(norm)
+
+    safe_diff = redact.redact_secrets(diff_preview or "")[:max_diff_bytes]
+    (p_root / "diff.patch").write_text(safe_diff, encoding="utf-8")
+    manifest = {
+        "run_id": run_id,
+        "agent_id": agent_id,
+        "files": kept,
+        "deleted": sorted(del_set),
+        "count": len(kept) + len(del_set),
+        "total_bytes": total_b,
+        "truncated": truncated,
+        "diff_preview": safe_diff[:4000],
+    }
+    (p_root / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return manifest
+
+
+def apply_partial_work(ws: str | Path, target_dir: str | Path, run_id: str, agent_id: str) -> dict:
+    """Restore persisted partial work into a freshly created sandbox directory safely."""
+    ws_root = Path(ws).resolve()
+    p_root = ws_root / ".orch" / "partial" / str(run_id) / str(agent_id)
+    mp = p_root / "manifest.json"
+    if not mp.is_file():
+        return {"applied": [], "deleted": []}
+    manifest = json.loads(mp.read_text(encoding="utf-8"))
+    files_root = (p_root / "files").resolve()
+    tgt_root = Path(target_dir).resolve()
+    applied: list[str] = []
+    deleted_out: list[str] = []
+
+    for rel in manifest.get("files") or []:
+        norm = Path(str(rel)).as_posix().lstrip("/")
+        if not norm or norm.startswith(".."):
+            continue
+        sp = (files_root / norm).resolve()
+        dp = (tgt_root / norm).resolve()
+        if not sp.is_relative_to(files_root) or not dp.is_relative_to(tgt_root) or not sp.is_file():
+            continue
+        dp.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(sp, dp)
+        applied.append(norm)
+
+    for rel in manifest.get("deleted") or []:
+        norm = Path(str(rel)).as_posix().lstrip("/")
+        if not norm or norm.startswith(".."):
+            continue
+        dp = (tgt_root / norm).resolve()
+        if dp.is_relative_to(tgt_root) and dp.is_file():
+            dp.unlink()
+            deleted_out.append(norm)
+    return {"applied": applied, "deleted": deleted_out}
+
+
+def cleanup_partial_work(ws: str | Path, run_id: str = "", agent_id: str = "") -> None:
+    """Remove persisted partial work directory for an agent, run, or entire workspace."""
+    base = Path(ws).resolve() / ".orch" / "partial"
+    if run_id and agent_id:
+        tgt = base / str(run_id) / str(agent_id)
+    elif run_id:
+        tgt = base / str(run_id)
+    else:
+        tgt = base
+    if tgt.is_dir():
+        _rmtree_win(tgt)

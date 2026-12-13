@@ -250,7 +250,32 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         if err:
             return err
         try:
-            return JSONResponse(st.retry_agent(request.path_params["agent_id"], str(body.get("feedback") or ""), tab_id=_tab_id(request)), status_code=202)
+            rp = body.get("resume_partial") if "resume_partial" in body else None
+            t_sec = body.get("timeout_sec")
+            mod_ov = body.get("model")
+            return JSONResponse(
+                st.retry_agent(
+                    request.path_params["agent_id"],
+                    str(body.get("feedback") or ""),
+                    tab_id=_tab_id(request),
+                    resume_partial=bool(rp) if rp is not None else None,
+                    timeout_sec=t_sec,
+                    model_override=str(mod_ov).strip() if mod_ov else None,
+                ),
+                status_code=202,
+            )
+        except PermissionError as exc:
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=409)
+        except ValueError as exc:
+            return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=400)
+
+    async def post_agent_timeout(request: Request):
+        body, err = await _json_body(request)
+        if err:
+            return err
+        try:
+            a = st.set_agent_timeout(request.path_params["agent_id"], body.get("timeout_sec"), tab_id=_tab_id(request))
+            return JSONResponse({"agent": a}) if a else JSONResponse({"error": "Agent not found"}, status_code=404)
         except PermissionError as exc:
             return JSONResponse({"error": redact.redact_secrets(str(exc))}, status_code=409)
         except ValueError as exc:
@@ -396,6 +421,10 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
                     auto_approve=body.get("auto_approve"),
                     optimizer_mode=body.get("optimizer_mode"),
                     optimizer_model=body.get("optimizer_model"),
+                    timeouts=body.get("timeouts"),
+                    idle_timeout_sec=body.get("idle_timeout_sec"),
+                    resume_partial=body.get("resume_partial"),
+                    approve_paid_provider=body.get("approve_paid_provider"),
                     tab_id=_tab_id(request),
                 )
             )
@@ -553,6 +582,7 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         Route("/api/agent/{agent_id}/rename", post_agent_rename, methods=["POST"]),
         Route("/api/agent/{agent_id}/scope", post_agent_scope, methods=["POST"]),
         Route("/api/agent/{agent_id}/retry", post_agent_retry, methods=["POST"]),
+        Route("/api/agent/{agent_id}/timeout", post_agent_timeout, methods=["POST"]),
         Route("/api/agent/{agent_id}/model", post_agent_model, methods=["POST"]),
         Route("/api/agent/{agent_id}/subtask", post_agent_subtask, methods=["POST"]),
         Route("/api/agent/{agent_id}/verify-cmd", post_agent_verify_cmd, methods=["POST"]),

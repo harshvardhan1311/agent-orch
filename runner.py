@@ -32,8 +32,10 @@ _GIT_EXCLUDES = [
 _FAKE_WRITE_RE = re.compile(r"\[FAKE_WRITE=([^:\]]+):([^\]]*)\]")
 _FAKE_OOS_RE = re.compile(r"\[FAKE_OOS=([^\]]+)\]")
 _FAKE_DELAY_RE = re.compile(r"\[FAKE_DELAY=([0-9.]+)\]")
+_FAKE_LIMIT_RE = re.compile(r"\[FAKE_LIMIT=([^\]]+)\]")
 _FATAL_OUTPUT_RE = re.compile(
-    r"(rate limit exceeded|quota exceeded|resource_exhausted|is no longer available|please retry in \d+[hm])",
+    r"(rate limit exceeded|too many requests|requests per minute|quota exceeded|resource_exhausted|"
+    r"is no longer available|please retry in \d+[hm]|invalid api key|authentication failed|model_not_found)",
     re.I,
 )
 
@@ -251,23 +253,144 @@ def _kill_proc(proc: subprocess.Popen) -> None:
     safety.kill_proc_tree(proc)
 
 
+def _match_fake_limit(model: str, text: str = "") -> dict | None:
+    """Parse ORCH_FAKE_LIMIT / [FAKE_LIMIT=...] rules formatted as '<model>:<kind>[:retry_after=41]'."""
+    specs: list[str] = []
+    env_spec = os.environ.get("ORCH_FAKE_LIMIT", "").strip()
+    if env_spec:
+        specs.extend(s.strip() for s in env_spec.split(";") if s.strip())
+    for m in _FAKE_LIMIT_RE.findall(text or ""):
+        specs.extend(s.strip() for s in m.split(";") if s.strip())
+    m_low = (model or "").strip().lower()
+    for sp in specs:
+        parts = [p.strip() for p in sp.split(":") if p.strip()]
+        if len(parts) < 2:
+            continue
+        pat, kind = parts[0].lower(), parts[1].lower()
+        if pat not in ("*", m_low) and pat not in m_low:
+            continue
+        meta: dict = {"kind": kind, "retry_after_sec": None}
+        for kv in parts[2:]:
+            if "=" in kv:
+                k, v = kv.split("=", 1)
+                if k.strip().lower() == "retry_after":
+                    try:
+                        meta["retry_after_sec"] = int(v.strip())
+                    except ValueError:
+                        pass
+        return meta
+    return None
+
+
+def _fake_limit_error_text(model: str, lim: dict) -> tuple[str, str]:
+    kind = lim.get("kind") or "rate_limit"
+    ra = lim.get("retry_after_sec")
+    if kind == "rate_limit":
+        ra_txt = f" Please retry in {ra}s" if ra is not None else " Please retry in 41s"
+        return "fail", f"[stderr] ! retrying (attempt 2): Rate limit exceeded for model {model} (limit: 15 requests per minute on Free Tier).{ra_txt}"
+    if kind == "idle_timeout":
+        return "timeout", f"Idle timeout: no worker output for 120s on {model}"
+    if kind == "timeout":
+        return "timeout", f"opencode run timed out after timeout on {model}"
+    if kind == "auth":
+        return "fail", f"[stderr] Error: 401 Unauthorized - invalid API key for {model}"
+    if kind == "model_not_found":
+        return "fail", f"[stderr] Error: model_not_found - {model} is no longer available"
+    if kind == "overloaded":
+        return "fail", f"[stderr] Error: 503 Service unavailable - {model} overloaded"
+    return "fail", f"[stderr] Simulated {kind} failure on {model}"
+
+
+def _poll_proc(
+    proc: subprocess.Popen,
+    hard_timeout: int,
+    idle_timeout: int,
+    cancel_event: threading.Event | None,
+    abort_reason: list[str],
+    last_activity_ref: list[float],
+    lock: threading.Lock,
+    logf=None,
+    log_callback: Callable[[str], None] | None = None,
+) -> tuple[str, str, bool]:
+    """Monitor OpenCode subprocess against user cancel, fatal error, idle timeout, and hard timeout."""
+    deadline = time.monotonic() + max(1, int(hard_timeout))
+    idle_cap = int(idle_timeout or 0)
+    while True:
+        rc = proc.poll()
+        if rc is not None:
+            if abort_reason:
+                return "fail", abort_reason[0], False
+            return ("pass" if rc == 0 else "fail"), "", False
+        if cancel_event and cancel_event.is_set():
+            safety.kill_proc_tree(proc)
+            msg = "\nSTOPPED BY USER\n"
+            if logf is not None:
+                with lock:
+                    logf.write(msg)
+                    logf.flush()
+            if log_callback:
+                log_callback(msg)
+            return "stopped", "Cancelled by user", False
+        if abort_reason:
+            safety.kill_proc_tree(proc)
+            msg = f"\nABORTED: {abort_reason[0]}\n"
+            if logf is not None:
+                with lock:
+                    logf.write(msg)
+                    logf.flush()
+            if log_callback:
+                log_callback(msg)
+            return "fail", abort_reason[0], False
+        now = time.monotonic()
+        with lock:
+            last_act = last_activity_ref[0]
+        if idle_cap > 0 and (now - last_act) >= idle_cap:
+            safety.kill_proc_tree(proc)
+            err = f"Idle timeout: no worker output for {idle_cap}s"
+            msg = f"\nIDLE TIMEOUT ({idle_cap}s)\n"
+            if logf is not None:
+                with lock:
+                    logf.write(msg)
+                    logf.flush()
+            if log_callback:
+                log_callback(msg)
+            return "timeout", err, True
+        if now >= deadline:
+            safety.kill_proc_tree(proc)
+            err = f"Timed out after {hard_timeout}s while still active"
+            msg = "\nTIMEOUT\n"
+            if logf is not None:
+                with lock:
+                    logf.write(msg)
+                    logf.flush()
+            if log_callback:
+                log_callback(msg)
+            return "timeout", err, False
+        time.sleep(0.1)
+
+
 def run_prompt(
     prompt: str,
     cwd: str,
     model: str,
     timeout: int = 90,
     cancel_event: threading.Event | None = None,
+    idle_timeout_sec: int = 120,
 ) -> str:
     """Single shared `opencode run` prompt call path (returns stdout or raises)."""
     if cancel_event and cancel_event.is_set():
         raise RuntimeError("Cancelled by user")
     if os.environ.get("ORCH_FAKE") == "1":
+        if lim := _match_fake_limit(model, prompt):
+            _, msg = _fake_limit_error_text(model, lim)
+            raise RuntimeError(msg)
         if os.environ.get("ORCH_FAKE_PROMPT_FAIL") == "1":
             raise RuntimeError("Fake OpenCode prompt failure")
         return json.dumps([
             {
                 "title": "Core Implementation",
                 "role": "Core",
+                "tier": "fast",
                 "subtask": f"Implement primary changes for: {prompt}",
                 "target_files": ["app.py"],
                 "verify_cmd": "python -m compileall -q .",
@@ -276,6 +399,7 @@ def run_prompt(
             {
                 "title": "Verification & Tests",
                 "role": "Verifier",
+                "tier": "fast",
                 "subtask": f"Verify changes for: {prompt}",
                 "target_files": ["tests/test_app.py"],
                 "verify_cmd": "python -m compileall -q .",
@@ -306,10 +430,14 @@ def run_prompt(
     out_chunks: list[str] = []
     err_chunks: list[str] = []
     abort_reason: list[str] = []
+    lock = threading.Lock()
+    last_activity = [time.monotonic()]
 
     def _pump(stream, buf: list[str], is_err: bool = False) -> None:
         try:
             for line in stream:
+                with lock:
+                    last_activity[0] = time.monotonic()
                 buf.append(line)
                 clean = strip_ansi(line).strip()
                 if is_err and clean and _FATAL_OUTPUT_RE.search(clean) and not abort_reason:
@@ -327,24 +455,23 @@ def run_prompt(
         ]
         for t in threads:
             t.start()
-        deadline = time.monotonic() + timeout
-        while proc.poll() is None:
-            if cancel_event and cancel_event.is_set():
-                safety.kill_proc_tree(proc)
-                raise RuntimeError("Cancelled by user")
-            if abort_reason:
-                safety.kill_proc_tree(proc)
-                raise RuntimeError(f"Model error: {abort_reason[0]}")
-            if time.monotonic() >= deadline:
-                safety.kill_proc_tree(proc)
-                raise RuntimeError(f"opencode run timed out after {timeout}s")
-            time.sleep(0.1)
+        status, err_msg, _ = _poll_process(
+            proc,
+            hard_timeout=timeout,
+            idle_timeout=idle_timeout_sec,
+            cancel_event=cancel_event,
+            abort_reason=abort_reason,
+            last_activity_ref=last_activity,
+            lock=lock,
+        )
         for t in threads:
             t.join(timeout=2)
     finally:
         safety.unregister_pid(cwd_res, proc.pid)
-    if abort_reason:
-        raise RuntimeError(f"Model error: {abort_reason[0]}")
+    if status == "stopped":
+        raise RuntimeError("Cancelled by user")
+    if status in ("fail", "timeout") and err_msg:
+        raise RuntimeError(f"Model error: {err_msg}" if abort_reason else err_msg)
     stdout = "".join(out_chunks)
     stderr = "".join(err_chunks)
     if proc.returncode != 0 and not stdout.strip():
@@ -361,7 +488,9 @@ def _run_fake_worker(
     log_callback: Callable[[str], None] | None,
     cancel_event: threading.Event | None,
     timeout: int,
-) -> str:
+    idle_timeout: int = 120,
+    activity_callback: Callable[[float], None] | None = None,
+) -> tuple[str, str, bool]:
     delay_m = _FAKE_DELAY_RE.search(task_spec)
     delay = float(delay_m.group(1)) if delay_m else float(os.environ.get("ORCH_FAKE_DELAY", "0.06"))
     lines = [
@@ -369,10 +498,18 @@ def _run_fake_worker(
         f"[fake-opencode] task={task_spec.splitlines()[0][:120]}",
     ]
     with log_path.open("w", encoding="utf-8", buffering=1) as logf:
+        last_emit_wall = [time.time()]
+
         def emit(msg: str) -> None:
             safe = redact.redact_secrets(msg)
             logf.write(safe)
             logf.flush()
+            last_emit_wall[0] = time.time()
+            if activity_callback:
+                try:
+                    activity_callback(last_emit_wall[0])
+                except Exception:
+                    pass
             if log_callback:
                 try:
                     log_callback(safe)
@@ -382,38 +519,68 @@ def _run_fake_worker(
         for ln in lines:
             emit(ln + "\n")
 
+        # Write requested files up front when simulating timeout/hang so partial work capture can be verified cleanly
+        is_hang = "[FAKE_HANG]" in task_spec or os.environ.get("ORCH_FAKE_HANG") == "1"
+        is_stream_cap = "[FAKE_STREAM_PAST_CAP]" in task_spec or os.environ.get("ORCH_FAKE_STREAM") == "1"
+        writes = _FAKE_WRITE_RE.findall(task_spec)
+
+        def _apply_fake_writes() -> None:
+            if writes:
+                for rel, content in writes:
+                    fp = (cwd_path / rel.strip()).resolve()
+                    if fp.is_relative_to(cwd_path.resolve()):
+                        fp.parent.mkdir(parents=True, exist_ok=True)
+                        fp.write_text(content.replace("\\n", "\n") + "\n", encoding="utf-8")
+                        emit(f"[fake-opencode] wrote {rel.strip()}\n")
+            elif not is_hang:
+                dest_rel = (target_files[0] if target_files else "fake_output.py").strip()
+                if dest_rel.endswith("/") or (cwd_path / dest_rel).is_dir():
+                    dest_rel = dest_rel.rstrip("/") + "/worker_out.py"
+                fp = (cwd_path / dest_rel).resolve()
+                if fp.is_relative_to(cwd_path.resolve()):
+                    fp.parent.mkdir(parents=True, exist_ok=True)
+                    marker = re.sub(r"[^a-zA-Z0-9_]", "_", model)[:24] or "worker"
+                    fp.write_text(f"# generated by {marker}\nRESULT = '{marker}'\n", encoding="utf-8")
+                    emit(f"[fake-opencode] wrote {dest_rel}\n")
+
+        if is_hang or is_stream_cap:
+            _apply_fake_writes()
+
+        if lim := _match_fake_limit(model, task_spec):
+            st_kind, err_ln = _fake_limit_error_text(model, lim)
+            emit(err_ln + "\n")
+            emit(f"ABORTED: {err_ln}\n")
+            return st_kind, err_ln, lim.get("kind") == "idle_timeout"
+
         start = time.monotonic()
-        while (time.monotonic() - start) < delay:
+        last_act = start
+        next_stream = start + 0.15
+        eff_wait = max(delay, float(timeout) + 2.0) if (is_hang or is_stream_cap) else delay
+        step_i = 0
+        while (time.monotonic() - start) < eff_wait:
             if cancel_event and cancel_event.is_set():
                 emit("\nSTOPPED BY USER\n")
-                return "stopped"
-            if (time.monotonic() - start) >= timeout:
+                return "stopped", "Cancelled by user", False
+            now = time.monotonic()
+            if is_stream_cap and now >= next_stream:
+                step_i += 1
+                emit(f"[fake-opencode] streaming progress step {step_i}\n")
+                last_act = now
+                next_stream = now + 0.15
+            if idle_timeout > 0 and (now - last_act) >= idle_timeout:
+                emit(f"\nIDLE TIMEOUT ({idle_timeout}s)\n")
+                return "timeout", f"Idle timeout: no worker output for {idle_timeout}s", True
+            if (now - start) >= timeout:
                 emit("\nTIMEOUT\n")
-                return "timeout"
+                return "timeout", f"Timed out after {timeout}s while still active", False
             time.sleep(0.025)
 
         if "[FAKE_FAIL]" in task_spec or os.environ.get("ORCH_FAKE_FAIL") == "1":
             emit("[fake-opencode] simulated worker failure\n")
-            return "fail"
+            return "fail", "simulated worker failure", False
 
-        writes = _FAKE_WRITE_RE.findall(task_spec)
-        if writes:
-            for rel, content in writes:
-                fp = (cwd_path / rel.strip()).resolve()
-                if fp.is_relative_to(cwd_path.resolve()):
-                    fp.parent.mkdir(parents=True, exist_ok=True)
-                    fp.write_text(content.replace("\\n", "\n") + "\n", encoding="utf-8")
-                    emit(f"[fake-opencode] wrote {rel.strip()}\n")
-        else:
-            dest_rel = (target_files[0] if target_files else "fake_output.py").strip()
-            if dest_rel.endswith("/") or (cwd_path / dest_rel).is_dir():
-                dest_rel = dest_rel.rstrip("/") + "/worker_out.py"
-            fp = (cwd_path / dest_rel).resolve()
-            if fp.is_relative_to(cwd_path.resolve()):
-                fp.parent.mkdir(parents=True, exist_ok=True)
-                marker = re.sub(r"[^a-zA-Z0-9_]", "_", model)[:24] or "worker"
-                fp.write_text(f"# generated by {marker}\nRESULT = '{marker}'\n", encoding="utf-8")
-                emit(f"[fake-opencode] wrote {dest_rel}\n")
+        if not (is_hang or is_stream_cap):
+            _apply_fake_writes()
 
         for oos_m in _FAKE_OOS_RE.findall(task_spec):
             fp = (cwd_path / oos_m.strip()).resolve()
@@ -423,7 +590,7 @@ def _run_fake_worker(
                 emit(f"[fake-opencode] touched oos {oos_m.strip()}\n")
 
         emit("[fake-opencode] done\n")
-    return "pass"
+    return "pass", "", False
 
 
 def run_worker(
@@ -438,6 +605,9 @@ def run_worker(
     cancel_event: threading.Event | None = None,
     skip_verify: bool = False,
     log_root: str | Path | None = None,
+    timeout_sec: int | None = None,
+    idle_timeout_sec: int | None = None,
+    activity_callback: Callable[[float], None] | None = None,
 ) -> dict:
     """Run an OpenCode CLI worker in cwd, capture scoped git diff, and run verify_cmd."""
     ctx = safety.get_worker_context()
@@ -457,7 +627,19 @@ def run_worker(
     opencode_bin = shutil.which(cfg.get("opencode_bin", "opencode"))
     start = time.monotonic()
 
-    def receipt(status: str, changed=None, oos=None, stat="", diff="", v_code=None, v_err="", log_file="") -> dict:
+    def receipt(
+        status: str,
+        changed=None,
+        oos=None,
+        stat="",
+        diff="",
+        v_code=None,
+        v_err="",
+        log_file="",
+        idle_timed_out: bool = False,
+        t_limit: int = 0,
+        idle_limit: int = 0,
+    ) -> dict:
         return {
             "task_id": task_id,
             "tier": tier,
@@ -471,6 +653,9 @@ def run_worker(
             "verify_exit_code": v_code,
             "verify_error_tail": redact.redact_secrets(v_err),
             "log_path": log_file,
+            "idle_timed_out": idle_timed_out,
+            "timeout_limit": t_limit,
+            "idle_limit": idle_limit,
         }
 
     if not cwd_path.is_dir():
@@ -488,17 +673,33 @@ def run_worker(
         return receipt("error", v_err=msg.strip(), log_file=str(log_path))
 
     baseline = snapshot_git_status(cwd_path)
-    timeout = int(cfg.get("timeout_sec", 180))
+    tier_map = cfg.get("timeouts") if isinstance(cfg.get("timeouts"), dict) else {}
+    cfg_t = tier_map.get(tier, cfg.get("timeout_sec", 240))
+    timeout = max(3, int(timeout_sec if (timeout_sec is not None and int(timeout_sec) > 0) else cfg_t))
+    idle_cap = max(0, int(idle_timeout_sec if idle_timeout_sec is not None else cfg.get("idle_timeout_sec", 120)))
     fatal_err = ""
+    idle_timed_out = False
 
     if is_fake:
-        status = _run_fake_worker(task_spec, cwd_path, model or "fake/model", target_files, log_path, log_callback, cancel_event, timeout)
+        status, fatal_err, idle_timed_out = _run_fake_worker(
+            task_spec,
+            cwd_path,
+            model or "fake/model",
+            target_files,
+            log_path,
+            log_callback,
+            cancel_event,
+            timeout,
+            idle_timeout=idle_cap,
+            activity_callback=activity_callback,
+        )
     else:
         attach_url = str(cfg.get("attach_url", "")).strip()
         cmd = _build_opencode_cmd(opencode_bin, model, attach_url, auto=True)
 
         lock = threading.Lock()
         abort_reason: list[str] = []
+        last_activity = [time.monotonic()]
         with log_path.open("w", encoding="utf-8", buffering=1) as logf:
             def pump(stream, prefix=""):
                 try:
@@ -507,8 +708,14 @@ def run_worker(
                         if prefix and _FATAL_OUTPUT_RE.search(clean) and not abort_reason:
                             abort_reason.append(clean.strip())
                         with lock:
+                            last_activity[0] = time.monotonic()
                             logf.write(clean)
                             logf.flush()
+                        if activity_callback:
+                            try:
+                                activity_callback(time.time())
+                            except Exception:
+                                pass
                         if log_callback:
                             try:
                                 log_callback(clean)
@@ -541,44 +748,18 @@ def run_worker(
             for t in threads:
                 t.start()
 
-            deadline = time.monotonic() + timeout
-            status = "fail"
-            fatal_err = ""
             try:
-                while True:
-                    rc = proc.poll()
-                    if rc is not None:
-                        status = "fail" if abort_reason else ("pass" if rc == 0 else "fail")
-                        break
-                    if abort_reason:
-                        status = "fail"
-                        fatal_err = abort_reason[0]
-                        _kill_proc(proc)
-                        with lock:
-                            logf.write(f"\nABORTED: {fatal_err}\n")
-                            logf.flush()
-                        if log_callback:
-                            log_callback(f"\nABORTED: {fatal_err}\n")
-                        break
-                    if cancel_event and cancel_event.is_set():
-                        status = "stopped"
-                        _kill_proc(proc)
-                        with lock:
-                            logf.write("\nSTOPPED BY USER\n")
-                            logf.flush()
-                        if log_callback:
-                            log_callback("\nSTOPPED BY USER\n")
-                        break
-                    if time.monotonic() >= deadline:
-                        status = "timeout"
-                        _kill_proc(proc)
-                        with lock:
-                            logf.write("\nTIMEOUT\n")
-                            logf.flush()
-                        if log_callback:
-                            log_callback("\nTIMEOUT\n")
-                        break
-                    time.sleep(0.2)
+                status, fatal_err, idle_timed_out = _poll_process(
+                    proc,
+                    hard_timeout=timeout,
+                    idle_timeout=idle_cap,
+                    cancel_event=cancel_event,
+                    abort_reason=abort_reason,
+                    last_activity_ref=last_activity,
+                    lock=lock,
+                    logf=logf,
+                    log_callback=log_callback,
+                )
             finally:
                 safety.unregister_pid(log_base, proc.pid)
             for t in threads:
@@ -602,7 +783,19 @@ def run_worker(
             status, v_err = "fail", _tail(strip_ansi(v_out), 40)
     if fatal_err and not v_err:
         v_err = redact.redact_secrets(fatal_err)
-    return receipt(status, changed, oos, stat, diff, v_code, v_err, str(log_path))
+    return receipt(
+        status,
+        changed,
+        oos,
+        stat,
+        diff,
+        v_code,
+        v_err,
+        str(log_path),
+        idle_timed_out=idle_timed_out,
+        t_limit=timeout,
+        idle_limit=idle_cap,
+    )
 
 
 def read_task_log(cwd: str, task_id: str, tail_lines: int = 80) -> str:

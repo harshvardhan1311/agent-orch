@@ -1,11 +1,43 @@
 opencode_bin: opencode
 attach_url: ''
-timeout_sec: 180
+timeout_sec: 240
+timeouts:
+  fast: 240
+  reasoning: 900
+  brain: 90
+  optimizer: 30
+idle_timeout_sec: 120
+resume_partial: ask
 max_total_run_sec: 1800
 max_parallel_agents: 3
 max_retries: 2
 max_context_tokens: 12000
 max_diff_chars: 5000
+paid_providers:
+- anthropic
+- openai
+paid_provider_confirm: true
+retry:
+  auto: true
+  max_attempts_per_agent: 3
+  max_retries_per_run: 8
+  backoff:
+    base_sec: 5
+    max_sec: 60
+  rate_limit:
+    prefer_switch: true
+    wait_if_no_alternative_max_sec: 120
+  timeout:
+    retries: 1
+    timeout_multiplier: 1.5
+    switch_model: true
+  brain_driven:
+    enabled: false
+    max: 2
+concurrency:
+  max_concurrent_per_model: 1
+  max_concurrent_per_provider: 2
+  limited_models: []
 env_passthrough:
 - OPENAI_API_KEY
 - ANTHROPIC_API_KEY
@@ -17,15 +49,34 @@ env_passthrough:
 - OLLAMA_HOST
 verify_allowlist: []
 tiers:
-  brain: opencode/big-pickle
+  brain: nvidia/nvidia/nemotron-3.5-lightning-30b-a3b
   fast: google/gemini-3.5-flash-lite
   reasoning: nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
   optimizer: google/gemini-3.5-flash-lite
+chains:
+  fast:
+  - google/gemini-3.5-flash-lite
+  - nvidia/nvidia/nemotron-3.5-lightning-30b-a3b
+  - google/gemini-3-flash-preview
+  - google/gemini-flash-latest
+  - google/gemini-flash-lite-latest
+  - ollama/qwen3.5:9b
+  reasoning:
+  - nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
+  - nvidia/mistralai/mistral-large-4-1t-a52b
+  - opencode/big-pickle
+  brain:
+  - nvidia/nvidia/nemotron-3.5-lightning-30b-a3b
+  - google/gemini-3-flash-preview
+  - opencode/big-pickle
+  optimizer:
+  - google/gemini-3.5-flash-lite
+  - nvidia/nvidia/nemotron-3.5-lightning-30b-a3b
 optimizer:
   # Default off per Phase 5c live eval (planner tokens rose 668->1231 on active runs, +6-20s latency)
-  mode: off
+  mode: "off"
   model: auto
-  timeout_sec: 20
+  timeout_sec: 30
   min_chars: 400
   fidelity_check: true
   max_questions: 3

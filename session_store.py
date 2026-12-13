@@ -3,6 +3,7 @@
 import asyncio
 import atexit
 import hashlib
+import inspect
 import json
 from pathlib import Path
 import tempfile
@@ -12,6 +13,7 @@ import uuid
 
 import brain_adapter
 import comp_engine
+import failover
 import fs_utils
 import model_config
 import optimizer
@@ -24,6 +26,27 @@ import sandbox
 MAX_UI_LOG_LINES = 2000
 APP_ROOT = Path(__file__).resolve().parent
 _ATEXIT_REGISTERED = False
+
+
+def _call_compat(fn, *args, required: dict | None = None, optional: dict | None = None):
+    """Invoke fn passing optional kwargs only when supported (including MagicMock side_effect wrappers)."""
+    req = dict(required or {})
+    opt = dict(optional or {})
+    target_fn = getattr(fn, "side_effect", None) if hasattr(fn, "side_effect") and callable(getattr(fn, "side_effect", None)) else fn
+    try:
+        sig = inspect.signature(target_fn)
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if not has_varkw:
+            opt = {k: v for k, v in opt.items() if k in sig.parameters}
+    except (TypeError, ValueError):
+        pass
+    try:
+        return fn(*args, **req, **opt)
+    except TypeError as exc:
+        msg = str(exc)
+        if "unexpected keyword argument" in msg and opt:
+            return fn(*args, **req)
+        raise
 
 
 def _enqueue_sse(q: asyncio.Queue, item: dict) -> None:
@@ -67,6 +90,15 @@ def _default_agent(slot: int, agent_id: str | None = None) -> dict:
         "tier": "",
         "model": "Auto",
         "model_used": "",
+        "timeout_override": None,
+        "timeout_limit": 0,
+        "last_activity_ts": None,
+        "failure_kind": "",
+        "partial_work": {"count": 0, "files": [], "deleted": [], "diff_preview": "", "run_id": ""},
+        "attempt": 0,
+        "attempt_history": [],
+        "retry_wait_until": None,
+        "retry_next_model": "",
         "subtask": "",
         "target_files": [],
         "verify_cmd": "",
@@ -215,6 +247,9 @@ class SessionStore:
             "auto_retry": False,
             "optimizer_mode": opt_cfg["mode"],
             "optimizer_model": opt_cfg["model"],
+            "timeout_defaults": failover.resolve_timeouts(cfg),
+            "resume_partial": failover.resume_partial_policy(cfg),
+            "approved_paid_providers": [],
             "max_retries": max_retries,
             "limits": {
                 "max_total_run_sec": max_total_sec,
@@ -270,6 +305,8 @@ class SessionStore:
                     for k, v in fresh.items():
                         if k not in data:
                             data[k] = v
+                    data["timeout_defaults"] = failover.resolve_timeouts(overrides=data.get("timeout_defaults") if isinstance(data.get("timeout_defaults"), dict) else None)
+                    data["resume_partial"] = failover.resume_partial_policy(override=data.get("resume_partial"))
                     for k, v in fresh["brain"].items():
                         if k not in data["brain"]:
                             data["brain"][k] = v
@@ -282,6 +319,15 @@ class SessionStore:
                         ag.setdefault("name", f"Agent {ag['slot']}")
                         ag.setdefault("lines_added", 0)
                         ag.setdefault("lines_deleted", 0)
+                        ag.setdefault("timeout_override", None)
+                        ag.setdefault("timeout_limit", 0)
+                        ag.setdefault("last_activity_ts", None)
+                        ag.setdefault("failure_kind", "")
+                        ag.setdefault("partial_work", {"count": 0, "files": [], "deleted": [], "diff_preview": "", "run_id": ""})
+                        ag.setdefault("attempt", 0)
+                        ag.setdefault("attempt_history", [])
+                        ag.setdefault("retry_wait_until", None)
+                        ag.setdefault("retry_next_model", "")
                     # Recover gracefully if server restarted mid-run
                     if data.get("run_state") in ("Running", "Planning", "Comparing", "Clarifying"):
                         for a in data.get("agents") or []:
@@ -890,6 +936,10 @@ class SessionStore:
         auto_approve: bool | None = None,
         optimizer_mode: str | None = None,
         optimizer_model: str | None = None,
+        timeouts: dict | None = None,
+        idle_timeout_sec: int | None = None,
+        resume_partial: str | None = None,
+        approve_paid_provider: str | None = None,
         tab_id: str | None = None,
     ) -> dict:
         self.check_controller_tab(tab_id)
@@ -920,6 +970,34 @@ class SessionStore:
                 self._state["optimizer_model"] = om_mod
                 if om_mod != "auto":
                     model_config.set_tiers(optimizer=om_mod)
+            if timeouts is not None or idle_timeout_sec is not None:
+                if timeouts is not None and not isinstance(timeouts, dict):
+                    raise ValueError("timeouts must be an object")
+                cur_td = dict(self._state.get("timeout_defaults") or failover.resolve_timeouts())
+                if isinstance(timeouts, dict):
+                    for k in ("fast", "reasoning", "brain", "optimizer", "idle_timeout_sec"):
+                        if k in timeouts and timeouts[k] is not None:
+                            val = failover.validate_timeout_override(timeouts[k])
+                            if val is None:
+                                raise ValueError(f"Timeout default {k} cannot be empty")
+                            cur_td[k] = val
+                if idle_timeout_sec is not None:
+                    iv = int(idle_timeout_sec)
+                    if iv < 0 or iv > 1800:
+                        raise ValueError("idle_timeout_sec must be between 0 and 1800")
+                    cur_td["idle_timeout_sec"] = iv
+                self._state["timeout_defaults"] = failover.resolve_timeouts(overrides=cur_td)
+            if resume_partial is not None:
+                rp = str(resume_partial).strip().lower()
+                if rp not in ("ask", "never", "auto"):
+                    raise ValueError(f"Unsupported resume_partial policy: {resume_partial}")
+                self._state["resume_partial"] = rp
+            if approve_paid_provider and str(approve_paid_provider).strip():
+                prov = str(approve_paid_provider).strip().lower()
+                lst = list(self._state.get("approved_paid_providers") or [])
+                if prov not in lst:
+                    lst.append(prov)
+                self._state["approved_paid_providers"] = lst
             _, link = self._active_adapter(allow_cached=False)
             if link.get("fallback") and mode != "standalone":
                 banner_msg = f"Antigravity link unavailable ({link.get('reason')}). Switched to Standalone Brain ({self._state['brain']['model']})."
@@ -1025,7 +1103,21 @@ class SessionStore:
         self._emit("agent.update", {"agent": ag_snap})
         return ag_snap
 
+    def set_agent_timeout(self, agent_id: str, timeout_sec, tab_id: str | None = None) -> dict | None:
+        self.check_controller_tab(tab_id)
+        t_val = failover.validate_timeout_override(timeout_sec)
+        with self._lock:
+            a = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
+            if not a:
+                return None
+            a["timeout_override"] = t_val
+            self._persist()
+            ag_snap = _strip_transient_agent(a)
+        self._emit("agent.update", {"agent": ag_snap})
+        return ag_snap
+
     def set_agent_subtask(self, agent_id: str, subtask: str | None = None, title: str | None = None) -> dict | None:
+        plan_snap = None
         with self._lock:
             a = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
             if not a or a.get("status") == "running":
@@ -1034,9 +1126,20 @@ class SessionStore:
                 a["subtask"] = subtask
             if title is not None and title.strip():
                 a["role"] = title.strip()[:24]
+            plan = self._state["brain"].get("plan")
+            if plan and plan.get("rows"):
+                for r in plan["rows"]:
+                    if r.get("agent_id") == agent_id:
+                        if subtask is not None:
+                            r["subtask"] = a["subtask"]
+                        if title is not None and title.strip():
+                            r["role"] = a["role"]
+                plan_snap = json.loads(json.dumps(plan))
             self._persist()
             ag_snap = _strip_transient_agent(a)
         self._emit("agent.update", {"agent": ag_snap})
+        if plan_snap:
+            self._emit("plan.updated", {"plan": plan_snap})
         return ag_snap
 
     def approve_verify_command(self, command: str) -> dict:
@@ -1325,14 +1428,17 @@ class SessionStore:
         with self._lock:
             if self._state.get("run_id") != run_id_guard or self._global_cancel.is_set():
                 return
-        res = adapter.plan_prompt(
+            t_defs = dict(self._state.get("timeout_defaults") or failover.resolve_timeouts())
+            paid_ok = list(self._state.get("approved_paid_providers") or [])
+        res = _call_compat(
+            adapter.plan_prompt,
             planner_prompt,
             str(self.cwd),
             comp_mode,
             agents_snap,
             brain_model,
-            context_items=ctx_snap,
-            optimizer_hints=opt_hints,
+            required={"context_items": ctx_snap, "optimizer_hints": opt_hints},
+            optional={"timeout_override": t_defs.get("brain"), "approved_paid": paid_ok},
         )
         kind = res.get("kind")
         with self._lock:
@@ -1408,6 +1514,7 @@ class SessionStore:
             opt_model_pref = str(self._state.get("optimizer_model") or model_config.optimizer_config()["model"])
             self._state["run_id"] = uuid.uuid4().hex[:8]
             run_id_guard = self._state["run_id"]
+            sandbox.cleanup_partial_work(self.cwd)
             self._state["run_started_at"] = time.time()
             self._total_timeout_reason = ""
             self._state["retry_counts"] = {}
@@ -1442,7 +1549,7 @@ class SessionStore:
                         return
                     self._state["brain"]["optimizer"] = opt_skip
                     self._persist()
-                self._emit("optimizer.done", {"optimizer": opt_skip})
+                self._emit("optimizer.done", {"optimizer": opt_skip, "run_id": run_id_guard, "original_prompt": safe_orig})
                 self._run_planner_worker(text, run_id_guard, adapter, comp_mode, agents_snap, brain_model, ctx_snap, opt_hints=None)
                 return
 
@@ -1456,7 +1563,7 @@ class SessionStore:
                         return
                     self._state["brain"]["optimizer"] = opt_res
                     self._persist()
-                self._emit("optimizer.done", {"optimizer": opt_res})
+                self._emit("optimizer.done", {"optimizer": opt_res, "run_id": run_id_guard, "original_prompt": safe_orig})
             else:
                 orig_tok = optimizer.estimate_tokens(safe_orig)
                 with self._lock:
@@ -1469,17 +1576,23 @@ class SessionStore:
                         "engine": f"Optimizer (model {opt_model_eff})",
                         "original_tokens": orig_tok,
                     })
+                    opt_t_lim = int((self._state.get("timeout_defaults") or {}).get("optimizer") or 30)
+                    paid_ok = list(self._state.get("approved_paid_providers") or [])
                     self._persist()
-                self._emit("optimizer.started", {"model": opt_model_eff, "mode": eff_opt_mode, "original_tokens": orig_tok})
+                self._emit("optimizer.started", {"model": opt_model_eff, "mode": eff_opt_mode, "original_tokens": orig_tok, "run_id": run_id_guard, "original_prompt": safe_orig})
                 self._emit_run_state()
 
-                opt_res = optimizer.optimize_prompt(
+                opt_res = _call_compat(
+                    optimizer.optimize_prompt,
                     safe_orig,
                     self.cwd,
-                    context_items=ctx_snap,
-                    mode=eff_opt_mode,
-                    model=opt_model_pref,
-                    cancel_event=self._global_cancel,
+                    required={
+                        "context_items": ctx_snap,
+                        "mode": eff_opt_mode,
+                        "model": opt_model_pref,
+                        "cancel_event": self._global_cancel,
+                    },
+                    optional={"timeout_override": opt_t_lim, "approved_paid": paid_ok},
                 )
                 with self._lock:
                     if self._state.get("run_id") != run_id_guard:
@@ -1506,7 +1619,7 @@ class SessionStore:
                             self._state["brain"]["active_prompt"] = opt_res.get("effective_prompt") or safe_orig
                             self._state["brain"]["review_status"] = "Planning..."
                             self._persist()
-                self._emit("optimizer.done", {"optimizer": opt_res})
+                self._emit("optimizer.done", {"optimizer": opt_res, "run_id": run_id_guard, "original_prompt": safe_orig, "active_prompt": opt_res.get("effective_prompt") or safe_orig})
                 if cancelled_now:
                     self._emit_run_state()
                     return
@@ -1650,7 +1763,7 @@ class SessionStore:
             opt_snap = json.loads(json.dumps(opt))
             self._persist()
 
-        self._emit("optimizer.done", {"optimizer": opt_snap})
+        self._emit("optimizer.done", {"optimizer": opt_snap, "run_id": run_id_guard, "original_prompt": orig, "active_prompt": planner_input or orig})
         self._emit_run_state()
         threading.Thread(
             target=self._run_planner_worker,
@@ -1712,6 +1825,14 @@ class SessionStore:
                         "diff": "",
                         "lines_added": 0,
                         "lines_deleted": 0,
+                        "timeout_limit": 0,
+                        "last_activity_ts": None,
+                        "failure_kind": "",
+                        "partial_work": {"count": 0, "files": [], "deleted": [], "diff_preview": "", "run_id": ""},
+                        "attempt": 0,
+                        "attempt_history": [],
+                        "retry_wait_until": None,
+                        "retry_next_model": "",
                         "verify_exit_code": None,
                         "verify_error": "",
                         "retry_feedback": "",
@@ -1762,7 +1883,14 @@ class SessionStore:
         threading.Thread(target=self._execute_agents, args=(target_ids, False), daemon=True).start()
         return self.get_state()
 
-    def _run_one_agent(self, agent_id: str, extra_feedback: str = "") -> dict:
+    def _run_one_agent(
+        self,
+        agent_id: str,
+        extra_feedback: str = "",
+        timeout_override_sec: int | None = None,
+        model_override: str | None = None,
+        resume_partial: bool = False,
+    ) -> dict:
         with self._lock:
             a = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
             if not a:
@@ -1772,7 +1900,7 @@ class SessionStore:
             cancel_ev = threading.Event()
             self._cancel_events[agent_id] = cancel_ev
             task_id = a.get("task_id") or uuid.uuid4().hex[:8]
-            chosen = a.get("model") or "Auto"
+            chosen = (model_override or "").strip() or (a.get("model") or "Auto")
             idx = max(0, int(a.get("slot") or a.get("index") or 1) - 1)
             sec_tier = model_config.normalize_section_tier(a.get("tier"))
             eff_model = (
@@ -1786,6 +1914,10 @@ class SessionStore:
             target_files = list(a.get("target_files") or []) or None
             verify_cmd = a.get("verify_cmd") or ""
             tier_hint = sec_tier or ("reasoning" if "reason" in str(a.get("role", "")).lower() or "reason" in eff_model.lower() else "fast")
+            t_defs = failover.resolve_timeouts(runner.load_config(), self._state.get("timeout_defaults"))
+            hard_cap = int(timeout_override_sec or a.get("timeout_override") or t_defs.get(tier_hint, t_defs["fast"]))
+            idle_cap = int(t_defs.get("idle_timeout_sec", 120))
+            prev_partial = dict(a.get("partial_work") or {})
             base_commit = self._run_base_commit
             repo_root = self._run_repo_root
             approved_cmds = list(self._state.get("approved_verify_cmds") or [])
@@ -1800,6 +1932,14 @@ class SessionStore:
             spec = f"{spec}\n\nAttached context paths: {', '.join(ctx_paths)}"
 
         sb = sandbox.Sandbox.create(self.cwd, run_id, agent_id, base_commit=base_commit, repo_root=repo_root)
+        if resume_partial and prev_partial.get("count", 0) > 0:
+            applied = sandbox.apply_partial_work(self.cwd, sb.agent_cwd, prev_partial.get("run_id") or run_id, agent_id)
+            if applied.get("applied") or applied.get("deleted"):
+                spec = (
+                    "NOTE: Your previous attempt was interrupted. Saved partial changes from that attempt have "
+                    "already been applied to your workspace; review the applied changes first and finish/verify.\n\n"
+                    + spec
+                )
         with self._lock:
             a = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
             if not a:
@@ -1812,11 +1952,15 @@ class SessionStore:
                 "model_used": eff_model,
                 "status": "running",
                 "started_at": time.time(),
+                "last_activity_ts": time.time(),
+                "timeout_limit": hard_cap,
                 "duration_sec": 0.0,
                 "logs": [],
                 "log_count": 0,
                 "verify_exit_code": None,
                 "verify_error": "",
+                "failure_kind": "",
+                "retry_wait_until": None,
                 "race_workdir": str(sb.agent_cwd) if comp_mode == "race" else "",
                 "branch": sb.branch,
             })
@@ -1826,6 +1970,7 @@ class SessionStore:
 
         def on_chunk(chunk: str) -> None:
             safe_chunk = redact.redact_secrets(chunk)
+            now_wall = time.time()
             with self._lock:
                 agent_ref = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
                 if not agent_ref:
@@ -1833,9 +1978,16 @@ class SessionStore:
                 lines = safe_chunk.splitlines() or [safe_chunk]
                 agent_ref["logs"].extend(lines)
                 agent_ref["log_count"] = int(agent_ref.get("log_count") or 0) + len(lines)
+                agent_ref["last_activity_ts"] = now_wall
                 if len(agent_ref["logs"]) > MAX_UI_LOG_LINES:
                     agent_ref["logs"] = agent_ref["logs"][-MAX_UI_LOG_LINES:]
-            self._emit("agent.log", {"agent_id": agent_id, "chunk": safe_chunk})
+            self._emit("agent.log", {"agent_id": agent_id, "chunk": safe_chunk, "last_activity_ts": now_wall})
+
+        def on_activity(ts: float) -> None:
+            with self._lock:
+                agent_ref = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
+                if agent_ref:
+                    agent_ref["last_activity_ts"] = ts
 
         merged_cancel = threading.Event()
 
@@ -1856,18 +2008,27 @@ class SessionStore:
                 context_block=ctx_block,
                 context_paths=ctx_paths,
             ):
-                receipt = runner.run_worker(
-                    task_spec=spec,
-                    cwd=str(sb.agent_cwd),
-                    tier=tier_hint,
-                    target_files=target_files,
-                    verify_cmd=verify_cmd,
-                    task_id=task_id,
-                    model_override=eff_model,
-                    log_callback=on_chunk,
-                    cancel_event=merged_cancel,
-                    log_root=self.cwd,
-                )
+                with failover.acquire_model_slot(eff_model, cancel_event=merged_cancel):
+                    receipt = _call_compat(
+                        runner.run_worker,
+                        required={
+                            "task_spec": spec,
+                            "cwd": str(sb.agent_cwd),
+                            "tier": tier_hint,
+                            "target_files": target_files,
+                            "verify_cmd": verify_cmd,
+                            "task_id": task_id,
+                            "model_override": eff_model,
+                            "log_callback": on_chunk,
+                            "cancel_event": merged_cancel,
+                            "log_root": self.cwd,
+                        },
+                        optional={
+                            "timeout_sec": hard_cap,
+                            "idle_timeout_sec": idle_cap,
+                            "activity_callback": on_activity,
+                        },
+                    )
         except Exception as exc:
             err_msg = redact.redact_secrets(str(exc) or "Worker crashed")
             receipt = {"status": "error", "duration_sec": 0.0, "model_used": eff_model, "verify_exit_code": -1, "verify_error_tail": err_msg}
@@ -1883,6 +2044,7 @@ class SessionStore:
             return {"status": "stopped"}
 
         cfg = runner.load_config()
+        partial_info = {"count": 0, "files": [], "deleted": [], "diff_preview": "", "run_id": run_id}
         try:
             sb_metrics = sb.finalize(target_files=target_files, max_diff=int(cfg.get("max_diff_chars", 5000)))
             if comp_mode == "race":
@@ -1894,6 +2056,25 @@ class SessionStore:
                     sb_metrics.get("files_changed") or [],
                     sb_metrics.get("deleted_files") or [],
                 )
+            elif receipt.get("status") in ("timeout", "fail", "error") and (
+                sb_metrics.get("files_changed") or sb_metrics.get("deleted_files")
+            ):
+                pm = sandbox.persist_partial_work(
+                    self.cwd,
+                    run_id,
+                    agent_id,
+                    sb.agent_cwd,
+                    sb_metrics.get("files_changed") or [],
+                    sb_metrics.get("deleted_files") or [],
+                    diff_preview=sb_metrics.get("diff_preview") or "",
+                )
+                partial_info = {
+                    "run_id": run_id,
+                    "count": int(pm.get("count", 0)),
+                    "files": list(pm.get("files") or []),
+                    "deleted": list(pm.get("deleted") or []),
+                    "diff_preview": str(pm.get("diff_preview") or ""),
+                }
         finally:
             # Keep git branch for Split integration until comp finishes, but remove worktree directory right away
             with self._lock:
@@ -1907,11 +2088,17 @@ class SessionStore:
         removed_ln = sb_metrics.get("lines_deleted") or 0
         self._agent_snapshots[agent_id] = sb_metrics.get("snapshots") or {}
 
+        r_st = receipt.get("status", "fail")
+        r_err = redact.redact_secrets(receipt.get("verify_error_tail") or "")
+        cls_res = failover.classify_error(r_err, r_st, receipt.get("verify_exit_code")) if r_st != "pass" else {"kind": ""}
+        if receipt.get("idle_timed_out"):
+            cls_res["kind"] = "idle_timeout"
+
         with self._lock:
             a = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
             if a:
                 a.update({
-                    "status": receipt.get("status", "fail"),
+                    "status": r_st,
                     "duration_sec": receipt.get("duration_sec", 0.0),
                     "model_used": receipt.get("model_used") or eff_model,
                     "files_changed": files_changed,
@@ -1923,7 +2110,10 @@ class SessionStore:
                     "branch": sb_metrics.get("branch") or "",
                     "commit": sb_metrics.get("commit") or "",
                     "verify_exit_code": receipt.get("verify_exit_code"),
-                    "verify_error": redact.redact_secrets(receipt.get("verify_error_tail") or ""),
+                    "verify_error": r_err,
+                    "failure_kind": cls_res.get("kind") or "",
+                    "timeout_limit": receipt.get("timeout_limit") or hard_cap,
+                    "partial_work": partial_info if r_st in ("timeout", "fail", "error") else {"count": 0, "files": [], "deleted": [], "diff_preview": "", "run_id": ""},
                 })
                 self._persist()
                 ag_snap = _strip_transient_agent(a)
@@ -1933,12 +2123,25 @@ class SessionStore:
             self._emit("agent.update", {"agent": ag_snap})
         return receipt
 
-    def _execute_agents(self, agent_ids: list[str], single_retry: bool) -> None:
+    def _execute_agents(
+        self,
+        agent_ids: list[str],
+        single_retry: bool,
+        timeout_override_sec: int | None = None,
+        model_override: str | None = None,
+        resume_partial: bool = False,
+    ) -> None:
         if single_retry and agent_ids:
             with self._lock:
                 a = next((x for x in self._state["agents"] if x["id"] == agent_ids[0]), None)
                 fb = str((a or {}).get("retry_feedback") or "")
-            self._run_one_agent(agent_ids[0], fb)
+            self._run_one_agent(
+                agent_ids[0],
+                fb,
+                timeout_override_sec=timeout_override_sec,
+                model_override=model_override,
+                resume_partial=resume_partial,
+            )
         else:
             with self._lock:
                 dag_nodes = []
@@ -2099,13 +2302,23 @@ class SessionStore:
             ctx_snap = json.loads(json.dumps(self._state["brain"].get("context_files") or []))
             agents_snap = json.loads(json.dumps(self._state["agents"]))
             adapter, _ = self._active_adapter(allow_cached=True)
+            t_defs = dict(self._state.get("timeout_defaults") or failover.resolve_timeouts())
+            paid_ok = list(self._state.get("approved_paid_providers") or [])
             self._state["brain"]["stage"] = "Review"
             self._state["brain"]["review_status"] = "Brain reviewing..."
             self._state["brain"]["review_error"] = ""
             self._persist()
         self._emit_run_state()
 
-        review_res = adapter.review(comp_report, prompt, agents_snap, brain_model, cwd=str(self.cwd), context_items=ctx_snap)
+        review_res = _call_compat(
+            adapter.review,
+            comp_report,
+            prompt,
+            agents_snap,
+            brain_model,
+            required={"cwd": str(self.cwd), "context_items": ctx_snap},
+            optional={"timeout_override": t_defs.get("brain"), "approved_paid": paid_ok},
+        )
 
         review_engine = str(review_res.get("engine") or f"Brain (model {brain_model or 'unknown'})")
         auto_retry_target: tuple[str, str] | None = None
@@ -2208,6 +2421,8 @@ class SessionStore:
             prompt = self._state["brain"].get("active_prompt") or ""
             brain_model = self._state["brain"]["model"]
             adapter, _ = self._active_adapter(allow_cached=True)
+            t_defs = dict(self._state.get("timeout_defaults") or failover.resolve_timeouts())
+            paid_ok = list(self._state.get("approved_paid_providers") or [])
             run_id = self._state["run_id"]
             agents_snap = json.loads(json.dumps(self._state["agents"]))
 
@@ -2216,7 +2431,14 @@ class SessionStore:
         elif choice == "keep_b":
             resolved_txt = conflict.get("version_b") or ""
         elif choice == "brain":
-            resolved_txt = adapter.resolve_conflict(conflict, prompt, brain_model, cwd=str(self.cwd))
+            resolved_txt = _call_compat(
+                adapter.resolve_conflict,
+                conflict,
+                prompt,
+                brain_model,
+                required={"cwd": str(self.cwd)},
+                optional={"timeout_override": t_defs.get("brain"), "approved_paid": paid_ok},
+            )
         elif choice == "manual":
             if manual_content is None:
                 raise ValueError("Manual conflict resolution requires content")
@@ -2263,8 +2485,17 @@ class SessionStore:
             self._run_brain_review_sequence()
         return self.get_state()
 
-    def retry_agent(self, agent_id: str, feedback: str = "", tab_id: str | None = None) -> dict:
+    def retry_agent(
+        self,
+        agent_id: str,
+        feedback: str = "",
+        tab_id: str | None = None,
+        resume_partial: bool | None = None,
+        timeout_sec: int | None = None,
+        model_override: str | None = None,
+    ) -> dict:
         self.check_controller_tab(tab_id)
+        t_ovr = failover.validate_timeout_override(timeout_sec) if timeout_sec is not None else None
         with self._lock:
             a = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
             if not a:
@@ -2279,6 +2510,16 @@ class SessionStore:
             if (tab_id or "").strip():
                 self._state["controller_tab_id"] = str(tab_id).strip()
             fb = feedback.strip() or str(a.get("retry_feedback") or "")
+            policy = str(self._state.get("resume_partial") or failover.resume_partial_policy())
+            has_partial = int((a.get("partial_work") or {}).get("count") or 0) > 0
+            if policy == "never":
+                use_partial = False
+            elif resume_partial is not None:
+                use_partial = bool(resume_partial) and has_partial
+            else:
+                use_partial = (policy == "auto") and has_partial
+            if model_override and model_override.strip():
+                a["model"] = model_override.strip()
             a["retry_feedback"] = fb
             a["task_id"] = uuid.uuid4().hex[:8]
             a["status"] = "pending"
@@ -2300,7 +2541,11 @@ class SessionStore:
 
         self._emit("agent.update", {"agent": ag_snap})
         self._emit_run_state()
-        threading.Thread(target=self._execute_agents, args=([agent_id], True), daemon=True).start()
+        threading.Thread(
+            target=self._execute_agents,
+            args=([agent_id], True, t_ovr, model_override, use_partial),
+            daemon=True,
+        ).start()
         return self.get_state()
 
     def stop(self, agent_id: str | None = None) -> dict:

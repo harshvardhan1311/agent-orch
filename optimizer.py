@@ -8,6 +8,7 @@ import re
 import threading
 import time
 
+import failover
 import fs_utils
 import model_config
 import redact
@@ -701,12 +702,14 @@ def optimize_prompt(
     mode: str | None = None,
     model: str | None = None,
     cancel_event: threading.Event | None = None,
+    timeout_override: int | None = None,
+    approved_paid: set[str] | list[str] | None = None,
 ) -> dict:
     """Run the Clarify-stage Prompt Optimizer safely with skip rules, 1-repair limit, and fallback."""
     cfg = model_config.optimizer_config()
-    eff_mode = str(mode or cfg.get("mode") or "auto").strip().lower()
+    eff_mode = str(mode or cfg.get("mode") or "off").strip().lower()
     if eff_mode not in ("off", "auto", "always"):
-        eff_mode = "auto"
+        eff_mode = "off"
 
     orig_safe = redact.redact_secrets(prompt or "")
     eff_model = model_config.resolve_optimizer_model(model or "")
@@ -723,17 +726,29 @@ def optimize_prompt(
     assembled_input, _ = build_optimizer_input(orig_safe, cwd, context_items)
     sys_prompt = load_system_prompt()
     full_prompt = f"{sys_prompt}\n\n{assembled_input}"
-    timeout_sec = int(cfg.get("timeout_sec", 20))
+    timeout_sec = int(timeout_override if (timeout_override is not None and int(timeout_override) > 0) else cfg.get("timeout_sec", 30))
     max_q = int(cfg.get("max_questions", 3))
     cwd_str = str(Path(cwd).resolve())
 
     def _call_once(p_txt: str, repair_err: str = "") -> str:
+        nonlocal eff_model
         if os.environ.get("ORCH_FAKE") == "1":
             time.sleep(float(os.environ.get("ORCH_FAKE_DELAY", "0.02")))
             if cancel_event and cancel_event.is_set():
                 raise RuntimeError("Cancelled by user")
             return _run_fake_optimizer(orig_safe, cwd, eff_model or "fake/optimizer", context_items, repair_err=repair_err)
-        return runner.run_prompt(p_txt, cwd_str, eff_model, timeout=timeout_sec, cancel_event=cancel_event)
+        out, used_m, _ = failover.run_prompt_with_failover(
+            p_txt,
+            cwd=cwd_str,
+            model=eff_model,
+            tier="optimizer",
+            timeout=timeout_sec,
+            cancel_event=cancel_event,
+            call_fn=runner.run_prompt,
+            approved_paid=approved_paid,
+        )
+        eff_model = used_m or eff_model
+        return out
 
     parsed = None
     last_err = ""
