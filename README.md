@@ -24,8 +24,21 @@ python -m venv .venv
 - `attach_url`: Optional OpenCode server URL
 - `timeout_sec`: Per-worker timeout in seconds
 - `max_diff_chars`: Diff capture character budget
-- `tiers`: Default model IDs for `brain`, `fast`, and `reasoning`
+- `tiers`: Default model IDs for `brain`, `fast`, `reasoning`, and `optimizer`
+- `optimizer`: Prompt optimizer settings (`mode: off|auto|always` [default `off`], `model: auto|<id>`, `timeout_sec: 20`, `min_chars: 400`, `fidelity_check: true`, `max_questions: 3`)
 - `model_presets`: Curated model lists shown in the UI and used by `Auto` model routing
+
+## Prompt Optimizer (Clarify Stage)
+
+When enabled (`auto` or `always` in `config.yaml` or Brain Settings), an optional pre-planner optimizer runs in Clarify (`Input -> Optimizer -> Brain Plan -> Agents -> comp -> Brain Review -> Output`) using a fast model (`tiers.optimizer`) and a pure-Python Fidelity Guard:
+
+- **What it does:** Extracts `objective`, `constraints`, `assumptions`, `unresolved`, up to 3 `blocking_questions` (one round max), `validation` (forwarded as `acceptance_criteria` to comp/Brain review), `target_files` (validated in-workspace), and a structured `optimized_prompt` without emitting shell commands.
+- **Modes & Skip Rules:**
+  - `off` (default, per Phase 5c live eval where active runs raised planner tokens `668 -> 1,231` and latency `+6-20s` without net plan quality gain): never calls the optimizer model.
+  - `auto`: skips short clear requests deterministically; runs only when `len > min_chars` (`400`), Context files are attached, fenced code/`Traceback`/`>15` lines appear, or `>=3` bullet/numbered goals are present. Trivial/greeting fast paths always skip first.
+  - `always`: runs on all non-trivial requests (passthrough rule still reverts verbatim if no structure or >=10% size reduction is added).
+  - Any timeout, rate limit, invalid JSON (1 initial + max 1 repair), or dropped path/number/error line (`>20%` missing) falls back to the original prompt transparently.
+- **Privacy (Data Sent When Enabled):** Only when enabled and not skipped, `optimizer.build_optimizer_input` sends your redacted `<user_request>`, budget-capped redacted `<attachment>` snippets from the Context tray (excluding `.env`, `*.pem`, `id_rsa`), and a bounded `<workspace_files>` path list to the configured `tiers.optimizer` model. All detected secrets are masked as `[REDACTED]` before leaving localhost.
 
 ## Modes & Isolation
 
