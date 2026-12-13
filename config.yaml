@@ -22,7 +22,8 @@ tiers:
   reasoning: nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
   optimizer: google/gemini-3.5-flash-lite
 optimizer:
-  mode: auto
+  # Default off per Phase 5c live eval (planner tokens rose 668->1231 on active runs, +6-20s latency)
+  mode: off
   model: auto
   timeout_sec: 20
   min_chars: 400

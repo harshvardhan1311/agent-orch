@@ -41,3 +41,6 @@ py-modules = [
     "session_store",
     "ui_server",
 ]
+
+[tool.pytest.ini_options]
+norecursedirs = ["tests/fixtures", ".git", ".venv", ".orch"]

@@ -150,9 +150,9 @@ def optimizer_config() -> dict:
     """Return optimizer settings from config.yaml merged with safe defaults."""
     cfg = runner.load_config()
     raw = cfg.get("optimizer") if isinstance(cfg.get("optimizer"), dict) else {}
-    mode = str(raw.get("mode") or "auto").strip().lower()
+    mode = str(raw.get("mode") or "off").strip().lower()
     if mode not in ("off", "auto", "always"):
-        mode = "auto"
+        mode = "off"
     return {
         "mode": mode,
         "model": str(raw.get("model") or "auto").strip() or "auto",
