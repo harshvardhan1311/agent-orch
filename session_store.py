@@ -2856,7 +2856,7 @@ class SessionStore:
                 target_ag = next((a for a in self._state["agents"] if a["id"] == target_id), None)
                 target_name = (target_ag or {}).get("name") or first.get("name") or "Agent"
                 reason_txt = retry_reason or first.get("reason") or comp.get("summary") or "Needs attention"
-                self._state["run_state"] = "Error"
+                self._state["run_state"] = "Needs attention" if overall == "NEEDS ATTENTION" else "Error"
                 self._state["controller_tab_id"] = ""
                 self._state["banner_error"] = {
                     "agent_id": target_id,

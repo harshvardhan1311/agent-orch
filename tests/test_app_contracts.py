@@ -92,6 +92,92 @@ class AgentOrchContractTests(unittest.TestCase):
         self._stores.append(st)
         return st
 
+    def test_final_run_state_matches_comp_overall_contract(self) -> None:
+        with mock.patch.dict(os.environ, {"ORCH_FAKE": "1", "ORCH_FAKE_DELAY": "0.02"}):
+            (self.tmp / "shared.py").write_text("VAL = 0\n", encoding="utf-8")
+            store1 = self._new_store()
+            store1.set_brain_config(mode="standalone")
+
+            calls1 = []
+
+            def fake_worker_conflict(task_spec, cwd, tier="fast", target_files=None, verify_cmd="", task_id=None, model_override=None, log_callback=None, cancel_event=None, skip_verify=False, log_root=None):
+                calls1.append(task_id)
+                if log_callback:
+                    log_callback(f"running {task_id}\n")
+                # Agent 1 and Agent 2 both write to shared.py with different content to cause merge conflict
+                val = "1" if "v1" in task_spec else "2"
+                (Path(cwd) / "shared.py").write_text(f"VAL = {val}\n", encoding="utf-8")
+                return {
+                    "task_id": task_id,
+                    "tier": tier,
+                    "model_used": model_override or "google/gemini-3.6-flash",
+                    "status": "pass",
+                    "duration_sec": 0.2,
+                    "files_changed": target_files or ["shared.py"],
+                    "out_of_scope_files": [],
+                    "diff_stat": "",
+                    "diff_preview": f"+VAL = {val}",
+                    "verify_exit_code": 0,
+                    "verify_error_tail": "",
+                    "log_path": "",
+                }
+
+            with mock.patch.object(runner, "run_worker", side_effect=fake_worker_conflict):
+                with store1._lock:
+                    store1._state["brain"]["active_prompt"] = "Build conflicting modules"
+                    store1._state["brain"]["plan"] = {
+                        "approved": False,
+                        "rows": [
+                            {"id": "agent-1", "title": "A1", "role": "Dev", "agent_id": "agent-1", "model": "Auto", "subtask": "Write shared.py v1", "target_files": ["shared.py"], "verify_cmd": "", "depends_on": []},
+                            {"id": "agent-2", "title": "A2", "role": "Dev", "agent_id": "agent-2", "model": "Auto", "subtask": "Write shared.py v2", "target_files": ["shared.py"], "verify_cmd": "", "depends_on": []},
+                        ],
+                    }
+                store1.approve_plan()
+                cur1 = store1.wait_for(lambda s: s["comp_result"] is not None and s["brain"]["stage"] == "Final", timeout=15.0)
+                self.assertEqual(cur1["comp_result"]["overall"], "NEEDS ATTENTION")
+                self.assertEqual(cur1["run_state"], "Needs attention")
+
+                resolved = store1.resolve_conflict("shared.py", "keep_b")
+                self.assertEqual(resolved["comp_result"]["overall"], "PASS")
+                self.assertEqual(resolved["run_state"], "Done")
+
+            # Store 2: FAIL -> Error
+            store2 = self._new_store()
+            store2.set_brain_config(mode="standalone")
+
+            def fake_worker_fail(task_spec, cwd, tier="fast", target_files=None, verify_cmd="", task_id=None, model_override=None, log_callback=None, cancel_event=None, skip_verify=False, log_root=None):
+                if log_callback:
+                    log_callback(f"running {task_id}\n")
+                (Path(cwd) / "app.py").write_text("broken\n", encoding="utf-8")
+                return {
+                    "task_id": task_id,
+                    "tier": tier,
+                    "model_used": model_override or "google/gemini-3.6-flash",
+                    "status": "fail",
+                    "duration_sec": 0.2,
+                    "files_changed": target_files or ["app.py"],
+                    "out_of_scope_files": [],
+                    "diff_stat": "",
+                    "diff_preview": "+broken",
+                    "verify_exit_code": 1,
+                    "verify_error_tail": "AssertionError: failed",
+                    "log_path": "",
+                }
+
+            with mock.patch.object(runner, "run_worker", side_effect=fake_worker_fail):
+                with store2._lock:
+                    store2._state["brain"]["active_prompt"] = "Fail task"
+                    store2._state["brain"]["plan"] = {
+                        "approved": False,
+                        "rows": [
+                            {"id": "agent-1", "title": "Failer", "role": "Dev", "agent_id": "agent-1", "model": "Auto", "subtask": "Fail", "target_files": ["app.py"], "verify_cmd": "", "depends_on": []},
+                        ],
+                    }
+                store2.approve_plan()
+                cur_fail = store2.wait_for(lambda s: s["comp_result"] is not None and s["brain"]["stage"] == "Final", timeout=15.0)
+                self.assertEqual(cur_fail["comp_result"]["overall"], "FAIL")
+                self.assertEqual(cur_fail["run_state"], "Error")
+
     def test_origin_and_secret_safety(self) -> None:
         store = self._new_store()
         app = ui_server.create_app(str(self.tmp), store=store)
@@ -181,7 +267,7 @@ class AgentOrchContractTests(unittest.TestCase):
 
                 # Retrying agent-2 must NOT restart agent-1
                 store.retry_agent("agent-2", "Fix assertion")
-                cur2 = store.wait_for(lambda s: s["run_state"] in ("Done", "Error") and len(calls) >= 3 and s["brain"]["stage"] == "Final", timeout=15.0)
+                cur2 = store.wait_for(lambda s: s["run_state"] in ("Done", "Needs attention", "Error") and len(calls) >= 3 and s["brain"]["stage"] == "Final", timeout=15.0)
                 self.assertEqual(cur2["agents"][0]["task_id"], a1_task_before)
                 self.assertEqual(len(calls), 3)
 
