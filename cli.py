@@ -4,6 +4,10 @@ import shutil
 import sys
 import typer
 
+_APP_ROOT = str(Path(__file__).resolve().parent)
+if _APP_ROOT not in sys.path:
+    sys.path.insert(0, _APP_ROOT)
+
 import model_config
 import runner
 import safety
@@ -115,6 +119,32 @@ def clean(
     do_apply = bool(apply)
     res = sandbox.clean_workspace(cwd=cwd, apply=do_apply, ack_runs=ack)
     typer.echo(json.dumps(res, indent=2))
+
+
+@app.command()
+def doctor(
+    cwd: str = typer.Option(".", "--cwd", help="Workspace directory to diagnose."),
+    port: int = typer.Option(7860, "--port", help="UI port to test for availability."),
+    live: bool = typer.Option(False, "--live", help="Opt-in live probe call per configured chain model (requires y/N confirmation)."),
+) -> None:
+    """Run offline (or confirmed --live) diagnostics and save JSON under docs/audit_logs/doctor/."""
+    import doctor as orch_doctor
+
+    def _confirm_live(models: list[str]) -> bool:
+        typer.echo(
+            f"COST & QUOTA WARNING: --live will send 1 tiny prompt call to {len(models)} chain model(s): {', '.join(models)}"
+        )
+        return typer.confirm("Send live model probe calls now?", default=False)
+
+    report = orch_doctor.run_doctor(
+        cwd=cwd,
+        port=port,
+        live=live,
+        confirm_live_fn=_confirm_live if live else None,
+    )
+    typer.echo(orch_doctor.format_table(report))
+    if report.get("overall") == "FAIL":
+        raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":

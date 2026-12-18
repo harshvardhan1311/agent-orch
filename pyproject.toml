@@ -29,6 +29,7 @@ py-modules = [
     "brain_adapter",
     "cli",
     "comp_engine",
+    "doctor",
     "failover",
     "fs_utils",
     "model_config",
