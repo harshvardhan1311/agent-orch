@@ -550,6 +550,18 @@ class CoreUnitTests(unittest.TestCase):
         self.assertTrue(src_keep.exists())
         self.assertTrue(sess_file.exists())
 
+    def test_g3_resync_event_includes_run_id_and_state_seq(self) -> None:
+        q: asyncio.Queue = asyncio.Queue(maxsize=2)
+        session_store._enqueue_sse(q, {"event": "agent.log", "data": "1"}, run_id="r1", state_seq=12)
+        session_store._enqueue_sse(q, {"event": "agent.log", "data": "2"}, run_id="r1", state_seq=12)
+        session_store._enqueue_sse(q, {"event": "agent.log", "data": "3"}, run_id="r_new", state_seq=42)
+        self.assertEqual(q.qsize(), 1)
+        ev = q.get_nowait()
+        self.assertEqual(ev["event"], "resync")
+        payload = json.loads(ev["data"])
+        self.assertEqual(payload["run_id"], "r_new")
+        self.assertEqual(payload["state_seq"], 42)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

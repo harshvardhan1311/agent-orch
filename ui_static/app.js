@@ -1682,8 +1682,10 @@
     }
     items.forEach((item) => {
       const chip = C.make('span', 'ctx-chip');
-      const txt = C.make('span', 'ctx-chip-txt mono', `${item.name || item.path} (~${item.approx_tokens || 0}t)`);
+      const disp = C.shortPath(item.name || item.path, 20);
+      const txt = C.make('span', 'ctx-chip-txt mono', `${disp} (~${item.approx_tokens || 0}t)`);
       txt.title = `${item.path} (${formatBytes(item.size)})`;
+      chip.title = txt.title;
       const del = C.make('button', 'chip-del', '×');
       del.type = 'button';
       del.setAttribute('aria-label', `Remove context ${item.path}`);
@@ -1971,8 +1973,9 @@
     } else {
       scopeFiles.slice(0, 2).forEach((f) => {
         const chip = C.make('span', 'scope-chip');
-        const txt = C.make('span', 'scope-chip-txt mono', f);
+        const txt = C.make('span', 'scope-chip-txt mono', C.shortPath(f, 20));
         txt.title = f;
+        chip.title = f;
         const del = C.make('button', 'chip-del', '×');
         del.type = 'button';
         del.disabled = isRunning;
@@ -2125,7 +2128,8 @@
       const oosSet = new Set(agent.out_of_scope_files || []);
       const chFiles = agent.files_changed || [];
       chFiles.slice(0, 2).forEach((f) => {
-        const p = C.make('span', 'pill' + (oosSet.has(f) ? ' is-oos' : ''), oosSet.has(f) ? `${f} (oos)` : f);
+        const dispF = C.shortPath(f, 20);
+        const p = C.make('span', 'pill' + (oosSet.has(f) ? ' is-oos' : ''), oosSet.has(f) ? `${dispF} (oos)` : dispF);
         p.title = f;
         filesRow.appendChild(p);
       });
@@ -2728,7 +2732,17 @@
       renderOutput();
     });
 
-    es.addEventListener('resync', () => {
+    es.addEventListener('resync', (ev) => {
+      let d = {};
+      try {
+        d = JSON.parse(ev.data || '{}');
+      } catch (_) {}
+      const sameRun = !d.run_id || (app.state && app.state.run_id === d.run_id);
+      const srvSeq = Number(d.state_seq || 0);
+      const curSeq = Number(app.state?.state_seq || 0);
+      if (sameRun && srvSeq > 0 && curSeq >= srvSeq) {
+        return;
+      }
       loadState(false).catch(() => {});
     });
 

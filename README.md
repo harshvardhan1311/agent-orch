@@ -4,9 +4,11 @@ Local Master-Worker Agent Orchestrator with an MCP server, Typer CLI, and single
 
 ## Install
 
+Tested Python: **3.12.10** on Windows 11 (`requires-python = ">=3.10"`).
+
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e .[dev]
+.\.venv\Scripts\python.exe -m pip install -c constraints.txt -e .[dev]
 ```
 
 ## Run

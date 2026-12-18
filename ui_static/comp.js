@@ -85,13 +85,27 @@ window.OrchComp = (() => {
     return chip;
   }
 
-  function shortModelName(fullName) {
+  function shortModelName(fullName, maxLen = 22) {
     const raw = String(fullName || '').trim();
     if (!raw || raw.toLowerCase() === 'auto') return 'Auto';
     const segs = raw.split('/').filter(Boolean);
     const tail = segs[segs.length - 1] || raw;
-    if (tail.length <= 24) return tail;
-    return `${tail.slice(0, 15)}..${tail.slice(-7)}`;
+    if (tail.length <= maxLen) return tail;
+    const headLen = Math.max(8, maxLen - 10);
+    return `${tail.slice(0, headLen)}..${tail.slice(-7)}`;
+  }
+
+  function shortPath(rawPath, maxLen = 24) {
+    const raw = String(rawPath || '').replace(/\\/g, '/').trim();
+    if (!raw || raw.length <= maxLen) return raw;
+    const parts = raw.split('/').filter(Boolean);
+    const last = parts[parts.length - 1] || '';
+    if (parts.length >= 2 && (parts[0].length + last.length + 5) <= maxLen) {
+      return `${parts[0]}/.../${last}`;
+    }
+    const keepTail = Math.min(Math.max(8, last.length), maxLen - 10);
+    const keepHead = Math.max(6, maxLen - keepTail - 3);
+    return `${raw.slice(0, keepHead)}...${raw.slice(-keepTail)}`;
   }
 
   function statusKind(raw) {
@@ -546,5 +560,5 @@ window.OrchComp = (() => {
     return wrap;
   }
 
-  return { make, clearEl, statusIcon, trashIcon, makeStatusChip, statusKind, shortModelName, renderDiff, renderVerdict, renderMarkdown };
+  return { make, clearEl, statusIcon, trashIcon, makeStatusChip, statusKind, shortModelName, shortPath, renderDiff, renderVerdict, renderMarkdown };
 })();

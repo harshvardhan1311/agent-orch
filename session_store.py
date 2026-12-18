@@ -59,7 +59,7 @@ def _call_compat(fn, *args, required: dict | None = None, optional: dict | None 
         raise
 
 
-def _enqueue_sse(q: asyncio.Queue, item: dict) -> None:
+def _enqueue_sse(q: asyncio.Queue, item: dict, run_id: str = "", state_seq: int = 0) -> None:
     """Enqueue an SSE item non-blocking; on overflow drain stale items and queue resync."""
     try:
         q.put_nowait(item)
@@ -70,7 +70,7 @@ def _enqueue_sse(q: asyncio.Queue, item: dict) -> None:
             except asyncio.QueueEmpty:
                 break
         try:
-            q.put_nowait({"event": "resync", "data": "{}"})
+            q.put_nowait({"event": "resync", "data": json.dumps({"run_id": run_id, "state_seq": state_seq})})
         except asyncio.QueueFull:
             pass
 
@@ -436,12 +436,11 @@ class SessionStore:
         with self._lock:
             if isinstance(safe_payload, dict) and "state_seq" not in safe_payload:
                 safe_payload = dict(safe_payload, state_seq=int(self._state.get("state_seq") or 0))
-            raw = json.dumps(safe_payload)
-            dead = []
-            cb_inc = 0
+            raw, r_id, s_seq = json.dumps(safe_payload), str(self._state.get("run_id") or ""), int(self._state.get("state_seq") or 0)
+            dead, cb_inc = [], 0
             for loop, q in list(self._listeners):
                 try:
-                    loop.call_soon_threadsafe(_enqueue_sse, q, {"event": event, "data": raw})
+                    loop.call_soon_threadsafe(_enqueue_sse, q, {"event": event, "data": raw}, r_id, s_seq)
                 except Exception as exc:
                     dead.append((loop, q))
                     if "closed" not in str(exc).lower() and not getattr(loop, "is_closed", lambda: False)():

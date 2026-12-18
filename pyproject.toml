@@ -7,6 +7,10 @@ name = "agent-orch"
 version = "0.1.0"
 description = "Local Master-Worker Agent Orchestrator via OpenCode CLI and MCP"
 requires-python = ">=3.10"
+# Verified runtime: Python 3.12.10 on Windows 11
+classifiers = [
+    "Programming Language :: Python :: 3.12",
+]
 dependencies = [
     "mcp",
     "typer",
