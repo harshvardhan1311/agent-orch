@@ -26,6 +26,7 @@ orch = "cli:app"
 
 [tool.setuptools]
 py-modules = [
+    "apply_service",
     "brain_adapter",
     "cli",
     "comp_engine",

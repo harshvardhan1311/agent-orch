@@ -11,10 +11,15 @@ import subprocess
 
 MAX_RACE_PATCH_BYTES = 2 * 1024 * 1024  # 2 MB cap per Race candidate output package
 
+import apply_service
 import redact
 import runner
 import safety
 import sandbox
+
+_preserve_line_endings = apply_service.preserve_line_endings
+detect_apply_conflicts = apply_service.detect_apply_conflicts
+apply_files = apply_service.apply_files
 
 
 def _redact(text: str) -> str:
@@ -118,134 +123,6 @@ def _merge_3way_text(base_txt: str, a_txt: str, b_txt: str, label_a: str, label_
     for i1, i2, repl in sorted(all_ops, key=lambda x: (x[0], x[1]), reverse=True):
         combined[i1:i2] = repl
     return True, "".join(combined)
-
-
-def _preserve_line_endings(content: str, ref_bytes: bytes | None) -> bytes:
-    """Encode content preserving CRLF if ref_bytes used CRLF exclusively, otherwise LF."""
-    raw = content.encode("utf-8")
-    if ref_bytes is None:
-        return raw
-    has_crlf = b"\r\n" in ref_bytes
-    without_crlf = ref_bytes.replace(b"\r\n", b"")
-    has_lf_only = b"\n" in without_crlf
-    if has_crlf and not has_lf_only:
-        return raw.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
-    return raw.replace(b"\r\n", b"\n")
-
-
-def detect_apply_conflicts(
-    cwd: Path,
-    staged: list[dict],
-    *,
-    base_commit: str = "",
-    repo_root: Path | None = None,
-    base_manifest: dict[str, bytes] | None = None,
-    base_hashes: dict[str, str | None] | None = None,
-) -> list[dict]:
-    """Identify staged targets whose working-tree contents changed since the run baseline snapshot."""
-    root = cwd.resolve()
-    has_baseline = bool((repo_root and base_commit) or (base_manifest is not None and len(base_manifest) > 0) or (base_hashes is not None and len(base_hashes) > 0))
-    conflicts: list[dict] = []
-    for item in staged:
-        rel = Path(str(item.get("path") or "")).as_posix().lstrip("/")
-        if not rel or rel.startswith(".."):
-            continue
-        dest = (root / rel).resolve()
-        if not dest.is_relative_to(root):
-            continue
-        disk_exists = dest.is_file()
-        disk_bytes = dest.read_bytes() if disk_exists else b""
-        disk_hash = hashlib.sha256(disk_bytes).hexdigest() if disk_exists else None
-
-        if base_hashes:
-            b_hash = base_hashes.get(rel)
-            changed = disk_hash != b_hash
-        elif repo_root and base_commit:
-            rel_sub = root.relative_to(repo_root) if root != repo_root and root.is_relative_to(repo_root) else Path()
-            git_rel = (rel_sub / rel).as_posix() if str(rel_sub) != "." else rel
-            b_exists, b_bytes = sandbox.git_blob_bytes(repo_root, base_commit, git_rel)
-            if os.name == "nt":
-                changed = (disk_exists != b_exists) or (disk_bytes.replace(b"\r\n", b"\n") != b_bytes.replace(b"\r\n", b"\n"))
-            else:
-                changed = (disk_exists != b_exists) or (disk_bytes != b_bytes)
-        elif base_manifest is not None:
-            b_exists = rel in base_manifest
-            b_bytes = base_manifest.get(rel, b"")
-            changed = (disk_exists != b_exists) or (disk_bytes != b_bytes)
-        else:
-            # No run snapshot recorded; only flag if destination already exists on disk
-            changed = disk_exists and not has_baseline
-
-        if changed:
-            conflicts.append({
-                "path": rel,
-                "disk_exists": disk_exists,
-                "reason": "Modified in working tree since run snapshot" if disk_exists else "Deleted in working tree since run snapshot",
-            })
-    return conflicts
-
-
-def apply_files(
-    cwd: Path,
-    staged: list[dict],
-    *,
-    backup_dir: Path | None = None,
-    overwrite_files: set[str] | list[str] | None = None,
-    base_commit: str = "",
-    repo_root: Path | None = None,
-    base_manifest: dict[str, bytes] | None = None,
-    base_hashes: dict[str, str | None] | None = None,
-) -> list[str]:
-    """Write confirmed staged file contents into cwd, backing up originals and preserving line endings."""
-    root = cwd.resolve()
-    applied: list[str] = []
-    allowed_overwrites = {Path(str(x)).as_posix().lstrip("/") for x in (overwrite_files or [])}
-    for item in staged:
-        rel = Path(str(item.get("path") or "")).as_posix().lstrip("/")
-        if not rel or rel.startswith(".."):
-            continue
-        dest = (root / rel).resolve()
-        if not dest.is_relative_to(root):
-            continue
-
-        existing_bytes: bytes | None = None
-        if dest.is_file():
-            existing_bytes = dest.read_bytes()
-            if backup_dir is not None:
-                bak = (backup_dir / rel).resolve()
-                if bak.is_relative_to(backup_dir.resolve()):
-                    bak.parent.mkdir(parents=True, exist_ok=True)
-                    bak.write_bytes(existing_bytes)
-
-        if item.get("deleted"):
-            if dest.is_file():
-                dest.unlink()
-            applied.append(rel)
-            continue
-
-        ref_bytes = existing_bytes
-        if ref_bytes is None and repo_root and base_commit:
-            rel_sub = root.relative_to(repo_root) if root != repo_root and root.is_relative_to(repo_root) else Path()
-            git_rel = (rel_sub / rel).as_posix() if str(rel_sub) != "." else rel
-            ok_b, b_data = sandbox.git_blob_bytes(repo_root, base_commit, git_rel)
-            if ok_b:
-                ref_bytes = b_data
-        elif ref_bytes is None and base_manifest and rel in base_manifest:
-            ref_bytes = base_manifest[rel]
-
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        src_path_raw = item.get("src_path")
-        if src_path_raw and Path(str(src_path_raw)).is_file():
-            raw_b = Path(str(src_path_raw)).read_bytes()
-            try:
-                out_bytes = _preserve_line_endings(raw_b.decode("utf-8"), ref_bytes)
-            except UnicodeDecodeError:
-                out_bytes = raw_b
-        else:
-            out_bytes = _preserve_line_endings(str(item.get("content") or ""), ref_bytes)
-        dest.write_bytes(out_bytes)
-        applied.append(rel)
-    return applied
 
 
 def _canonical_failure_kind(agent: dict) -> str:

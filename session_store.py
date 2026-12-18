@@ -14,6 +14,7 @@ import time
 from typing import Any
 import uuid
 
+import apply_service
 import brain_adapter
 import comp_engine
 import failover
@@ -74,13 +75,7 @@ def _enqueue_sse(q: asyncio.Queue, item: dict) -> None:
             pass
 
 
-class ApplyBlockedError(ValueError):
-    """Structured error raised when apply_output requires verification override or per-file overwrite."""
-
-    def __init__(self, code: str, message: str, detail: dict | None = None) -> None:
-        super().__init__(message)
-        self.code = code
-        self.detail = detail or {}
+ApplyBlockedError = apply_service.ApplyBlockedError
 
 
 def _now_iso() -> str:
@@ -3263,50 +3258,30 @@ class SessionStore:
         return self.get_state()
 
     def _resolve_staged_locked(self) -> list[dict]:
-        comp = self._state.get("comp_result") or {}
-        if comp.get("staged_error"):
-            raise ValueError(str(comp["staged_error"]))
-        staged = comp.get("staged_files") or []
-        if self._state["comp_mode"] == "race":
-            winner_id = comp.get("winner_id")
-            if winner_id:
-                persisted, p_err = comp_engine.load_race_staged(self.cwd, self._state.get("run_id") or "", winner_id)
-                if p_err:
-                    raise ValueError(p_err)
-                if persisted:
-                    return persisted
-            cand = next((c for c in comp.get("candidates") or [] if c["agent_id"] == winner_id), None)
-            if not cand:
-                raise ValueError("No winning Race candidate selected")
-            if not staged and cand.get("race_workdir") and Path(cand["race_workdir"]).is_dir():
-                staged = comp_engine.collect_staged_files(Path(cand["race_workdir"]), cand.get("files") or [])
-        return staged
+        return apply_service.resolve_staged(
+            self.cwd,
+            self._state,
+            comp_engine.load_race_staged,
+            comp_engine.collect_staged_files,
+        )
 
     def get_apply_preview(self) -> dict:
         with self._lock:
             comp = self._state.get("comp_result") or {}
             staged = self._resolve_staged_locked() if comp else []
-            overall = comp.get("overall") or "Idle"
-            verify_failed = bool(comp) and (overall != "PASS" or (comp.get("mode") == "split" and comp.get("integrated_verify_passed") is False))
             base_c = self._run_base_commit or self._state.get("run_base_commit") or ""
             repo_r = self._run_repo_root or (sandbox.git_repo_root(self.cwd) if base_c else None)
             b_manifest = snapshot(self._run_base_manifest) if (not base_c and self._run_base_manifest) else None
             b_hashes = self._state.get("run_base_hashes") or None
-            dirty = comp_engine.detect_apply_conflicts(
+            return apply_service.build_apply_preview(
                 self.cwd,
+                self._state,
                 staged,
                 base_commit=base_c,
                 repo_root=repo_r,
                 base_manifest=b_manifest,
                 base_hashes=b_hashes,
-            ) if staged else []
-            return {
-                "overall": overall,
-                "verify_failed": verify_failed,
-                "modified_files": dirty,
-                "apply_files": [s.get("path") for s in staged if s.get("path")],
-                "run_id": self._state.get("run_id") or "",
-            }
+            )
 
     def apply_output(
         self,
@@ -3317,65 +3292,23 @@ class SessionStore:
         if not confirmed:
             raise ValueError("Confirmation required before applying changes to workspace")
         with self._lock:
-            comp = self._state.get("comp_result") or {}
-            unresolved = [c for c in (comp.get("conflicts") or []) if c.get("resolution") is None]
-            if unresolved:
-                raise ValueError("Resolve all merge conflicts before applying changes")
             staged = self._resolve_staged_locked()
-            if not staged:
-                raise ValueError("No verified integrated changes available to apply")
-
-            overall = comp.get("overall") or "FAIL"
-            verify_failed = (overall != "PASS") or (comp.get("mode") == "split" and comp.get("integrated_verify_passed") is False)
             base_c = self._run_base_commit or self._state.get("run_base_commit") or ""
             repo_r = self._run_repo_root or (sandbox.git_repo_root(self.cwd) if base_c else None)
             b_manifest = snapshot(self._run_base_manifest) if (not base_c and self._run_base_manifest) else None
             b_hashes = self._state.get("run_base_hashes") or None
-            dirty = comp_engine.detect_apply_conflicts(
+            applied, bak_rel = apply_service.apply_output(
                 self.cwd,
+                self._state,
                 staged,
+                confirmed=confirmed,
+                force_failed=force_failed,
+                overwrite_files=overwrite_files,
                 base_commit=base_c,
                 repo_root=repo_r,
                 base_manifest=b_manifest,
                 base_hashes=b_hashes,
             )
-
-            if verify_failed and not force_failed:
-                raise ApplyBlockedError(
-                    "verify_failed",
-                    f"Cannot apply while status is {overall}; tick 'Apply anyway (verification failed)' to override.",
-                    {"verify_failed": True, "overall": overall, "modified_files": dirty},
-                )
-
-            overwrite_set = {Path(str(p)).as_posix().lstrip("/") for p in (overwrite_files or [])}
-            unacked = [d for d in dirty if d["path"] not in overwrite_set]
-            if unacked:
-                names = ", ".join(d["path"] for d in unacked[:4])
-                raise ApplyBlockedError(
-                    "dirty_targets",
-                    f"Working tree file(s) changed since snapshot ({names}); confirm per-file Overwrite.",
-                    {"verify_failed": verify_failed, "overall": overall, "modified_files": unacked},
-                )
-
-            run_id = self._state.get("run_id") or uuid.uuid4().hex[:8]
-            bak_dir = self.cwd / ".orch" / "backup" / run_id
-            applied = comp_engine.apply_files(
-                self.cwd,
-                staged,
-                backup_dir=bak_dir,
-                overwrite_files=overwrite_set,
-                base_commit=base_c,
-                repo_root=repo_r,
-                base_manifest=b_manifest,
-                base_hashes=b_hashes,
-            )
-            bak_rel = f".orch/backup/{run_id}" if bak_dir.is_dir() else ""
-            applied_runs = list(self._state.get("applied_runs") or [])
-            if run_id and run_id not in applied_runs:
-                applied_runs.append(run_id)
-            self._state["applied_runs"] = applied_runs[-50:]
-            self._state["output"]["applied"] = True
-            self._state["output"]["backup_dir"] = bak_rel
             self._persist()
             out_snap = json.loads(json.dumps(self._state["output"]))
             run_state_snap = self._state["run_state"]
