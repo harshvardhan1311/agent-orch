@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -20,6 +22,7 @@ import sandbox
 import session_store
 
 
+@pytest.mark.unit
 class Phase2BrainTests(unittest.TestCase):
     def setUp(self) -> None:
         self._temp_before = {p.name for p in Path(tempfile.gettempdir()).glob("orch_*")}
@@ -36,18 +39,21 @@ class Phase2BrainTests(unittest.TestCase):
     def test_handoff_only_link_and_message(self) -> None:
         with mock.patch.dict(os.environ, {"ORCH_FAKE": "1", "ORCH_FAKE_LINK": "ok"}):
             store = session_store.SessionStore(str(self.tmp))
-            st = store.get_state(refresh_link=True)
-            link = st["brain"]["link"]
-            self.assertTrue(link["available"])
-            self.assertEqual(link["mode"], "handoff_only")
-            self.assertTrue(link["handoff_only"])
+            try:
+                st = store.get_state(refresh_link=True)
+                link = st["brain"]["link"]
+                self.assertTrue(link["available"])
+                self.assertEqual(link["mode"], "handoff_only")
+                self.assertTrue(link["handoff_only"])
 
-            ho = store.handoff_to_antigravity()
-            self.assertTrue(ho["ok"])
-            self.assertIn("the reply appears in the IDE, not here", ho["message"])
-            msgs = store.get_state()["brain"]["messages"]
-            self.assertEqual(msgs[-1]["engine"], "Antigravity")
-            self.assertIn("Sent to Antigravity; the reply appears in the IDE, not here", msgs[-1]["text"])
+                ho = store.handoff_to_antigravity()
+                self.assertTrue(ho["ok"])
+                self.assertIn("the reply appears in the IDE, not here", ho["message"])
+                msgs = store.get_state()["brain"]["messages"]
+                self.assertEqual(msgs[-1]["engine"], "Antigravity")
+                self.assertIn("Sent to Antigravity; the reply appears in the IDE, not here", msgs[-1]["text"])
+            finally:
+                store.close()
 
     def test_non_fake_review_calls_model_and_never_uses_deterministic_fallback(self) -> None:
         adapter = brain_adapter.AntigravityBrainAdapter(brain_adapter.StandaloneBrainAdapter())
@@ -80,48 +86,54 @@ class Phase2BrainTests(unittest.TestCase):
 
     def test_strict_retry_agent_ignores_unknown_and_labels_engine(self) -> None:
         store = session_store.SessionStore(str(self.tmp))
-        with store._lock:
-            store._state["auto_retry"] = True
-            store._state["brain"]["active_prompt"] = "Fix module"
-            store._state["comp_result"] = {"mode": "split", "overall": "FAIL", "summary": "Agent failed", "failing_agents": [{"agent_id": "agent-1", "name": "Agent 1", "reason": "fail"}]}
-            store._state["comp_report"] = {"mode": "split", "overall": "FAIL", "summary": "Agent failed", "candidates": []}
+        try:
+            with store._lock:
+                store._state["auto_retry"] = True
+                store._state["brain"]["active_prompt"] = "Fix module"
+                store._state["comp_result"] = {"mode": "split", "overall": "FAIL", "summary": "Agent failed", "failing_agents": [{"agent_id": "agent-1", "name": "Agent 1", "reason": "fail"}]}
+                store._state["comp_report"] = {"mode": "split", "overall": "FAIL", "summary": "Agent failed", "candidates": []}
 
-        with mock.patch.dict(os.environ, {"ORCH_FAKE": "0"}, clear=False):
-            with mock.patch.object(runner, "run_prompt", return_value="Unknown agent requested.\nRETRY_AGENT: unknown-99 | phantom failure"):
-                with mock.patch.object(store, "retry_agent") as retry_mock:
-                    store._run_brain_review_sequence()
-        self.assertEqual(retry_mock.call_count, 0)
-        msgs = store.get_state()["brain"]["messages"]
-        self.assertTrue(any("Ignored unknown RETRY_AGENT 'unknown-99'" in m["text"] for m in msgs))
-        self.assertTrue(all(m.get("engine") for m in msgs if m["sender"] in ("brain", "system")))
+            with mock.patch.dict(os.environ, {"ORCH_FAKE": "0"}, clear=False):
+                with mock.patch.object(runner, "run_prompt", return_value="Unknown agent requested.\nRETRY_AGENT: unknown-99 | phantom failure"):
+                    with mock.patch.object(store, "retry_agent") as retry_mock:
+                        store._run_brain_review_sequence()
+            self.assertEqual(retry_mock.call_count, 0)
+            msgs = store.get_state()["brain"]["messages"]
+            self.assertTrue(any("Ignored unknown RETRY_AGENT 'unknown-99'" in m["text"] for m in msgs))
+            self.assertTrue(all(m.get("engine") for m in msgs if m["sender"] in ("brain", "system")))
+        finally:
+            store.close()
 
     def test_race_use_this_one_included_in_brain_report(self) -> None:
         with mock.patch.dict(os.environ, {"ORCH_FAKE": "1", "ORCH_FAKE_REVIEW_DELAY": "0.01"}):
             store = session_store.SessionStore(str(self.tmp))
-            with store._lock:
-                store._state["comp_mode"] = "race"
-                store._state["brain"]["active_prompt"] = "Write helper"
-                for idx, aid in enumerate(("agent-1", "agent-2")):
-                    ag = next(a for a in store._state["agents"] if a["id"] == aid)
-                    ag.update(assigned=True, status="pass", model_used=f"m/{idx+1}", duration_sec=float(idx + 1), verify_exit_code=0, files_changed=["app.py"], diff=f"+V={idx+1}")
-                    store._agent_snapshots[aid] = {"app.py": f"V={idx+1}\n"}
-                comp0 = comp_engine.compare_race(str(self.tmp), [dict(a, snapshots=store._agent_snapshots.get(a["id"], {})) for a in store._state["agents"]])
-                store._state["comp_result"] = comp0
+            try:
+                with store._lock:
+                    store._state["comp_mode"] = "race"
+                    store._state["brain"]["active_prompt"] = "Write helper"
+                    for idx, aid in enumerate(("agent-1", "agent-2")):
+                        ag = next(a for a in store._state["agents"] if a["id"] == aid)
+                        ag.update(assigned=True, status="pass", model_used=f"m/{idx+1}", duration_sec=float(idx + 1), verify_exit_code=0, files_changed=["app.py"], diff=f"+V={idx+1}")
+                        store._agent_snapshots[aid] = {"app.py": f"V={idx+1}\n"}
+                    comp0 = comp_engine.compare_race(str(self.tmp), [dict(a, snapshots=store._agent_snapshots.get(a["id"], {})) for a in store._state["agents"]])
+                    store._state["comp_result"] = comp0
 
-            seen_reports: list[dict] = []
-            orig_review = store._standalone.review
-            def spy_review(comp_report, prompt, agents, model, cwd=".", context_items=None):
-                seen_reports.append(comp_report)
-                return orig_review(comp_report, prompt, agents, model, cwd=cwd, context_items=context_items)
+                seen_reports: list[dict] = []
+                orig_review = store._standalone.review
+                def spy_review(comp_report, prompt, agents, model, cwd=".", context_items=None):
+                    seen_reports.append(comp_report)
+                    return orig_review(comp_report, prompt, agents, model, cwd=cwd, context_items=context_items)
 
-            with mock.patch.object(store._standalone, "review", side_effect=spy_review):
-                st = store.set_comp_mode("race", select_winner="agent-2")
-            self.assertTrue(seen_reports)
-            rep = seen_reports[0]
-            self.assertTrue(rep["selected_by_user"])
-            self.assertEqual(rep["winner_id"], "agent-2")
-            self.assertEqual(rep["selected_candidate"]["agent_id"], "agent-2")
-            self.assertIn("User selected via 'Use this one'", st["brain"]["messages"][-1]["text"])
+                with mock.patch.object(store._standalone, "review", side_effect=spy_review):
+                    st = store.set_comp_mode("race", select_winner="agent-2")
+                self.assertTrue(seen_reports)
+                rep = seen_reports[0]
+                self.assertTrue(rep["selected_by_user"])
+                self.assertEqual(rep["winner_id"], "agent-2")
+                self.assertEqual(rep["selected_candidate"]["agent_id"], "agent-2")
+                self.assertIn("User selected via 'Use this one'", st["brain"]["messages"][-1]["text"])
+            finally:
+                store.close()
 
 
 if __name__ == "__main__":

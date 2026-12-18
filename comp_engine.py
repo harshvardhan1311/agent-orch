@@ -680,6 +680,8 @@ def persist_race_outputs(
     max_total_bytes: int = MAX_RACE_PATCH_BYTES,
 ) -> dict:
     """Persist Race candidate outputs into .orch/outputs/<run_id>/<agent_id>/ before worktree cleanup."""
+    if not Path(ws).is_dir():
+        return {"error": "workspace missing", "staged": []}
     out_root = Path(ws).resolve() / ".orch" / "outputs" / run_id / agent_id
     files_dir = out_root / "files"
     if out_root.exists():

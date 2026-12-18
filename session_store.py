@@ -5,6 +5,7 @@ import atexit
 import hashlib
 import inspect
 import json
+import logging
 from pathlib import Path
 import tempfile
 import threading
@@ -26,6 +27,7 @@ import sandbox
 MAX_UI_LOG_LINES = 2000
 APP_ROOT = Path(__file__).resolve().parent
 _ATEXIT_REGISTERED = False
+_LOG = logging.getLogger("agent_orch.session_store")
 
 
 def _call_compat(fn, *args, required: dict | None = None, optional: dict | None = None):
@@ -188,6 +190,7 @@ class SessionStore:
         self._run_base_manifest: dict[str, bytes] = {}
         self._owns_lock = False
         self._closed = False
+        self._threads: set[threading.Thread] = set()
         if not _ATEXIT_REGISTERED:
             atexit.register(safety.release_all_held_locks)
             _ATEXIT_REGISTERED = True
@@ -198,13 +201,55 @@ class SessionStore:
             sandbox.cleanup_orphaned_worktrees(self.cwd, require_lock=True)
         self._state = self._load_or_init()
 
-    def close(self) -> None:
-        self._closed = True
+    def _start_thread(
+        self,
+        target,
+        args: tuple = (),
+        kwargs: dict | None = None,
+        *,
+        name: str | None = None,
+    ) -> threading.Thread:
+        holder: dict[str, threading.Thread] = {}
+
+        def _runner() -> None:
+            try:
+                target(*args, **(kwargs or {}))
+            finally:
+                with self._lock:
+                    t = holder.get("t")
+                    if t is not None:
+                        self._threads.discard(t)
+
+        t = threading.Thread(target=_runner, name=name, daemon=True)
+        holder["t"] = t
+        with self._lock:
+            if self._closed:
+                return t
+            self._threads.add(t)
+        t.start()
+        return t
+
+    def close(self, timeout: float = 5.0) -> None:
         with self._state_cv:
+            self._closed = True
             self._global_cancel.set()
             for ev in self._cancel_events.values():
                 ev.set()
             self._state_cv.notify_all()
+            pending = [t for t in self._threads if t is not threading.current_thread()]
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        cur = threading.current_thread()
+        while pending:
+            for t in pending:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                if t.is_alive():
+                    t.join(timeout=min(0.25, rem))
+            if time.monotonic() >= deadline:
+                break
+            with self._lock:
+                pending = [t for t in self._threads if t.is_alive() and t is not cur]
         if self._owns_lock:
             safety.release_server_lock(self.cwd)
             self._owns_lock = False
@@ -1635,11 +1680,11 @@ class SessionStore:
             self._persist()
         self._emit_run_state()
         resp = self.get_state()
-        threading.Thread(
+        self._start_thread(
             target=self._run_planner_worker,
             args=(prompt, run_id_guard, adapter, comp_mode, agents_snap, brain_model, ctx_snap, opt_hints),
-            daemon=True,
-        ).start()
+            name="planner-retry",
+        )
         return resp
 
     def submit_task(
@@ -1787,7 +1832,7 @@ class SessionStore:
             self._run_planner_worker(planner_input, run_id_guard, adapter, comp_mode, agents_snap, brain_model, ctx_snap, opt_hints=opt_res.get("hints"))
 
         resp = self.get_state()
-        threading.Thread(target=_clarify_and_plan, daemon=True).start()
+        self._start_thread(target=_clarify_and_plan, name="clarify-and-plan")
         return resp
 
     def answer_optimizer_questions(
@@ -1851,11 +1896,11 @@ class SessionStore:
         self._emit("optimizer.done", {"optimizer": opt_snap})
         self._emit_run_state()
         resp = self.get_state()
-        threading.Thread(
+        self._start_thread(
             target=self._run_planner_worker,
             args=(planner_input, run_id_guard, adapter, comp_mode, agents_snap, brain_model, ctx_snap, opt_hints),
-            daemon=True,
-        ).start()
+            name="planner-worker",
+        )
         return resp
 
     def replan_from_optimizer(
@@ -1922,11 +1967,11 @@ class SessionStore:
         self._emit("optimizer.done", {"optimizer": opt_snap, "run_id": run_id_guard, "original_prompt": orig, "active_prompt": planner_input or orig})
         self._emit_run_state()
         resp = self.get_state()
-        threading.Thread(
+        self._start_thread(
             target=self._run_planner_worker,
             args=(planner_input, run_id_guard, adapter, comp_mode, agents_snap, brain_model, ctx_snap, opt_hints),
-            daemon=True,
-        ).start()
+            name="planner-worker",
+        )
         return resp
 
     def approve_plan(
@@ -2083,7 +2128,7 @@ class SessionStore:
         self._emit_run_state()
 
         resp = self.get_state()
-        threading.Thread(target=self._execute_agents, args=(target_ids, False), daemon=True).start()
+        self._start_thread(target=self._execute_agents, args=(target_ids, False), name="execute-agents")
         return resp
 
     def _run_one_agent(
@@ -2279,7 +2324,7 @@ class SessionStore:
                             return
                         time.sleep(0.05)
 
-                threading.Thread(target=_watch_cancel, daemon=True).start()
+                self._start_thread(target=_watch_cancel, name="watch-cancel")
 
                 try:
                     with safety.worker_context(
@@ -2701,19 +2746,45 @@ class SessionStore:
 
         self._emit_run_state()
 
-        if mode == "race":
-            comp = comp_engine.compare_race(str(self.cwd), agents_snap, run_id=run_id)
-            sandbox.cleanup_run(self.cwd, run_id)
-        else:
-            comp = comp_engine.integrate_split(
-                str(self.cwd),
-                run_id,
-                agents_snap,
-                base_commit=self._run_base_commit,
-                repo_root=self._run_repo_root,
-                base_manifest=self._run_base_manifest,
-                approved_verify_cmds=approved_cmds,
-            )
+        if self._closed or not self.cwd.is_dir():
+            if not self.cwd.is_dir():
+                sandbox.cleanup_run(self.cwd, run_id)
+            with self._lock:
+                self._state["controller_tab_id"] = ""
+                if not self._closed:
+                    self._state["run_state"] = "Idle"
+                    self._state["brain"]["review_status"] = "Workspace directory no longer exists."
+            self._emit_run_state()
+            return
+
+        try:
+            if mode == "race":
+                comp = comp_engine.compare_race(str(self.cwd), agents_snap, run_id=run_id)
+                sandbox.cleanup_run(self.cwd, run_id)
+            else:
+                comp = comp_engine.integrate_split(
+                    str(self.cwd),
+                    run_id,
+                    agents_snap,
+                    base_commit=self._run_base_commit,
+                    repo_root=self._run_repo_root,
+                    base_manifest=self._run_base_manifest,
+                    approved_verify_cmds=approved_cmds,
+                )
+        except OSError as exc:
+            if self._closed or not self.cwd.is_dir():
+                _LOG.warning(
+                    "Finish pipeline aborted after workspace error on %s: %s",
+                    redact.redact_secrets(str(self.cwd)),
+                    redact.redact_secrets(str(exc)),
+                )
+                with self._lock:
+                    self._state["controller_tab_id"] = ""
+                    self._state["run_state"] = "Idle" if self._closed else "Error"
+                    self._state["brain"]["review_status"] = "Workspace directory unavailable during finish."
+                self._emit_run_state()
+                return
+            raise
 
         comp_report = comp_engine.build_comp_report(comp, agents_snap, prompt, acceptance_criteria=acc_criteria)
 
@@ -2888,7 +2959,7 @@ class SessionStore:
             if not self._state.get("comp_report"):
                 raise ValueError("No comp_report available to resend")
         resp = self.get_state()
-        threading.Thread(target=self._run_brain_review_sequence, daemon=True).start()
+        self._start_thread(target=self._run_brain_review_sequence, name="brain-review")
         return resp
 
     def resolve_conflict(self, path_str: str, choice: str, manual_content: str | None = None) -> dict:
@@ -3057,11 +3128,11 @@ class SessionStore:
         self._emit("agent.update", {"agent": ag_snap})
         self._emit_run_state()
         resp = self.get_state()
-        threading.Thread(
+        self._start_thread(
             target=self._execute_agents,
             args=([agent_id], True, t_ovr, model_override, use_partial),
-            daemon=True,
-        ).start()
+            name="retry-agent",
+        )
         return resp
 
     def stop(self, agent_id: str | None = None) -> dict:

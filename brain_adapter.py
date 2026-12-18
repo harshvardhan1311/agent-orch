@@ -1,6 +1,7 @@
 """BrainAdapter interface plus Antigravity-linked and Standalone implementations."""
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 import json
 import os
 from pathlib import Path
@@ -66,6 +67,7 @@ class BrainAdapter(ABC):
         optimizer_hints: dict | None = None,
         timeout_override: int | None = None,
         approved_paid: set[str] | list[str] | None = None,
+        prompt_fn: Callable[..., str] | None = None,
     ) -> dict:
         """Classify trivial/ambiguous prompts or decompose into an editable execution plan."""
 
@@ -80,6 +82,7 @@ class BrainAdapter(ABC):
         context_items: list[dict] | None = None,
         timeout_override: int | None = None,
         approved_paid: set[str] | list[str] | None = None,
+        prompt_fn: Callable[..., str] | None = None,
     ) -> dict:
         """Review comp_report and return final summary plus optional retry recommendation."""
 
@@ -92,6 +95,7 @@ class BrainAdapter(ABC):
         cwd: str = ".",
         timeout_override: int | None = None,
         approved_paid: set[str] | list[str] | None = None,
+        prompt_fn: Callable[..., str] | None = None,
     ) -> str:
         """Merge a conflicted file cleanly using the Brain model or deterministic fallback."""
 
@@ -205,6 +209,9 @@ class StandaloneBrainAdapter(BrainAdapter):
 
     name = "standalone"
 
+    def __init__(self, prompt_fn: Callable[..., str] | None = None) -> None:
+        self._prompt_fn = prompt_fn
+
     def check_link(self, cwd: str, allow_cached: bool = False) -> dict:
         return {"available": True, "mode": "standalone", "reason": "Local OpenCode Brain ready"}
 
@@ -248,9 +255,11 @@ class StandaloneBrainAdapter(BrainAdapter):
         optimizer_hints: dict | None = None,
         timeout_override: int | None = None,
         approved_paid: set[str] | list[str] | None = None,
+        prompt_fn: Callable[..., str] | None = None,
     ) -> dict:
         if quick := self._classify_fast_path(prompt, cwd):
             return quick
+        active_prompt_fn = prompt_fn or self._prompt_fn
 
         cwd_path = Path(cwd).resolve()
         venv_py = _venv_py(cwd_path)
@@ -300,7 +309,7 @@ class StandaloneBrainAdapter(BrainAdapter):
         note = ""
         fallback_reason = ""
         used_llm = False
-        is_fake = os.environ.get("ORCH_FAKE") == "1"
+        is_fake = active_prompt_fn is None and os.environ.get("ORCH_FAKE") == "1"
 
         if is_fake:
             used_llm = True
@@ -348,7 +357,7 @@ class StandaloneBrainAdapter(BrainAdapter):
                     model=brain_model,
                     tier="brain",
                     timeout=brain_t,
-                    call_fn=runner.run_prompt,
+                    call_fn=active_prompt_fn or runner.run_prompt,
                     approved_paid=approved_paid,
                     cfg=cfg,
                 )
@@ -546,10 +555,12 @@ class StandaloneBrainAdapter(BrainAdapter):
         context_items: list[dict] | None = None,
         timeout_override: int | None = None,
         approved_paid: set[str] | list[str] | None = None,
+        prompt_fn: Callable[..., str] | None = None,
     ) -> dict:
         cfg = runner.load_config()
         brain_model = (model or "").strip() or cfg.get("tiers", {}).get("brain") or cfg.get("tiers", {}).get("reasoning") or ""
-        if os.environ.get("ORCH_FAKE") == "1":
+        active_prompt_fn = prompt_fn or self._prompt_fn
+        if active_prompt_fn is None and os.environ.get("ORCH_FAKE") == "1":
             if os.environ.get("ORCH_FAKE_BRAIN_FAIL") == "1" or "[FAKE_BRAIN_FAIL]" in prompt:
                 return {"ok": False, "error": "Fake Brain review failure (simulated)", "engine": f"Brain (model {brain_model or 'fake'})", "reaction": "", "final_text": "", "retry_agent_id": None, "retry_reason": "", "retry_tier": "", "ignored_retry": None}
             delay = float(os.environ.get("ORCH_FAKE_REVIEW_DELAY", "0.02"))
@@ -590,7 +601,7 @@ class StandaloneBrainAdapter(BrainAdapter):
                 model=brain_model,
                 tier="brain",
                 timeout=brain_t,
-                call_fn=runner.run_prompt,
+                call_fn=active_prompt_fn or runner.run_prompt,
                 approved_paid=approved_paid,
                 cfg=cfg,
             )
@@ -661,11 +672,13 @@ class StandaloneBrainAdapter(BrainAdapter):
         cwd: str = ".",
         timeout_override: int | None = None,
         approved_paid: set[str] | list[str] | None = None,
+        prompt_fn: Callable[..., str] | None = None,
     ) -> str:
         ver_a = conflict.get("version_a") or ""
         ver_b = conflict.get("version_b") or ""
         base = conflict.get("base") or ""
-        if os.environ.get("ORCH_FAKE") == "1":
+        active_prompt_fn = prompt_fn or self._prompt_fn
+        if active_prompt_fn is None and os.environ.get("ORCH_FAKE") == "1":
             # Deterministic clean merge combining unique lines from A and B
             lines_a = ver_a.splitlines()
             lines_b = ver_b.splitlines()
@@ -693,7 +706,7 @@ class StandaloneBrainAdapter(BrainAdapter):
             model=brain_model,
             tier="brain",
             timeout=brain_t,
-            call_fn=runner.run_prompt,
+            call_fn=active_prompt_fn or runner.run_prompt,
             approved_paid=approved_paid,
             cfg=cfg,
         )
@@ -847,6 +860,7 @@ class AntigravityBrainAdapter(BrainAdapter):
         optimizer_hints: dict | None = None,
         timeout_override: int | None = None,
         approved_paid: set[str] | list[str] | None = None,
+        prompt_fn: Callable[..., str] | None = None,
     ) -> dict:
         link = self.check_link(cwd)
         out = self._standalone.plan_prompt(
@@ -859,6 +873,7 @@ class AntigravityBrainAdapter(BrainAdapter):
             optimizer_hints=optimizer_hints,
             timeout_override=timeout_override,
             approved_paid=approved_paid,
+            prompt_fn=prompt_fn,
         )
         out["link"] = link
         return out
@@ -873,6 +888,7 @@ class AntigravityBrainAdapter(BrainAdapter):
         context_items: list[dict] | None = None,
         timeout_override: int | None = None,
         approved_paid: set[str] | list[str] | None = None,
+        prompt_fn: Callable[..., str] | None = None,
     ) -> dict:
         # Phase 0 verified ConversationService does not return replies; keep link handoff-only and review via Standalone Brain model.
         link = self.check_link(cwd, allow_cached=True)
@@ -885,6 +901,7 @@ class AntigravityBrainAdapter(BrainAdapter):
             context_items=context_items,
             timeout_override=timeout_override,
             approved_paid=approved_paid,
+            prompt_fn=prompt_fn,
         )
         out["link"] = link
         return out
@@ -897,6 +914,7 @@ class AntigravityBrainAdapter(BrainAdapter):
         cwd: str = ".",
         timeout_override: int | None = None,
         approved_paid: set[str] | list[str] | None = None,
+        prompt_fn: Callable[..., str] | None = None,
     ) -> str:
         return self._standalone.resolve_conflict(
             conflict,
@@ -905,4 +923,5 @@ class AntigravityBrainAdapter(BrainAdapter):
             cwd=cwd,
             timeout_override=timeout_override,
             approved_paid=approved_paid,
+            prompt_fn=prompt_fn,
         )

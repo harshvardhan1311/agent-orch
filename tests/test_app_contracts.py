@@ -11,6 +11,8 @@ import time
 import unittest
 from unittest import mock
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -66,6 +68,7 @@ async def _asgi_call(app, method: str, path: str, body: bytes = b"", headers: di
         return status, raw
 
 
+@pytest.mark.unit
 class AgentOrchContractTests(unittest.TestCase):
     def setUp(self) -> None:
         self._temp_before = {p.name for p in Path(tempfile.gettempdir()).glob("orch_*")}

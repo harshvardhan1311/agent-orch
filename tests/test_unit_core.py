@@ -12,6 +12,8 @@ import time
 import unittest
 import unittest.mock
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -21,12 +23,14 @@ import plan_engine
 import runner
 import sandbox
 import server
+import session_store
 
 
 def _git(args: list[str], cwd: Path) -> subprocess.CompletedProcess:
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
 
 
+@pytest.mark.unit
 class CoreUnitTests(unittest.TestCase):
     def setUp(self) -> None:
         self._temp_before = {p.name for p in Path(tempfile.gettempdir()).glob("orch_*")}
@@ -226,6 +230,45 @@ class CoreUnitTests(unittest.TestCase):
         for t in tools:
             schema = t.inputSchema if hasattr(t, "inputSchema") else t.model_dump().get("inputSchema", {})
             self.assertIsInstance(schema, dict)
+
+    def test_cleanup_and_finish_tolerate_workspace_deleted_during_finish(self) -> None:
+        ws = self.tmp / "ephemeral_sk-SecretCleanupToken1234567890"
+        ws.mkdir(parents=True, exist_ok=True)
+        _git(["init"], ws)
+        _git(["config", "user.name", "Test"], ws)
+        _git(["config", "user.email", "test@local"], ws)
+        (ws / "app.py").write_text("X = 1\n", encoding="utf-8")
+        _git(["add", "app.py"], ws)
+        _git(["commit", "-m", "init"], ws)
+
+        st = session_store.SessionStore(str(ws))
+        thread_errors: list = []
+        orig_hook = threading.excepthook
+        threading.excepthook = lambda args: thread_errors.append(args)
+        try:
+            with st._lock:
+                st._state["run_id"] = "r-del"
+                st._state["comp_mode"] = "race"
+                st._state["brain"]["active_prompt"] = "Update app.py"
+
+            with self.assertLogs("agent_orch.sandbox", level="WARNING") as cm:
+                # Delete workspace right before background finish calls cleanup_run
+                if st._owns_lock:
+                    import safety
+                    safety.release_server_lock(ws)
+                    st._owns_lock = False
+                sandbox._rmtree_win(ws)
+                t = st._start_thread(target=st._finish_pipeline, name="test-finish-deleted")
+                t.join(timeout=5.0)
+                self.assertFalse(t.is_alive())
+
+            self.assertEqual(len(cm.output), 1)
+            self.assertNotIn("sk-SecretCleanupToken1234567890", cm.output[0])
+            self.assertEqual(thread_errors, [])
+            st.close()
+            self.assertEqual(st._threads, set())
+        finally:
+            threading.excepthook = orig_hook
 
 
 if __name__ == "__main__":

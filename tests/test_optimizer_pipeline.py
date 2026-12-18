@@ -11,6 +11,8 @@ import time
 import unittest
 from unittest import mock
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -70,6 +72,7 @@ async def _asgi(app, method: str, path: str, payload: dict | None = None, header
         return status, raw
 
 
+@pytest.mark.unit
 class OptimizerUnitTests(unittest.TestCase):
     def setUp(self) -> None:
         self._temp_before = {p.name for p in Path(tempfile.gettempdir()).glob("orch_*")}
@@ -198,6 +201,7 @@ class OptimizerUnitTests(unittest.TestCase):
         self.assertIn("[/tag]", inp)
 
 
+@pytest.mark.e2e
 class OptimizerPipelineE2ETests(unittest.TestCase):
     def setUp(self) -> None:
         self._old_env = {k: os.environ.get(k) for k in ("ORCH_FAKE", "ORCH_FAKE_DELAY")}

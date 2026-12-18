@@ -2,6 +2,7 @@
 
 import difflib
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -28,6 +29,8 @@ def _repo_lock(repo_root: Path) -> threading.RLock:
 import redact
 import runner
 import safety
+
+_LOG = logging.getLogger("agent_orch.sandbox")
 
 SKIP_COPY = {".git", ".orch", ".agent-orch", ".venv", "__pycache__", "node_modules", ".pytest_cache", "dist", "agent_orch.egg-info"}
 _EXCLUDE_PATHSPECS = [
@@ -437,25 +440,44 @@ def count_diff_lines(diff_text: str) -> tuple[int, int]:
 
 def cleanup_run(cwd: str | Path, run_id: str) -> None:
     """Remove all remaining worktrees and orch/<run_id>/* branches for a run."""
-    repo_root = git_repo_root(cwd)
+    p = Path(cwd)
+    if not p.is_dir():
+        _LOG.warning("cleanup_run skipped; workspace missing: %s", redact.redact_secrets(str(p)))
+        return
+    repo_root = git_repo_root(p)
     git_bin = shutil.which("git")
     if repo_root and git_bin:
         with _repo_lock(repo_root):
-            run_dir = repo_root / ".orch" / "work" / run_id
-            if run_dir.exists():
-                for child in list(run_dir.iterdir()):
-                    _git(git_bin, ["worktree", "remove", "--force", str(child)], repo_root)
-                    _rmtree_win(child)
-                _rmtree_win(run_dir)
-            _git(git_bin, ["worktree", "prune"], repo_root)
-            br_res = _git(git_bin, ["for-each-ref", "--format=%(refname:short)", f"refs/heads/orch/{run_id}/"], repo_root)
-            for br in br_res.stdout.splitlines():
-                b = br.strip()
-                if b:
-                    _git(git_bin, ["branch", "-D", b], repo_root)
-            work_root = repo_root / ".orch" / "work"
-            if work_root.is_dir() and not any(work_root.iterdir()):
-                _rmtree_win(work_root)
+            if not repo_root.is_dir() or not (repo_root / ".git").exists():
+                _LOG.warning("cleanup_run skipped before prune; repo missing: %s", redact.redact_secrets(str(repo_root)))
+                return
+            try:
+                run_dir = repo_root / ".orch" / "work" / run_id
+                if run_dir.exists():
+                    for child in list(run_dir.iterdir()):
+                        if repo_root.is_dir() and (repo_root / ".git").exists():
+                            _git(git_bin, ["worktree", "remove", "--force", str(child)], repo_root)
+                        _rmtree_win(child)
+                    _rmtree_win(run_dir)
+                if not repo_root.is_dir() or not (repo_root / ".git").exists():
+                    _LOG.warning("cleanup_run aborted before worktree prune; repo missing: %s", redact.redact_secrets(str(repo_root)))
+                    return
+                _git(git_bin, ["worktree", "prune"], repo_root)
+                br_res = _git(git_bin, ["for-each-ref", "--format=%(refname:short)", f"refs/heads/orch/{run_id}/"], repo_root)
+                for br in br_res.stdout.splitlines():
+                    b = br.strip()
+                    if b:
+                        _git(git_bin, ["branch", "-D", b], repo_root)
+                work_root = repo_root / ".orch" / "work"
+                if work_root.is_dir() and not any(work_root.iterdir()):
+                    _rmtree_win(work_root)
+            except OSError as exc:
+                _LOG.warning(
+                    "cleanup_run stopped after OS error on %s: %s",
+                    redact.redact_secrets(str(repo_root)),
+                    redact.redact_secrets(str(exc)),
+                )
+                return
 
 
 def cleanup_orphaned_worktrees(cwd: str | Path, require_lock: bool = False) -> None:
@@ -464,34 +486,51 @@ def cleanup_orphaned_worktrees(cwd: str | Path, require_lock: bool = False) -> N
         return
     if require_lock and not safety.has_server_lock(cwd):
         return
-    repo_root = git_repo_root(cwd)
+    p = Path(cwd)
+    if not p.is_dir():
+        return
+    repo_root = git_repo_root(p)
     git_bin = shutil.which("git")
     if not repo_root or not git_bin:
         return
     with _repo_lock(repo_root):
-        work_root = repo_root / ".orch" / "work"
-        if work_root.is_dir():
-            for run_dir in list(work_root.iterdir()):
-                if run_dir.is_dir():
-                    cleanup_run(repo_root, run_dir.name)
-            if work_root.is_dir() and not any(work_root.iterdir()):
-                _rmtree_win(work_root)
-        else:
-            _git(git_bin, ["worktree", "prune"], repo_root)
-        br_res = _git(git_bin, ["for-each-ref", "--format=%(refname:short)", "refs/heads/orch/"], repo_root)
-        for br in br_res.stdout.splitlines():
-            b = br.strip()
-            if b:
-                _git(git_bin, ["branch", "-D", b], repo_root)
-        tmp_dir = repo_root / ".orch" / "tmp"
-        if tmp_dir.is_dir():
-            _rmtree_win(tmp_dir)
-        stale_race = repo_root / ".agent-orch" / "race"
-        if stale_race.is_dir():
-            _rmtree_win(stale_race)
-        stale_partial = repo_root / ".orch" / "partial"
-        if stale_partial.is_dir():
-            _rmtree_win(stale_partial)
+        if not repo_root.is_dir() or not (repo_root / ".git").exists():
+            _LOG.warning("cleanup_orphaned_worktrees skipped; repo missing: %s", redact.redact_secrets(str(repo_root)))
+            return
+        try:
+            work_root = repo_root / ".orch" / "work"
+            if work_root.is_dir():
+                for run_dir in list(work_root.iterdir()):
+                    if run_dir.is_dir():
+                        cleanup_run(repo_root, run_dir.name)
+                if work_root.is_dir() and not any(work_root.iterdir()):
+                    _rmtree_win(work_root)
+            else:
+                if repo_root.is_dir() and (repo_root / ".git").exists():
+                    _git(git_bin, ["worktree", "prune"], repo_root)
+            if not repo_root.is_dir() or not (repo_root / ".git").exists():
+                return
+            br_res = _git(git_bin, ["for-each-ref", "--format=%(refname:short)", "refs/heads/orch/"], repo_root)
+            for br in br_res.stdout.splitlines():
+                b = br.strip()
+                if b:
+                    _git(git_bin, ["branch", "-D", b], repo_root)
+            tmp_dir = repo_root / ".orch" / "tmp"
+            if tmp_dir.is_dir():
+                _rmtree_win(tmp_dir)
+            stale_race = repo_root / ".agent-orch" / "race"
+            if stale_race.is_dir():
+                _rmtree_win(stale_race)
+            stale_partial = repo_root / ".orch" / "partial"
+            if stale_partial.is_dir():
+                _rmtree_win(stale_partial)
+        except OSError as exc:
+            _LOG.warning(
+                "cleanup_orphaned_worktrees stopped after OS error on %s: %s",
+                redact.redact_secrets(str(repo_root)),
+                redact.redact_secrets(str(exc)),
+            )
+            return
 
 
 MAX_PARTIAL_BYTES = 200 * 1024

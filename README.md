@@ -73,7 +73,17 @@ When enabled (`auto` or `always` in `config.yaml` or Brain Settings), an optiona
 ## Tests
 
 ```powershell
-# Unit + deterministic E2E suite (no external model calls)
+# Fast tier (<60s): compileall + unit/contract tests (ORCH_FAKE=1)
+.\scripts\check.ps1
+
+# Optional pre-push git hook (run manually if you want local pre-push gating)
+# .\scripts\install-hooks.ps1
+
+# Full verification report -> docs/VERIFICATION.md (requires clean git tree for PASS)
+$env:ORCH_FAKE = "1"
+.\.venv\Scripts\python.exe scripts/verify.py
+
+# Full deterministic test suite with fake workers and Brain
 $env:ORCH_FAKE = "1"
 .\.venv\Scripts\python.exe -m pytest -v
 

@@ -1,5 +1,6 @@
 """Conditional Clarify-stage Prompt Optimizer: assembly, strict JSON schema, skip rules, and fake mode."""
 
+from collections.abc import Callable
 import difflib
 import json
 import os
@@ -704,6 +705,7 @@ def optimize_prompt(
     cancel_event: threading.Event | None = None,
     timeout_override: int | None = None,
     approved_paid: set[str] | list[str] | None = None,
+    prompt_fn: Callable[..., str] | None = None,
 ) -> dict:
     """Run the Clarify-stage Prompt Optimizer safely with skip rules, 1-repair limit, and fallback."""
     cfg = model_config.optimizer_config()
@@ -720,7 +722,7 @@ def optimize_prompt(
     if not should_run:
         return _failure_state(orig_safe, eff_mode, eff_model, f"Optimizer skipped: {skip_reason}", status="skipped")
 
-    if os.environ.get("ORCH_FAKE") != "1" and not eff_model:
+    if (prompt_fn is not None or os.environ.get("ORCH_FAKE") != "1") and not eff_model:
         return _failure_state(orig_safe, eff_mode, "", "Optimizer skipped: no optimizer model configured", status="skipped")
 
     assembled_input, _ = build_optimizer_input(orig_safe, cwd, context_items)
@@ -732,7 +734,7 @@ def optimize_prompt(
 
     def _call_once(p_txt: str, repair_err: str = "") -> str:
         nonlocal eff_model
-        if os.environ.get("ORCH_FAKE") == "1":
+        if prompt_fn is None and os.environ.get("ORCH_FAKE") == "1":
             time.sleep(float(os.environ.get("ORCH_FAKE_DELAY", "0.02")))
             if cancel_event and cancel_event.is_set():
                 raise RuntimeError("Cancelled by user")
@@ -744,7 +746,7 @@ def optimize_prompt(
             tier="optimizer",
             timeout=timeout_sec,
             cancel_event=cancel_event,
-            call_fn=runner.run_prompt,
+            call_fn=prompt_fn or runner.run_prompt,
             approved_paid=approved_paid,
         )
         eff_model = used_m or eff_model

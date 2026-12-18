@@ -1,0 +1,40 @@
+Here is the execution plan:
+```json
+[
+  {
+    "title": "Fix add function in calc.py",
+    "role": "implementation",
+    "tier": "fast",
+    "subtask": "Change the operator in add(a, b) from subtraction (-) to addition (+)",
+    "target_files": [
+      "calc.py"
+    ],
+    "verify_cmd": "C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -m py_compile calc.py",
+    "depends_on": []
+  },
+  {
+    "title": "Add explanation line for add() in notes.md",
+    "role": "documentation",
+    "tier": "fast",
+    "subtask": "Add one line describing the add() function purpose in notes.md",
+    "target_files": [
+      "notes.md"
+    ],
+    "verify_cmd": "python -m unittest tests/test_calc.py",
+    "depends_on": []
+  },
+  {
+    "title": "Run unit tests to verify fix",
+    "role": "testing",
+    "tier": "fast",
+    "subtask": "Execute unittest on tests/test_calc.py and confirm all tests pass",
+    "target_files": [
+      "tests/test_calc.py"
+    ],
+    "verify_cmd": "C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -m unittest tests.test_calc",
+    "depends_on": [
+      0
+    ]
+  }
+]
+```

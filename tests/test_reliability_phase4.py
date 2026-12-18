@@ -11,6 +11,8 @@ import time
 import unittest
 from unittest import mock
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -79,6 +81,7 @@ def _init_git_repo(root: Path) -> None:
     subprocess.run(["git", "commit", "-m", "init"], cwd=root, check=True, capture_output=True)
 
 
+@pytest.mark.e2e
 class Phase4ReviewAndPlannerTests(unittest.TestCase):
     def setUp(self) -> None:
         failover.clear_cooldowns()

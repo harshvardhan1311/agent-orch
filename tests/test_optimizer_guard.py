@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -38,6 +40,7 @@ def _parsed_template(**overrides) -> dict:
     return base
 
 
+@pytest.mark.unit
 class OptimizerFidelityGuardTests(unittest.TestCase):
     def setUp(self) -> None:
         self._temp_before = {p.name for p in Path(tempfile.gettempdir()).glob("orch_*")}

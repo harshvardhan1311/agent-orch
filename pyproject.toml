@@ -44,4 +44,10 @@ py-modules = [
 ]
 
 [tool.pytest.ini_options]
-norecursedirs = ["tests/fixtures", ".git", ".venv", ".orch"]
+norecursedirs = ["tests/fixtures", ".git", ".venv", ".orch", "archive", "docs"]
+markers = [
+    "unit: fast unit and light contract tests (<60s)",
+    "e2e: full pipeline end-to-end tests",
+    "ui: headless Chromium click and UI tests",
+    "live: opt-in live provider or Antigravity host tests",
+]

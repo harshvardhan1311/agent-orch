@@ -12,6 +12,8 @@ import time
 import unittest
 from unittest import mock
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -91,6 +93,7 @@ def _wait_until(pred, timeout_sec: float = 12.0, desc: str = "condition"):
     raise AssertionError(f"Timed out waiting for {desc}")
 
 
+@pytest.mark.unit
 class FailoverUnitTests(unittest.TestCase):
     def setUp(self) -> None:
         failover.clear_cooldowns()
@@ -216,8 +219,8 @@ class FailoverUnitTests(unittest.TestCase):
                 }
             ])
 
-        with mock.patch("runner.load_config", return_value=cfg), mock.patch("runner.run_prompt", side_effect=fake_prompt):
-            adapter = brain_adapter.StandaloneBrainAdapter()
+        with mock.patch("runner.load_config", return_value=cfg):
+            adapter = brain_adapter.StandaloneBrainAdapter(prompt_fn=fake_prompt)
             agents = [{"id": "agent-1", "slot": 1, "name": "Agent 1", "model": "Auto"}]
             plan_res = adapter.plan_prompt("Update app.py", str(self.tmp), "split", agents, "m/primary")
             self.assertEqual(plan_res["kind"], "plan")
@@ -249,19 +252,20 @@ class FailoverUnitTests(unittest.TestCase):
 
             failover.clear_cooldowns()
             seen_calls.clear()
-            with mock.patch.dict(os.environ, {"ORCH_FAKE": "0"}):
-                with mock.patch("model_config.resolve_optimizer_model", return_value="opt/primary"):
-                    opt_res = optimizer.optimize_prompt(
-                        "Long detailed prompt: " + ("implement feature safely in app.py " * 15),
-                        str(self.tmp),
-                        mode="always",
-                        timeout_override=25,
-                    )
+            with mock.patch("model_config.resolve_optimizer_model", return_value="opt/primary"):
+                opt_res = optimizer.optimize_prompt(
+                    "Long detailed prompt: " + ("implement feature safely in app.py " * 15),
+                    str(self.tmp),
+                    mode="always",
+                    timeout_override=25,
+                    prompt_fn=fake_prompt,
+                )
             self.assertEqual(opt_res["status"], "done")
             self.assertEqual(seen_calls[0], ("opt/primary", 25))
             self.assertEqual(seen_calls[1], ("opt/backup", 25))
 
 
+@pytest.mark.e2e
 class Phase2TimeoutAndPartialTests(unittest.TestCase):
     def setUp(self) -> None:
         failover.clear_cooldowns()

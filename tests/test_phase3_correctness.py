@@ -11,6 +11,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -75,6 +77,7 @@ async def _asgi(app, method: str, path: str, body: dict | None = None, headers: 
     return status, json.loads(raw) if raw else {}
 
 
+@pytest.mark.e2e
 class Phase3CorrectnessTests(unittest.TestCase):
     def setUp(self) -> None:
         self._temp_before = {p.name for p in Path(tempfile.gettempdir()).glob("orch_*")}

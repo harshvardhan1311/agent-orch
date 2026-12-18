@@ -1,0 +1,16 @@
+{
+  "source": [
+    "docs/archive/da9445a_reliability_live/live_3a_hard_session.json",
+    "docs/archive/da9445a_reliability_live/live_3b_idle_session.json",
+    ".agent-orch/logs/f9b38d90.json",
+    "docs/RELIABILITY_DIAGNOSIS.md:26"
+  ],
+  "hard_timeout_verify_error": "Timed out after 18s while still active",
+  "idle_timeout_verify_error": "Idle timeout: no worker output for 8s",
+  "planner_timeout_error": "opencode run timed out after 45s",
+  "worker_json_summary": {
+    "status": "timeout",
+    "duration_sec": 180.66,
+    "model_used": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b"
+  }
+}

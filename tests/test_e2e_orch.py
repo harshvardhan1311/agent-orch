@@ -12,6 +12,8 @@ import time
 import unittest
 from unittest import mock
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -78,6 +80,7 @@ def _wait_until(store: session_store.SessionStore, pred, timeout: float = 30.0) 
     return store.wait_for(pred, timeout=timeout)
 
 
+@pytest.mark.e2e
 class AgentOrchE2ETests(unittest.TestCase):
     def setUp(self) -> None:
         self._temp_before = {p.name for p in Path(tempfile.gettempdir()).glob("orch_*")}
