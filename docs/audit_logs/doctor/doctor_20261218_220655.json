@@ -1,0 +1,180 @@
+{
+  "timestamp_utc": "2026-12-18T22:06:55Z",
+  "overall": "WARN",
+  "elapsed_sec": 3.156,
+  "cwd": "C:\\Users\\harsh\\agent-orch",
+  "live": false,
+  "checks": [
+    {
+      "id": "versions",
+      "status": "OK",
+      "summary": "Python 3.12.10; git version 2.50.1.windows.1; opencode v2.5.0",
+      "hint": "",
+      "detail": {
+        "python": "3.12.10",
+        "git": "git version 2.50.1.windows.1",
+        "opencode": "opencode v2.5.0"
+      }
+    },
+    {
+      "id": "config",
+      "status": "OK",
+      "summary": "tiers=4, overrides=0, max_parallel=3",
+      "hint": "",
+      "detail": {
+        "tier_sources": {
+          "brain": "config.yaml",
+          "fast": "config.yaml",
+          "reasoning": "config.yaml",
+          "optimizer": "config.yaml"
+        },
+        "limits": {
+          "max_total_run_sec": 1800,
+          "max_parallel_agents": 3,
+          "max_retries": 2,
+          "max_retries_per_run": 8,
+          "max_attempts_per_agent": 3,
+          "max_context_tokens": 12000,
+          "max_diff_chars": 5000
+        },
+        "timeouts": {
+          "fast": 240,
+          "reasoning": 900,
+          "brain": 90,
+          "optimizer": 30,
+          "idle_timeout_sec": 120,
+          "default": 240
+        },
+        "retention": {
+          "logs_days": 14,
+          "outputs_days": 14,
+          "backups_days": 30,
+          "attachments_days": 7
+        }
+      }
+    },
+    {
+      "id": "auth",
+      "status": "OK",
+      "summary": "stored_providers=['agentrouter', 'freemodel', 'google', 'minimax', 'nvidia']; env_providers=[]",
+      "hint": "",
+      "detail": {
+        "needed_providers": [
+          "google",
+          "nvidia",
+          "ollama",
+          "opencode"
+        ],
+        "stored_providers": [
+          "agentrouter",
+          "freemodel",
+          "google",
+          "minimax",
+          "nvidia"
+        ],
+        "env_providers": [],
+        "env_passthrough_present_names": [],
+        "missing_providers": []
+      }
+    },
+    {
+      "id": "chain_models",
+      "status": "WARN",
+      "summary": "8/9 configured chain/tier model(s) present (65 discovered)",
+      "hint": "Remove or replace unavailable model(s): nvidia/mistralai/mistral-large-4-1t-a52b",
+      "detail": {
+        "total_configured": 9,
+        "discovered_count": 65,
+        "missing_models": [
+          "nvidia/mistralai/mistral-large-4-1t-a52b"
+        ]
+      }
+    },
+    {
+      "id": "port",
+      "status": "OK",
+      "summary": "127.0.0.1:7860 is free",
+      "hint": "",
+      "detail": {
+        "port": 7860,
+        "in_use": false
+      }
+    },
+    {
+      "id": "workspace_git",
+      "status": "OK",
+      "summary": "Git repo (chore/hardening-pass), dirty_entries=6",
+      "hint": "",
+      "detail": {
+        "is_git_repo": true,
+        "branch": "chore/hardening-pass",
+        "dirty_count": 6
+      }
+    },
+    {
+      "id": "home_git_hazard",
+      "status": "WARN",
+      "summary": "Detected C:\\Users\\harsh\\.git (guarded via git_repo_root; untouched)",
+      "hint": "Ancestor C:\\Users\\harsh\\.git can confuse bare git invocations outside project repos; review manually (never auto-deleted).",
+      "detail": {
+        "present": true,
+        "path": "C:\\Users\\harsh\\.git"
+      }
+    },
+    {
+      "id": "stale_runtime",
+      "status": "OK",
+      "summary": "stale_lock=False, stale_pids=0, leftover_work_runs=0",
+      "hint": "",
+      "detail": {
+        "stale_lock": false,
+        "live_lock_pid": null,
+        "stale_pids": [],
+        "work_runs": []
+      }
+    },
+    {
+      "id": "antigravity_link",
+      "status": "OK",
+      "summary": "mode=handoff_only; Antigravity: handoff only (Plan & Review use selected Brain model)",
+      "hint": "",
+      "detail": {
+        "available": true,
+        "mode": "handoff_only",
+        "handoff_only": true,
+        "fallback": false,
+        "mcp_seen": true,
+        "last_verified_ts": 1797631615.444787,
+        "reason": "Antigravity: handoff only (Plan & Review use selected Brain model)"
+      }
+    },
+    {
+      "id": "temp_leftovers",
+      "status": "WARN",
+      "summary": ".orch/tmp=0, system_temp(orch_*)=13",
+      "hint": "Remove stale temp folders once no runs are active.",
+      "detail": {
+        "workspace_tmp": 0,
+        "system_orch_tmp_count": 13
+      }
+    },
+    {
+      "id": "disk_retention",
+      "status": "OK",
+      "summary": "artifacts=1.1 MiB; expired_candidates=0 (0 B); protected_backups=0",
+      "hint": "",
+      "detail": {
+        "total_bytes": 1150717,
+        "retention": {
+          "logs_days": 14,
+          "outputs_days": 14,
+          "backups_days": 30,
+          "attachments_days": 7
+        },
+        "expired_count": 0,
+        "reclaimable_bytes": 0,
+        "protected_backups": 0
+      }
+    }
+  ]
+}
