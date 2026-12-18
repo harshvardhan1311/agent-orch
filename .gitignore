@@ -3,6 +3,8 @@
 .orch/
 __pycache__/
 *.pyc
+*.egg-info/
+agent_orch.egg-info/
 _eval_sandbox/
 _smoke_test/
 archive/
