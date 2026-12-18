@@ -9,6 +9,7 @@ from typing import Callable
 
 import redact
 import runner
+import safety
 
 _LOCK = threading.Lock()
 _CONC_CV = threading.Condition(threading.Lock())
@@ -266,11 +267,11 @@ def get_retry_config(cfg: dict | None = None) -> dict:
     rl = raw.get("rate_limit") if isinstance(raw.get("rate_limit"), dict) else {}
     to = raw.get("timeout") if isinstance(raw.get("timeout"), dict) else {}
     bd = raw.get("brain_driven") if isinstance(raw.get("brain_driven"), dict) else {}
-    legacy_max = int(c.get("max_retries", 2) or 2)
+    lim = safety.runtime_limits(c)
     return {
         "auto": bool(raw.get("auto", True)),
-        "max_attempts_per_agent": max(1, min(10, int(raw.get("max_attempts_per_agent", 3) or 3))),
-        "max_retries_per_run": max(0, min(50, int(raw.get("max_retries_per_run", 8) if "max_retries_per_run" in raw else 8))),
+        "max_attempts_per_agent": lim["max_attempts_per_agent"],
+        "max_retries_per_run": lim["max_retries_per_run"],
         "backoff": {
             "base_sec": max(0.0, float(bk.get("base_sec", 5) if "base_sec" in bk else 5)),
             "max_sec": max(0.5, float(bk.get("max_sec", 60) if "max_sec" in bk else 60)),
@@ -286,7 +287,7 @@ def get_retry_config(cfg: dict | None = None) -> dict:
         },
         "brain_driven": {
             "enabled": bool(bd.get("enabled", False)),
-            "max": max(0, min(10, int(bd.get("max", legacy_max) if "max" in bd else legacy_max))),
+            "max": lim["max_retries"],
         },
     }
 

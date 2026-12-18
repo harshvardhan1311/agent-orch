@@ -12,10 +12,36 @@ import yaml
 
 import failover
 import runner
+import safety
 
 _LOCK = threading.Lock()
 _CACHED_MODELS: list[str] = []
 _CACHE_TTL_SEC = 600
+DEFAULT_AUTO_EXCLUDE_SUBSTRINGS: tuple[str, ...] = ("-free", "3.8-flash", "2.5-flash-lite")
+
+
+def auto_exclude_substrings(cfg: dict | None = None) -> tuple[str, ...]:
+    """Return configured Auto-model exclusion substrings, falling back to safe defaults."""
+    c = cfg if cfg is not None else runner.load_config()
+    presets = c.get("model_presets") if isinstance(c.get("model_presets"), dict) else {}
+    raw = presets.get("auto_exclude_substrings")
+    if isinstance(raw, list):
+        items = tuple(str(x).strip() for x in raw if str(x).strip())
+        return items
+    return DEFAULT_AUTO_EXCLUDE_SUBSTRINGS
+
+
+def tier_sources(base_cfg: dict | None = None, over_cfg: dict | None = None) -> dict[str, str]:
+    """Map each configured tier key to 'UI override' (overrides.yaml) or 'config.yaml'."""
+    base = base_cfg if base_cfg is not None else runner.load_base_config()
+    over = over_cfg if over_cfg is not None else runner.load_overrides()
+    base_tiers = base.get("tiers") if isinstance(base.get("tiers"), dict) else {}
+    over_tiers = over.get("tiers") if isinstance(over.get("tiers"), dict) else {}
+    keys = ["brain", "fast", "reasoning", "optimizer"]
+    for k in list(base_tiers.keys()) + list(over_tiers.keys()):
+        if k not in keys:
+            keys.append(k)
+    return {k: ("UI override" if (k in over_tiers and str(over_tiers[k]).strip()) else "config.yaml") for k in keys}
 
 
 def _cache_file() -> Path:
@@ -108,6 +134,8 @@ def list_models(refresh: bool = False) -> dict:
         available = _preset_models(cfg)
     return {
         "tiers": cfg.get("tiers") or {},
+        "tier_sources": tier_sources(),
+        "limits": safety.runtime_limits(cfg),
         "presets": {
             "brain": list(presets.get("brain") or presets.get("reasoning") or []),
             "fast": list(presets.get("fast") or []),
@@ -165,7 +193,8 @@ def resolve_auto_model(
         cand = tiers.get("reasoning") or tiers.get("brain") or (reason_list[0] if reason_list else "")
     if not cand:
         if index > 0 and fast_list:
-            healthy = [m for m in fast_list if not any(x in m for x in ("-free", "3.8-flash", "2.5-flash-lite"))]
+            excl_frags = auto_exclude_substrings(cfg)
+            healthy = [m for m in fast_list if not any(x in m for x in excl_frags)]
             pool = healthy or fast_list
             cand = pool[index % len(pool)]
         else:
@@ -224,7 +253,9 @@ def resolve_optimizer_model(override: str = "") -> str:
     opt = optimizer_config()
     presets = cfg.get("model_presets") or {}
     fast_list = [m for m in (presets.get("fast") or []) if m]
-    healthy = [m for m in fast_list if not any(x in m for x in ("-free", "3.8-flash", "2.5-flash-lite", "3.6-flash"))]
+    excl_frags = auto_exclude_substrings(cfg)
+    opt_pool_excl = tuple(dict.fromkeys([*excl_frags, "3.6-flash"]))
+    healthy = [m for m in fast_list if not any(x in m for x in opt_pool_excl)]
 
     ov = (override or "").strip()
     if ov and ov.lower() != "auto":
@@ -233,7 +264,7 @@ def resolve_optimizer_model(override: str = "") -> str:
     if cfg_m and cfg_m.lower() != "auto":
         return cfg_m
     t_opt = str(tiers.get("optimizer") or "").strip()
-    if t_opt and not any(x in t_opt for x in ("-free", "3.8-flash", "2.5-flash-lite")):
+    if t_opt and not any(x in t_opt for x in excl_frags):
         return t_opt
     if healthy:
         return healthy[0]
@@ -246,19 +277,24 @@ def set_tiers(
     brain: str | None = None,
     optimizer: str | None = None,
 ) -> dict:
-    """Persist updated brain/fast/reasoning/optimizer model IDs into config.yaml."""
+    """Persist updated brain/fast/reasoning/optimizer model IDs into .agent-orch/overrides.yaml without modifying config.yaml."""
     with _LOCK:
-        cfg = runner.load_config()
-        tiers = dict(cfg.get("tiers") or {})
+        over = runner.load_overrides()
+        over_tiers = dict(over.get("tiers") or {})
         if brain is not None and brain.strip():
-            tiers["brain"] = brain.strip()
+            over_tiers["brain"] = brain.strip()
         if fast is not None and fast.strip():
-            tiers["fast"] = fast.strip()
+            over_tiers["fast"] = fast.strip()
         if reasoning is not None and reasoning.strip():
-            tiers["reasoning"] = reasoning.strip()
+            over_tiers["reasoning"] = reasoning.strip()
         if optimizer is not None and optimizer.strip():
-            tiers["optimizer"] = optimizer.strip()
-        cfg["tiers"] = tiers
-        cfg_path = Path(__file__).resolve().parent / "config.yaml"
-        cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
-    return {"tiers": tiers}
+            over_tiers["optimizer"] = optimizer.strip()
+        over["tiers"] = over_tiers
+        op = runner.overrides_path()
+        op.parent.mkdir(parents=True, exist_ok=True)
+        tmp = op.with_suffix(".yaml.tmp")
+        tmp.write_text(yaml.safe_dump(over, sort_keys=False), encoding="utf-8")
+        safety._atomic_replace(tmp, op)
+        cfg = runner.load_config()
+        sources = tier_sources(base_cfg=runner.load_base_config(), over_cfg=over)
+    return {"tiers": dict(cfg.get("tiers") or {}), "tier_sources": sources, "overrides_path": str(op)}

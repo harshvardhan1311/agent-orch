@@ -10,6 +10,7 @@ except ModuleNotFoundError:
 
 import plan_engine
 import runner
+import safety
 
 mcp = FastMCP("agent-orch")
 
@@ -57,6 +58,7 @@ def list_workers() -> dict:
     resolved = shutil.which(opencode_bin)
     return {
         "tiers": cfg.get("tiers", {}),
+        "limits": safety.runtime_limits(cfg),
         "attach_url": str(cfg.get("attach_url", "")),
         "opencode_found": bool(resolved),
         "opencode_path": resolved or "",

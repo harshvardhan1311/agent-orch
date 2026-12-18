@@ -2,6 +2,7 @@
 
 import asyncio
 import atexit
+import copy
 import hashlib
 import inspect
 import json
@@ -10,6 +11,7 @@ from pathlib import Path
 import tempfile
 import threading
 import time
+from typing import Any
 import uuid
 
 import brain_adapter
@@ -28,6 +30,11 @@ MAX_UI_LOG_LINES = 2000
 APP_ROOT = Path(__file__).resolve().parent
 _ATEXIT_REGISTERED = False
 _LOG = logging.getLogger("agent_orch.session_store")
+
+
+def snapshot(obj: Any) -> Any:
+    """Create a recursive deep copy safely preserving non-JSON types (bytes, StrEnum, tuples)."""
+    return copy.deepcopy(obj)
 
 
 def _call_compat(fn, *args, required: dict | None = None, optional: dict | None = None):
@@ -278,10 +285,9 @@ class SessionStore:
         cfg = runner.load_config()
         tiers = cfg.get("tiers") or {}
         rcfg = failover.get_retry_config(cfg)
-        max_retries = max(0, int(rcfg["brain_driven"]["max"]))
-        max_parallel = max(1, int(cfg.get("max_parallel_agents", 3)))
-        max_total_sec = max(10, int(cfg.get("max_total_run_sec", 1800)))
-        max_ctx_tokens = fs_utils.get_context_token_budget()
+        lim = safety.runtime_limits(cfg)
+        max_retries = lim["max_retries"]
+        max_ctx_tokens = lim["max_context_tokens"]
         opt_cfg = model_config.optimizer_config()
         return {
             "run_id": uuid.uuid4().hex[:8],
@@ -289,7 +295,7 @@ class SessionStore:
             "cwd": str(self.cwd),
             "is_git_repo": fs_utils.validate_directory(str(self.cwd)).get("is_git_repo", False),
             "state_seq": 0,
-            "run_state": "Idle",
+            "run_state": safety.RunState.IDLE,
             "run_started_at": None,
             "controller_tab_id": "",
             "comp_mode": "split",
@@ -301,14 +307,7 @@ class SessionStore:
             "resume_partial": failover.resume_partial_policy(cfg),
             "approved_paid_providers": [],
             "max_retries": max_retries,
-            "limits": {
-                "max_total_run_sec": max_total_sec,
-                "max_parallel_agents": max_parallel,
-                "max_retries": max_retries,
-                "max_retries_per_run": int(rcfg["max_retries_per_run"]),
-                "max_attempts_per_agent": int(rcfg["max_attempts_per_agent"]),
-                "max_context_tokens": max_ctx_tokens,
-            },
+            "limits": dict(lim),
             "retry_counts": {},
             "run_retry_count": 0,
             "attempt_group": 1,
@@ -383,14 +382,20 @@ class SessionStore:
                         ag.setdefault("retry_wait_until", None)
                         ag.setdefault("retry_next_model", "")
                         ag.setdefault("suggestions", [])
+                        ag["status"] = safety.normalize_agent_status(ag.get("status"), default=safety.AgentStatus.IDLE)
+                    data["run_state"] = safety.normalize_run_state(data.get("run_state"), default=safety.RunState.IDLE)
+                    if isinstance(data.get("comp_result"), dict) and "overall" in data["comp_result"]:
+                        data["comp_result"]["overall"] = safety.normalize_comp_overall(data["comp_result"].get("overall"))
+                    data["limits"] = safety.runtime_limits(runner.load_config())
+                    data["max_retries"] = int(data.get("max_retries") if data.get("max_retries") is not None else data["limits"]["max_retries"])
                     # Recover gracefully if server restarted mid-run
-                    if data.get("run_state") in ("Running", "Planning", "Comparing", "Clarifying"):
+                    if data.get("run_state") in (safety.RunState.RUNNING, safety.RunState.PLANNING, safety.RunState.COMPARING, safety.RunState.CLARIFYING):
                         for a in data.get("agents") or []:
-                            if a.get("status") in ("running", "pending", "retrying"):
-                                a["status"] = "stopped"
+                            if a.get("status") in (safety.AgentStatus.RUNNING, safety.AgentStatus.PENDING, safety.AgentStatus.RETRYING):
+                                a["status"] = safety.AgentStatus.STOPPED
                                 a["retry_wait_until"] = None
                                 a["verify_error"] = "Interrupted by server restart"
-                        data["run_state"] = "Idle"
+                        data["run_state"] = safety.RunState.IDLE
                         data["controller_tab_id"] = ""
                         opt = data["brain"].get("optimizer")
                         if isinstance(opt, dict) and opt.get("status") == "running":
@@ -849,7 +854,7 @@ class SessionStore:
             "is_git_repo": True,
             "run_state": run_state,
             "run_started_at": time.time() - 42,
-            "limits": {"max_total_run_sec": 1800, "max_parallel_agents": 3, "max_retries": 2, "max_attempts_per_agent": 3, "max_context_tokens": 12000},
+            "limits": safety.runtime_limits(runner.load_config()),
             "comp_mode": mode,
             "auto_approve": False,
             "auto_retry": False,
@@ -906,7 +911,7 @@ class SessionStore:
                 self._active_adapter(allow_cached=not refresh_link)
             else:
                 self._active_adapter(allow_cached=True)
-            snap = json.loads(json.dumps(self._state))
+            snap = snapshot(self._state)
             now = time.time()
             for a in snap["agents"]:
                 if a.get("status") == "running" and a.get("started_at"):
@@ -2327,13 +2332,14 @@ class SessionStore:
                 self._start_thread(target=_watch_cancel, name="watch-cancel")
 
                 try:
-                    with safety.worker_context(
+                    wctx = safety.WorkerContext(
                         approved_verify_cmds=approved_cmds,
                         run_id=run_id,
                         agent_id=agent_id,
                         context_block=ctx_block,
                         context_paths=ctx_paths,
-                    ):
+                    )
+                    with wctx:
                         with failover.acquire_model_slot(eff_model, cfg=cfg, cancel_event=merged_cancel):
                             receipt = _call_compat(
                                 runner.run_worker,
@@ -2353,6 +2359,7 @@ class SessionStore:
                                     "timeout_sec": hard_cap,
                                     "idle_timeout_sec": idle_cap,
                                     "activity_callback": on_activity,
+                                    "context": wctx,
                                 },
                             )
                 except Exception as exc:
@@ -2915,8 +2922,9 @@ class SessionStore:
                 retry_aid = None
             retry_reason = review_res.get("retry_reason") or ""
             retry_tier = str(review_res.get("retry_tier") or "")
-            if overall == "PASS":
-                self._state["run_state"] = "Done"
+            overall = safety.normalize_comp_overall(comp.get("overall"), default=safety.CompOverall.FAIL)
+            if overall == safety.CompOverall.PASS:
+                self._state["run_state"] = safety.RunState.DONE
                 self._state["controller_tab_id"] = ""
                 self._state["banner_error"] = None
                 self._state["attention_pane"] = "output"
@@ -2927,7 +2935,7 @@ class SessionStore:
                 target_ag = next((a for a in self._state["agents"] if a["id"] == target_id), None)
                 target_name = (target_ag or {}).get("name") or first.get("name") or "Agent"
                 reason_txt = retry_reason or first.get("reason") or comp.get("summary") or "Needs attention"
-                self._state["run_state"] = "Needs attention" if overall == "NEEDS ATTENTION" else "Error"
+                self._state["run_state"] = safety.RunState.NEEDS_ATTENTION if overall == safety.CompOverall.NEEDS_ATTENTION else safety.RunState.ERROR
                 self._state["controller_tab_id"] = ""
                 self._state["banner_error"] = {
                     "agent_id": target_id,
@@ -3215,7 +3223,7 @@ class SessionStore:
             verify_failed = bool(comp) and (overall != "PASS" or (comp.get("mode") == "split" and comp.get("integrated_verify_passed") is False))
             base_c = self._run_base_commit or self._state.get("run_base_commit") or ""
             repo_r = self._run_repo_root or (sandbox.git_repo_root(self.cwd) if base_c else None)
-            b_manifest = self._run_base_manifest if (not base_c and self._run_base_manifest) else None
+            b_manifest = snapshot(self._run_base_manifest) if (not base_c and self._run_base_manifest) else None
             b_hashes = self._state.get("run_base_hashes") or None
             dirty = comp_engine.detect_apply_conflicts(
                 self.cwd,
@@ -3254,7 +3262,7 @@ class SessionStore:
             verify_failed = (overall != "PASS") or (comp.get("mode") == "split" and comp.get("integrated_verify_passed") is False)
             base_c = self._run_base_commit or self._state.get("run_base_commit") or ""
             repo_r = self._run_repo_root or (sandbox.git_repo_root(self.cwd) if base_c else None)
-            b_manifest = self._run_base_manifest if (not base_c and self._run_base_manifest) else None
+            b_manifest = snapshot(self._run_base_manifest) if (not base_c and self._run_base_manifest) else None
             b_hashes = self._state.get("run_base_hashes") or None
             dirty = comp_engine.detect_apply_conflicts(
                 self.cwd,

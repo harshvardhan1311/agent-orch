@@ -1169,6 +1169,37 @@
       rpSel.disabled = lockedOther;
     }
 
+    const tiersListEl = $('settings-tiers-list');
+    const limitsLineEl = $('settings-limits-line');
+    const saveOvBtn = $('save-brain-override-btn');
+    if (saveOvBtn) saveOvBtn.disabled = lockedOther;
+    if (tiersListEl) {
+      C.clearEl(tiersListEl);
+      const mInfo = st.models || {};
+      const tiers = mInfo.tiers || {};
+      const sources = mInfo.tier_sources || {};
+      ['brain', 'fast', 'reasoning', 'optimizer'].forEach((tKey) => {
+        const val = tiers[tKey] || '';
+        const src = sources[tKey] || 'config.yaml';
+        if (!val) return;
+        const row = C.make('div', 'settings-tier-item');
+        row.title = `${tKey}: ${val} (${src})`;
+        const lbl = C.make('span', 'settings-tier-name', `${tKey}: ${C.shortModelName(val)}`);
+        const badge = C.make('span', `src-badge ${src === 'UI override' ? 'src-override' : 'src-cfg'}`, src);
+        row.appendChild(lbl);
+        row.appendChild(badge);
+        tiersListEl.appendChild(row);
+      });
+    }
+    if (limitsLineEl) {
+      const lim = (st.models && st.models.limits) || st.limits || {};
+      const par = lim.max_parallel_agents || 3;
+      const ret = lim.max_retries !== undefined ? lim.max_retries : 2;
+      const runS = lim.max_total_run_sec || 1800;
+      limitsLineEl.textContent = `Limits: ${par} parallel · ${ret} retries · ${runS}s max`;
+      limitsLineEl.title = `max_parallel_agents=${par}, max_retries=${ret}, max_total_run_sec=${runS}`;
+    }
+
     const tabBanner = $('second-tab-banner');
     if (tabBanner) tabBanner.hidden = !lockedOther;
     const composerIn = $('brain-input');
@@ -3050,6 +3081,22 @@
         renderBrainPane();
         toast(`Partial work policy: ${e.target.value}`);
       } catch (err) { showError(err.message); }
+    });
+
+    $('save-brain-override-btn')?.addEventListener('click', async () => {
+      const chosen = $('brain-model-select')?.value || '';
+      if (!chosen) return;
+      try {
+        const res = await postJson('/api/models', { brain: chosen }, $('save-brain-override-btn'));
+        if (app.state) {
+          app.state.models = Object.assign({}, app.state.models || {}, {
+            tiers: res.tiers || (app.state.models && app.state.models.tiers) || {},
+            tier_sources: res.tier_sources || (app.state.models && app.state.models.tier_sources) || {},
+          });
+        }
+        renderBrainPane();
+        toast(`Saved ${C.shortModelName(chosen)} to .agent-orch/overrides.yaml`);
+      } catch (err) { showError(err.message, 'Retry saving model override'); }
     });
 
     $('brain-resend-btn')?.addEventListener('click', async () => {

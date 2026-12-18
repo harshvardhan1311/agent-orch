@@ -6,6 +6,7 @@ import typer
 
 import model_config
 import runner
+import safety
 
 app = typer.Typer(help="Local Master-Worker Agent Orchestrator CLI.")
 
@@ -30,15 +31,17 @@ def workers() -> None:
         "opencode_path": shutil.which(opencode_bin) or "",
         "attach_url": str(cfg.get("attach_url", "")),
         "tiers": cfg.get("tiers", {}),
+        "tier_sources": model_config.tier_sources(),
+        "limits": safety.runtime_limits(cfg),
     }
     typer.echo(json.dumps(payload, indent=2))
 
 
 @app.command()
 def models(
-    fast: str | None = typer.Option(None, "--fast", help="Set fast tier model ID in config.yaml."),
-    reasoning: str | None = typer.Option(None, "--reasoning", help="Set reasoning tier model ID in config.yaml."),
-    brain: str | None = typer.Option(None, "--brain", help="Set standalone brain model ID in config.yaml."),
+    fast: str | None = typer.Option(None, "--fast", help="Set fast tier model ID in .agent-orch/overrides.yaml."),
+    reasoning: str | None = typer.Option(None, "--reasoning", help="Set reasoning tier model ID in .agent-orch/overrides.yaml."),
+    brain: str | None = typer.Option(None, "--brain", help="Set standalone brain model ID in .agent-orch/overrides.yaml."),
     scan: bool = typer.Option(False, "--scan", help="Scan all models via `opencode models`."),
 ) -> None:
     """View, scan, or update active brain, fast, and reasoning worker models."""

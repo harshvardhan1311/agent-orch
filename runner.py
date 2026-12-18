@@ -54,9 +54,45 @@ def _build_opencode_cmd(binary: str, model: str, attach_url: str, auto: bool = F
     return cmd
 
 
+def config_path() -> Path:
+    return Path(__file__).resolve().parent / "config.yaml"
+
+
+def overrides_path() -> Path:
+    return Path(__file__).resolve().parent / ".agent-orch" / "overrides.yaml"
+
+
+def _deep_merge(base: dict, over: dict) -> dict:
+    out = dict(base)
+    for k, v in (over or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def load_base_config() -> dict:
+    """Load untouched base config.yaml relative to runner.py."""
+    data = yaml.safe_load(config_path().read_text(encoding="utf-8"))
+    return data if isinstance(data, dict) else {}
+
+
+def load_overrides() -> dict:
+    """Load UI/CLI overrides overlay from .agent-orch/overrides.yaml without touching config.yaml."""
+    p = overrides_path()
+    if not p.is_file():
+        return {}
+    try:
+        data = yaml.safe_load(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, yaml.YAMLError):
+        return {}
+
+
 def load_config() -> dict:
-    """Load orchestrator configuration relative to runner.py."""
-    return yaml.safe_load((Path(__file__).resolve().parent / "config.yaml").read_text(encoding="utf-8"))
+    """Load base config.yaml overlaid with .agent-orch/overrides.yaml."""
+    return _deep_merge(load_base_config(), load_overrides())
 
 
 def strip_ansi(text: str) -> str:
@@ -609,10 +645,11 @@ def run_worker(
     timeout_sec: int | None = None,
     idle_timeout_sec: int | None = None,
     activity_callback: Callable[[float], None] | None = None,
+    context: safety.WorkerContext | dict | None = None,
 ) -> dict:
     """Run an OpenCode CLI worker in cwd, capture scoped git diff, and run verify_cmd."""
-    ctx = safety.get_worker_context()
-    approved_verify_cmds = ctx.get("approved_verify_cmds")
+    ctx = safety.resolve_worker_context(context)
+    approved_verify_cmds = ctx.get("approved_verify_cmds") or []
     run_id = ctx.get("run_id") or ""
     agent_id = ctx.get("agent_id") or ""
     context_paths = ctx.get("context_paths") or []

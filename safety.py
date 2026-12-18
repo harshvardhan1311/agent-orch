@@ -2,6 +2,7 @@
 
 import ctypes
 import ctypes.wintypes as wintypes
+from enum import StrEnum
 import hashlib
 import json
 import os
@@ -43,7 +44,7 @@ def _atomic_replace(tmp: Path, fp: Path) -> None:
 
 
 class worker_context:
-    """Thread-local context passing approved verify commands and run metadata cleanly into run_worker."""
+    """Explicit or thread-local context passing approved verify commands and run metadata into run_worker."""
 
     def __init__(
         self,
@@ -60,23 +61,147 @@ class worker_context:
         self.context_paths = list(context_paths or [])
         self._prev = None
 
-    def __enter__(self):
-        self._prev = getattr(_WORKER_CTX, "data", None)
-        _WORKER_CTX.data = {
-            "approved_verify_cmds": self.approved_verify_cmds,
+    def to_dict(self) -> dict:
+        return {
+            "approved_verify_cmds": list(self.approved_verify_cmds),
             "run_id": self.run_id,
             "agent_id": self.agent_id,
             "context_block": self.context_block,
-            "context_paths": self.context_paths,
+            "context_paths": list(self.context_paths),
         }
+
+    def __enter__(self):
+        self._prev = getattr(_WORKER_CTX, "data", None)
+        _WORKER_CTX.data = self.to_dict()
         return self
 
     def __exit__(self, *args):
         _WORKER_CTX.data = self._prev
 
 
+WorkerContext = worker_context
+
+
 def get_worker_context() -> dict:
     return dict(getattr(_WORKER_CTX, "data", None) or {})
+
+
+def resolve_worker_context(context: worker_context | dict | None = None) -> dict:
+    """Resolve explicit WorkerContext or fail-closed thread-local/empty fallback."""
+    if isinstance(context, worker_context):
+        out = context.to_dict()
+        out["explicit"] = True
+        return out
+    if isinstance(context, dict):
+        return {
+            "approved_verify_cmds": list(context.get("approved_verify_cmds") or []),
+            "run_id": str(context.get("run_id") or ""),
+            "agent_id": str(context.get("agent_id") or ""),
+            "context_block": str(context.get("context_block") or ""),
+            "context_paths": list(context.get("context_paths") or []),
+            "explicit": True,
+        }
+    tl = get_worker_context()
+    if tl:
+        return {
+            "approved_verify_cmds": list(tl.get("approved_verify_cmds") or []),
+            "run_id": str(tl.get("run_id") or ""),
+            "agent_id": str(tl.get("agent_id") or ""),
+            "context_block": str(tl.get("context_block") or ""),
+            "context_paths": list(tl.get("context_paths") or []),
+            "explicit": False,
+        }
+    # Missing context fails closed: zero approved custom commands.
+    return {
+        "approved_verify_cmds": [],
+        "run_id": "",
+        "agent_id": "",
+        "context_block": "",
+        "context_paths": [],
+        "explicit": False,
+    }
+
+
+class RunState(StrEnum):
+    IDLE = "Idle"
+    CLARIFYING = "Clarifying"
+    PLANNING = "Planning"
+    RUNNING = "Running"
+    COMPARING = "Comparing"
+    NEEDS_ATTENTION = "Needs attention"
+    DONE = "Done"
+    ERROR = "Error"
+
+
+class AgentStatus(StrEnum):
+    IDLE = "idle"
+    PENDING = "pending"
+    RUNNING = "running"
+    RETRYING = "retrying"
+    PASS = "pass"
+    FAIL = "fail"
+    TIMEOUT = "timeout"
+    IDLE_TIMEOUT = "idle_timeout"
+    BLOCKED = "blocked"
+    STOPPED = "stopped"
+    ERROR = "error"
+
+
+class CompOverall(StrEnum):
+    PASS = "PASS"
+    NEEDS_ATTENTION = "NEEDS ATTENTION"
+    FAIL = "FAIL"
+    ERROR = "ERROR"
+
+
+_RUN_STATE_ALIASES = {s.value.lower(): s for s in RunState}
+_RUN_STATE_ALIASES["needs_attention"] = RunState.NEEDS_ATTENTION
+_AGENT_STATUS_ALIASES = {s.value.lower(): s for s in AgentStatus}
+_COMP_OVERALL_ALIASES = {s.value.lower(): s for s in CompOverall}
+_COMP_OVERALL_ALIASES["needs_attention"] = CompOverall.NEEDS_ATTENTION
+
+
+def normalize_run_state(val: object, default: RunState = RunState.IDLE) -> RunState:
+    if isinstance(val, RunState):
+        return val
+    key = str(val or "").strip().lower()
+    return _RUN_STATE_ALIASES.get(key, default)
+
+
+def normalize_agent_status(val: object, default: AgentStatus = AgentStatus.IDLE) -> AgentStatus:
+    if isinstance(val, AgentStatus):
+        return val
+    key = str(val or "").strip().lower()
+    return _AGENT_STATUS_ALIASES.get(key, default)
+
+
+def normalize_comp_overall(val: object, default: CompOverall = CompOverall.FAIL) -> CompOverall:
+    if isinstance(val, CompOverall):
+        return val
+    key = str(val or "").strip().lower()
+    return _COMP_OVERALL_ALIASES.get(key, default)
+
+
+def runtime_limits(cfg: dict | None = None) -> dict[str, int]:
+    """Single canonical runtime limits parser used by UI, MCP, plan_engine, failover, and SessionStore."""
+    c = cfg if isinstance(cfg, dict) else {}
+    raw_r = c.get("retry") if isinstance(c.get("retry"), dict) else {}
+    bd = raw_r.get("brain_driven") if isinstance(raw_r.get("brain_driven"), dict) else {}
+    legacy_raw = c.get("max_retries", 2)
+    legacy_max = int(2 if legacy_raw is None else legacy_raw)
+    if "max" in bd and bd.get("max") is not None:
+        brain_max = int(bd.get("max"))
+    else:
+        brain_max = legacy_max
+    return {
+        "max_total_run_sec": max(10, int(c.get("max_total_run_sec", 1800) or 1800)),
+        "max_parallel_agents": max(1, int(c.get("max_parallel_agents", 3) or 3)),
+        "max_retries": max(0, min(10, brain_max)),
+        "max_retries_per_run": max(0, min(50, int(raw_r.get("max_retries_per_run", 8) if "max_retries_per_run" in raw_r else 8))),
+        "max_attempts_per_agent": max(1, min(10, int(raw_r.get("max_attempts_per_agent", 3) or 3))),
+        "max_context_tokens": max(1000, int(c.get("max_context_tokens", 12000) or 12000)),
+        "max_diff_chars": max(500, int(c.get("max_diff_chars", 5000) or 5000)),
+    }
 
 BASE_ESSENTIAL_ENV = (
     "PATH",

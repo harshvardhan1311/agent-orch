@@ -11,20 +11,22 @@ from typing import Callable
 
 import failover
 import runner
+import safety
 
 SLOTS = ("c", "b", "d")
-FAILED = {"fail", "error", "timeout", "blocked", "stopped"}
+FAILED = {
+    safety.AgentStatus.FAIL.value,
+    safety.AgentStatus.ERROR.value,
+    safety.AgentStatus.TIMEOUT.value,
+    safety.AgentStatus.BLOCKED.value,
+    safety.AgentStatus.STOPPED.value,
+}
 LOCK = threading.Lock()
 
 
 def _limits() -> dict[str, int]:
-    """Read concurrency and retry caps from config.yaml."""
-    cfg = runner.load_config()
-    return {
-        "max_parallel_agents": max(1, int(cfg.get("max_parallel_agents", 3))),
-        "max_retries": max(0, int(cfg.get("max_retries", 2))),
-        "max_total_run_sec": max(10, int(cfg.get("max_total_run_sec", 1800))),
-    }
+    """Read unified runtime caps from safety.runtime_limits()."""
+    return safety.runtime_limits(runner.load_config())
 PROMPT_TMPL = (
     "Decompose this vague coding request into 2-4 scoped subtasks forming a dependency DAG.\n"
     "Workspace files (relative):\n{files}\n\n"

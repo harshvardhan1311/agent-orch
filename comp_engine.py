@@ -572,13 +572,13 @@ def _build_split_result(
     staged_verified = bool(int_verify_ok and not unresolved)
     any_oos = any(r["out_of_scope"] for r in rows)
     if not active or failing or (not unresolved and not int_verify_ok):
-        overall = "FAIL"
+        overall = safety.CompOverall.FAIL
     elif unresolved or any_oos:
-        overall = "NEEDS ATTENTION"
+        overall = safety.CompOverall.NEEDS_ATTENTION
     else:
-        overall = "PASS"
+        overall = safety.CompOverall.PASS
 
-    if overall == "PASS":
+    if overall == safety.CompOverall.PASS:
         summary = f"All {len(rows)} agent(s) merged cleanly and passed verification."
     elif unresolved:
         summary = f"{len(unresolved)} merge conflict(s) require resolution before applying."
@@ -859,7 +859,7 @@ def compare_race(cwd: str, agents: list[dict], winner_id: str | None = None, run
                 staged = collect_staged_files(Path(winner["race_workdir"]), winner.get("files") or [])
 
     any_pass = any(r["verify_passed"] for r in scored)
-    overall = "PASS" if any_pass else "FAIL"
+    overall = safety.CompOverall.PASS if any_pass else safety.CompOverall.FAIL
     top_one = scored[0] if scored else None
     why_top = (
         f"Why #1 ({top_one['name']}): {'passed verification' if top_one['verify_passed'] else 'failed verification'}, "
@@ -902,7 +902,7 @@ def build_comp_report(
 ) -> dict:
     """Build a compact, size-capped, secret-redacted comp_report for Brain review."""
     mode = comp_result.get("mode", "split")
-    overall = comp_result.get("overall", "FAIL")
+    overall = safety.normalize_comp_overall(comp_result.get("overall"), default=safety.CompOverall.FAIL)
     risks: list[str] = []
     conflicts = [
         {"path": c.get("path"), "agents": [c.get("agent_a_name"), c.get("agent_b_name")], "resolved": c.get("resolution") is not None}

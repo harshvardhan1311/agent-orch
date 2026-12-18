@@ -2006,6 +2006,69 @@ body.has-toast .app-shell {
   font-size: 10.5px;
 }
 
+.settings-tiers-box {
+  border-top: 1px solid var(--border);
+  margin-top: 4px;
+  padding: 6px 8px 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+}
+
+.settings-tiers-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.settings-tiers-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.settings-tier-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.settings-tier-name {
+  color: var(--ink-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 170px;
+}
+
+.src-badge {
+  font-size: 9.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.src-badge.src-cfg {
+  color: var(--ink-muted);
+  background: var(--surface-2);
+}
+
+.src-badge.src-override {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: rgba(59, 130, 246, 0.1);
+}
+
+.settings-limits-line {
+  font-size: 10.5px;
+  color: var(--ink-muted);
+  padding-top: 2px;
+}
+
 .optimizer-card {
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);

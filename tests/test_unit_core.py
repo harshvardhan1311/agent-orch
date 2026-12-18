@@ -1,6 +1,7 @@
 """Unit tests for runner, plan_engine, model_config, sandbox, and server MCP tool schemas."""
 
 import asyncio
+import json
 import os
 from pathlib import Path
 import shutil
@@ -18,9 +19,11 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import failover
 import model_config
 import plan_engine
 import runner
+import safety
 import sandbox
 import server
 import session_store
@@ -269,6 +272,141 @@ class CoreUnitTests(unittest.TestCase):
             self.assertEqual(st._threads, set())
         finally:
             threading.excepthook = orig_hook
+
+    def test_c1_overrides_yaml_never_rewrites_config_yaml_and_tracks_sources(self) -> None:
+        cfg_bytes_before = runner.config_path().read_bytes()
+        ov_file = self.tmp / "overrides.yaml"
+        with unittest.mock.patch.object(runner, "overrides_path", return_value=ov_file):
+            res = model_config.set_tiers(brain="test/override-brain", fast="test/override-fast")
+            self.assertEqual(runner.config_path().read_bytes(), cfg_bytes_before)
+            self.assertTrue(ov_file.is_file())
+            self.assertEqual(res["tiers"]["brain"], "test/override-brain")
+            self.assertEqual(res["tiers"]["fast"], "test/override-fast")
+            self.assertEqual(res["tier_sources"]["brain"], "UI override")
+            self.assertEqual(res["tier_sources"]["fast"], "UI override")
+            self.assertEqual(res["tier_sources"]["reasoning"], "config.yaml")
+
+            listed = model_config.list_models(refresh=False)
+            self.assertEqual(listed["tiers"]["brain"], "test/override-brain")
+            self.assertEqual(listed["tier_sources"]["brain"], "UI override")
+            self.assertEqual(listed["tier_sources"]["reasoning"], "config.yaml")
+        self.assertEqual(runner.config_path().read_bytes(), cfg_bytes_before)
+
+    def test_c2_auto_exclude_substrings_from_config(self) -> None:
+        cfg = {
+            "tiers": {"fast": "p/first"},
+            "model_presets": {
+                "auto_exclude_substrings": ["skipme"],
+                "fast": ["p/a-skipme", "p/b-healthy"],
+                "reasoning": ["p/r1"],
+            },
+            "paid_providers": [],
+        }
+        with unittest.mock.patch("runner.load_config", return_value=cfg):
+            self.assertEqual(model_config.auto_exclude_substrings(cfg), ("skipme",))
+            picked = model_config.resolve_auto_model("Core", "task", 1)
+            self.assertEqual(picked, "p/b-healthy")
+
+    def test_c3_runtime_limits_identical_across_ui_mcp_and_failover(self) -> None:
+        cfg = {
+            "max_total_run_sec": 900,
+            "max_parallel_agents": 2,
+            "max_retries": 4,
+            "max_context_tokens": 8000,
+            "max_diff_chars": 3000,
+            "retry": {"max_attempts_per_agent": 5, "max_retries_per_run": 6, "brain_driven": {"enabled": True, "max": 4}},
+            "tiers": {"fast": "m/fast", "brain": "m/brain"},
+            "model_presets": {"fast": ["m/fast"], "brain": ["m/brain"], "reasoning": []},
+        }
+        with unittest.mock.patch("runner.load_config", return_value=cfg):
+            expected = safety.runtime_limits(cfg)
+            self.assertEqual(plan_engine._limits(), expected)
+            mcp_limits = server.list_workers()["limits"]
+            ui_models_limits = model_config.list_models(refresh=False)["limits"]
+            rcfg = failover.get_retry_config(cfg)
+            st = session_store.SessionStore(str(self.tmp))
+            try:
+                st_limits = st.get_state()["limits"]
+            finally:
+                st.close()
+        self.assertEqual(mcp_limits, expected)
+        self.assertEqual(ui_models_limits, expected)
+        self.assertEqual(st_limits, expected)
+        self.assertEqual(rcfg["max_attempts_per_agent"], expected["max_attempts_per_agent"])
+        self.assertEqual(rcfg["max_retries_per_run"], expected["max_retries_per_run"])
+        self.assertEqual(rcfg["brain_driven"]["max"], expected["max_retries"])
+
+    def test_c4_status_strenums_legacy_casing_and_golden_json(self) -> None:
+        ws = self.tmp / "legacy_state"
+        (ws / ".agent-orch").mkdir(parents=True, exist_ok=True)
+        (ws / ".agent-orch" / "session.json").write_text(
+            json.dumps({
+                "run_state": "needs attention",
+                "agents": [{"id": "agent-1", "slot": 1, "status": "PASS"}],
+                "comp_result": {"overall": "pass"},
+            }),
+            encoding="utf-8",
+        )
+        st = session_store.SessionStore(str(ws))
+        try:
+            snap = st.get_state()
+        finally:
+            st.close()
+        self.assertEqual(snap["run_state"], "Needs attention")
+        self.assertEqual(snap["agents"][0]["status"], "pass")
+        self.assertEqual(snap["comp_result"]["overall"], "PASS")
+        golden = json.dumps({
+            "run_states": [
+                safety.RunState.IDLE,
+                safety.RunState.CLARIFYING,
+                safety.RunState.PLANNING,
+                safety.RunState.RUNNING,
+                safety.RunState.COMPARING,
+                safety.RunState.NEEDS_ATTENTION,
+                safety.RunState.DONE,
+                safety.RunState.ERROR,
+            ],
+            "overall": [
+                safety.CompOverall.PASS,
+                safety.CompOverall.NEEDS_ATTENTION,
+                safety.CompOverall.FAIL,
+                safety.CompOverall.ERROR,
+            ],
+        })
+        self.assertEqual(
+            json.loads(golden),
+            {
+                "run_states": ["Idle", "Clarifying", "Planning", "Running", "Comparing", "Needs attention", "Done", "Error"],
+                "overall": ["PASS", "NEEDS ATTENTION", "FAIL", "ERROR"],
+            },
+        )
+
+    def test_c5_explicit_worker_context_and_fail_closed_missing_context(self) -> None:
+        blocked = runner.run_worker("Test", str(self.tmp), verify_cmd="echo evil", context=None)
+        self.assertEqual(blocked["status"], "fail")
+        self.assertEqual(blocked["verify_exit_code"], -1)
+        self.assertIn("needs your approval", blocked["verify_error_tail"])
+
+        custom_cmd = f'"{sys.executable}" -c "print(42)"'
+        ok = runner.run_worker(
+            "Test",
+            str(self.tmp),
+            verify_cmd=custom_cmd,
+            context=safety.WorkerContext(approved_verify_cmds=[custom_cmd]),
+        )
+        self.assertEqual(ok["status"], "pass")
+        self.assertEqual(ok["verify_exit_code"], 0)
+
+    def test_c6_snapshot_deepcopy_preserves_bytes_tuples_and_strenum(self) -> None:
+        src = {"manifest": {"a.py": b"\xff\x00"}, "run_state": safety.RunState.RUNNING, "tup": (1, 2)}
+        with self.assertRaises(TypeError):
+            json.dumps(src)
+        dup = session_store.snapshot(src)
+        self.assertEqual(dup["manifest"]["a.py"], b"\xff\x00")
+        self.assertEqual(dup["tup"], (1, 2))
+        self.assertIsInstance(dup["run_state"], safety.RunState)
+        dup["manifest"]["b.py"] = b"x"
+        self.assertNotIn("b.py", src["manifest"])
 
 
 if __name__ == "__main__":

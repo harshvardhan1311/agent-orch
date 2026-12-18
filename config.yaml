@@ -81,6 +81,10 @@ optimizer:
   fidelity_check: true
   max_questions: 3
 model_presets:
+  auto_exclude_substrings:
+  - -free
+  - 3.8-flash
+  - 2.5-flash-lite
   brain:
   - google/gemini-3-flash-preview
   - nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
