@@ -74,7 +74,7 @@ chains:
   - nvidia/nvidia/nemotron-3.5-lightning-30b-a3b
 optimizer:
   # Default off per Phase 5c live eval (planner tokens rose 668->1231 on active runs, +6-20s latency)
-  mode: "off"
+  mode: 'off'
   model: auto
   timeout_sec: 30
   min_chars: 400
