@@ -110,3 +110,8 @@ model_presets:
   - nvidia/mistralai/mistral-large-4-1t-a52b
   - nvidia/moonshotai/kimi-k3.1-pro
   - opencode/big-pickle
+retention:
+  logs_days: 14
+  outputs_days: 14
+  backups_days: 30
+  attachments_days: 7

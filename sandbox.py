@@ -650,3 +650,173 @@ def cleanup_partial_work(ws: str | Path, run_id: str = "", agent_id: str = "") -
         tgt = base
     if tgt.is_dir():
         _rmtree_win(tgt)
+
+
+DEFAULT_RETENTION = {
+    "logs_days": 14,
+    "outputs_days": 14,
+    "backups_days": 30,
+    "attachments_days": 7,
+}
+
+
+def retention_config(cfg: dict | None = None) -> dict[str, int]:
+    """Read artifact retention periods (days) from config.yaml with safe defaults."""
+    c = cfg if cfg is not None else runner.load_config()
+    raw = c.get("retention") if isinstance(c.get("retention"), dict) else {}
+    out: dict[str, int] = {}
+    for k, dv in DEFAULT_RETENTION.items():
+        val = raw.get(k, dv)
+        try:
+            out[k] = max(0, int(dv if val is None else val))
+        except (TypeError, ValueError):
+            out[k] = dv
+    return out
+
+
+def _dir_size_and_latest_mtime(target: Path) -> tuple[int, float]:
+    """Return total byte size and newest mtime across files inside target (or target itself)."""
+    if target.is_file():
+        st = target.stat()
+        return int(st.st_size), float(st.st_mtime)
+    total = 0
+    latest = float(target.stat().st_mtime)
+    for root, _, files in os.walk(target):
+        for fn in files:
+            fp = Path(root) / fn
+            try:
+                st = fp.stat()
+                total += int(st.st_size)
+                latest = max(latest, float(st.st_mtime))
+            except OSError:
+                pass
+    return total, latest
+
+
+def clean_workspace(
+    cwd: str | Path,
+    apply: bool = False,
+    ack_runs: list[str] | set[str] | None = None,
+    cfg: dict | None = None,
+) -> dict:
+    """Inspect or delete expired .orch/ and .agent-orch/ artifacts honoring retention and unapplied backup protection."""
+    ws = Path(cwd).expanduser().resolve()
+    orch_dir = (ws / ".orch").resolve()
+    ao_dir = (ws / ".agent-orch").resolve()
+    ret = retention_config(cfg)
+    now = time.time()
+
+    acknowledged: set[str] = {str(r).strip() for r in (ack_runs or []) if str(r).strip()}
+    sess_file = ao_dir / "session.json"
+    if sess_file.is_file():
+        try:
+            sdata = json.loads(sess_file.read_text(encoding="utf-8"))
+            if isinstance(sdata, dict):
+                cur_run = str(sdata.get("run_id") or "").strip()
+                out_sec = sdata.get("output") if isinstance(sdata.get("output"), dict) else {}
+                if cur_run and out_sec.get("applied"):
+                    acknowledged.add(cur_run)
+                for r in sdata.get("applied_runs") or []:
+                    if str(r).strip():
+                        acknowledged.add(str(r).strip())
+                for r in sdata.get("acknowledged_runs") or []:
+                    if str(r).strip():
+                        acknowledged.add(str(r).strip())
+        except (OSError, ValueError):
+            pass
+
+    def _safe_under_allowed(cand: Path) -> bool:
+        try:
+            rc = cand.resolve()
+        except OSError:
+            return False
+        if orch_dir.exists() and rc.is_relative_to(orch_dir) and rc != orch_dir:
+            return True
+        if ao_dir.exists() and (
+            rc.is_relative_to(ao_dir / "logs")
+            or rc.is_relative_to(ao_dir / "outputs")
+        ):
+            return rc not in (ao_dir, ao_dir / "logs", ao_dir / "outputs")
+        return False
+
+    candidates: list[dict] = []
+    protected_backups: list[dict] = []
+
+    def _consider(kind: str, target: Path, max_days: int, run_id: str = "") -> None:
+        if not target.exists() or not _safe_under_allowed(target):
+            return
+        sz, latest_mtime = _dir_size_and_latest_mtime(target)
+        age_days = max(0.0, (now - latest_mtime) / 86400.0)
+        rel = target.resolve().relative_to(ws).as_posix()
+        if kind == "backups":
+            ack_marker = (target / ".acknowledged").is_file() or (target / ".applied").is_file()
+            is_acked = bool(run_id and run_id in acknowledged) or ack_marker
+            if not is_acked:
+                protected_backups.append({
+                    "path": rel,
+                    "run_id": run_id,
+                    "bytes": sz,
+                    "age_days": round(age_days, 2),
+                    "reason": "backup belongs to unapplied/unacknowledged run",
+                })
+                return
+        if age_days >= float(max_days):
+            candidates.append({
+                "kind": kind,
+                "path": rel,
+                "abs_path": str(target.resolve()),
+                "bytes": sz,
+                "age_days": round(age_days, 2),
+            })
+
+    logs_dir = ao_dir / "logs"
+    if logs_dir.is_dir():
+        for entry in sorted(logs_dir.iterdir()):
+            if entry.is_file():
+                _consider("logs", entry, ret["logs_days"])
+
+    for out_dir in (orch_dir / "outputs", orch_dir / "partial", ao_dir / "outputs"):
+        if out_dir.is_dir():
+            for entry in sorted(out_dir.iterdir()):
+                _consider("outputs", entry, ret["outputs_days"])
+
+    att_dir = orch_dir / "attachments"
+    if att_dir.is_dir():
+        for entry in sorted(att_dir.iterdir()):
+            _consider("attachments", entry, ret["attachments_days"])
+
+    bak_dir = orch_dir / "backup"
+    if bak_dir.is_dir():
+        for entry in sorted(bak_dir.iterdir()):
+            if entry.is_dir():
+                _consider("backups", entry, ret["backups_days"], run_id=entry.name)
+
+    deleted: list[dict] = []
+    errors: list[str] = []
+    reclaimed = 0
+    if apply:
+        for item in candidates:
+            tgt = Path(item["abs_path"])
+            if not _safe_under_allowed(tgt):
+                continue
+            try:
+                if tgt.is_dir():
+                    _rmtree_win(tgt)
+                elif tgt.is_file():
+                    tgt.unlink(missing_ok=True)
+                deleted.append({"kind": item["kind"], "path": item["path"], "bytes": item["bytes"], "age_days": item["age_days"]})
+                reclaimed += int(item["bytes"])
+            except OSError as exc:
+                errors.append(f"{item['path']}: {redact.redact_secrets(str(exc))}")
+
+    public_candidates = [{"kind": c["kind"], "path": c["path"], "bytes": c["bytes"], "age_days": c["age_days"]} for c in candidates]
+    return {
+        "dry_run": not apply,
+        "cwd": str(ws),
+        "retention": ret,
+        "would_delete": public_candidates if not apply else [],
+        "deleted": deleted,
+        "protected_backups": protected_backups,
+        "reclaimed_bytes": reclaimed if apply else sum(c["bytes"] for c in candidates),
+        "errors": errors,
+    }

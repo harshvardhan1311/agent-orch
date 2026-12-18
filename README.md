@@ -70,6 +70,19 @@ When enabled (`auto` or `always` in `config.yaml` or Brain Settings), an optiona
 - **Path & Secret Protection:** Workspace file browsing/context APIs resolve symlinks inside the project root, block path traversal, and exclude sensitive files (`.env`, `*.pem`, `id_rsa`, etc.) by default. Secrets matching API key / CSRF patterns are redacted before reaching UI state or logs.
 - **No Unconfirmed Writes:** Drag-and-drop context uploads stay under `.orch/attachments/`. Workspace edits from Race or Split integration are applied only after explicit user confirmation.
 
+## Threat model
+
+- **What the "sandbox" is:** A `git worktree` under `.orch/work/<run>/<agent>` (or a temp-directory file copy for non-git folders) created solely for parallel branch isolation and conflict detection during merge — **NOT** an OS, container, or filesystem sandbox.
+- **Worker permissions & OpenCode flags:** Live workers invoke `opencode run -m <model> --auto ...` under the **host user's OS permissions** (filesystem, processes, network). Verified on `opencode v2.5.0` via `opencode --help` and `opencode run --help`: `--auto` ("Auto-approve permissions that are not explicitly denied") is present, and `opencode` does **not** expose per-run CLI flags to restrict tools or paths (`--tools`/`--allow`/`--deny` do not exist; any external user config overrides remain **UNVERIFIED**).
+- **What `agent-orch` protects against:**
+  - Unapproved `verify_cmd` execution / shell injection: `shell=False` argv execution, shell metacharacter blocking (`& | > < ; \` $( ) ^ %`), default allow-list + per-project explicit UI approval, and fail-closed `WorkerContext`.
+  - Secret leakage in persisted logs, session state, SSE streams, diffs, `comp_report`, handoff summaries, and error messages (`redact.py`).
+  - Workspace path traversal via HTTP filesystem routes (`fs_utils.py`) and foreign-origin browser requests (`ui_server.py`).
+  - Accidental workspace clobbering during Apply: refuses failed verification unless overridden, detects files modified since baseline snapshot requiring per-file Overwrite, backs up overwritten files to `.orch/backup/<run>/`, and preserves CRLF/LF line endings.
+  - Unexpected real-workspace tampering by a worker: compares pre/post-run workspace file hashes and flags `"Needs attention: worker modified the real workspace"` listing affected paths.
+- **What `agent-orch` does NOT protect against:** A worker process reading or writing outside its assigned worktree or making network calls permitted by your OS account (workspace tampering is detected post-run, not prevented at the OS syscall boundary).
+- **Platform support (verified matrix):** Tested **only on Windows 11** (`Python 3.12.10`, `git version 2.50.1.windows.1`, `opencode v2.5.0`, Win32 Job Objects & `taskkill`). Linux/macOS execution paths are **UNVERIFIED**.
+
 ## Tests
 
 ```powershell

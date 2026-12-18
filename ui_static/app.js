@@ -742,6 +742,19 @@
       }
     }
 
+    const cbChip = $('callback-err-chip');
+    if (cbChip) {
+      const cbCnt = Number(st.callback_errors || 0);
+      if (cbCnt > 0) {
+        cbChip.hidden = false;
+        cbChip.textContent = `Callbacks: ${cbCnt} err`;
+        cbChip.title = `${cbCnt} background callback error(s) were caught and logged.`;
+      } else {
+        cbChip.hidden = true;
+        cbChip.textContent = '';
+      }
+    }
+
     const link = (st.brain && st.brain.link) || {};
     const linkChip = $('brain-link-chip');
     const linkTxt = $('brain-link-text');
@@ -2321,7 +2334,9 @@
       if (comp && items.length) {
         const failedItems = items.filter((r) => !r.verify_passed);
         const unresolvedC = (comp.conflicts || []).filter((c) => !c.resolution);
-        const hasIssues = failedItems.length > 0 || unresolvedC.length > 0 || comp.overall !== 'PASS' || st.run_state === 'Error' || st.run_state === 'Needs attention';
+        const tFiles = comp.tampered_files || [];
+        const hasTamper = Boolean(comp.tamper_detected || tFiles.length);
+        const hasIssues = hasTamper || failedItems.length > 0 || unresolvedC.length > 0 || comp.overall !== 'PASS' || st.run_state === 'Error' || st.run_state === 'Needs attention';
         const oCard = C.make('section', 'final-outcome-card' + (hasIssues ? ' has-issues' : ''));
         oCard.setAttribute('aria-label', 'Run outcome summary');
         const oHead = C.make('div', 'final-outcome-head');
@@ -2330,11 +2345,13 @@
           return fk || 'error';
         }))];
         const stagedCnt = (out.apply_files || comp.staged_files || []).length;
-        const headline = failedItems.length
-          ? `${failedItems.length} of ${items.length} agent${items.length === 1 ? '' : 's'} failed${kindLabels.length ? `: ${kindLabels.join(', ')}` : ''}. ${stagedCnt ? 'Review issues before applying.' : 'Nothing to apply.'}`
-          : (unresolvedC.length
-            ? `${unresolvedC.length} unresolved merge conflict(s). Nothing ready to apply.`
-            : `All ${items.length} agent${items.length === 1 ? '' : 's'} passed. ${stagedCnt ? `${stagedCnt} file(s) ready to apply.` : (comp.summary || 'Complete.')}`);
+        const headline = hasTamper
+          ? `Needs attention: worker modified the real workspace (${tFiles.join(', ')})`
+          : (failedItems.length
+            ? `${failedItems.length} of ${items.length} agent${items.length === 1 ? '' : 's'} failed${kindLabels.length ? `: ${kindLabels.join(', ')}` : ''}. ${stagedCnt ? 'Review issues before applying.' : 'Nothing to apply.'}`
+            : (unresolvedC.length
+              ? `${unresolvedC.length} unresolved merge conflict(s). Nothing ready to apply.`
+              : `All ${items.length} agent${items.length === 1 ? '' : 's'} passed. ${stagedCnt ? `${stagedCnt} file(s) ready to apply.` : (comp.summary || 'Complete.')}`));
         oHead.appendChild(C.makeStatusChip(hasIssues ? 'warn' : 'pass', hasIssues ? 'Finished with issues' : 'PASS'));
         oHead.appendChild(C.make('strong', '', headline));
         oCard.appendChild(oHead);
@@ -2704,6 +2721,7 @@
       if (d.review_error !== undefined) app.state.brain.review_error = d.review_error;
       if (d.brain_link) app.state.brain.link = d.brain_link;
       if (d.is_git_repo !== undefined) app.state.is_git_repo = d.is_git_repo;
+      if (d.callback_errors !== undefined) app.state.callback_errors = d.callback_errors;
       if (app.state.run_state === 'Comparing') app.outputTab = 'verdict';
       renderTopbar();
       renderBrainPane();

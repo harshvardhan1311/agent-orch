@@ -118,6 +118,7 @@ def _default_agent(slot: int, agent_id: str | None = None) -> dict:
         "task_id": "",
         "started_at": None,
         "duration_sec": 0.0,
+        "callback_errors": 0,
         "logs": [],
         "log_count": 0,
         "files_changed": [],
@@ -198,6 +199,7 @@ class SessionStore:
         self._owns_lock = False
         self._closed = False
         self._threads: set[threading.Thread] = set()
+        self._seen_cb_errors: set[str] = set()
         if not _ATEXIT_REGISTERED:
             atexit.register(safety.release_all_held_locks)
             _ATEXIT_REGISTERED = True
@@ -311,6 +313,8 @@ class SessionStore:
             "retry_counts": {},
             "run_retry_count": 0,
             "attempt_group": 1,
+            "callback_errors": 0,
+            "applied_runs": [],
             "approved_verify_cmds": [],
             "run_base_commit": "",
             "run_base_hashes": {},
@@ -439,11 +443,21 @@ class SessionStore:
                 safe_payload = dict(safe_payload, state_seq=int(self._state.get("state_seq") or 0))
             raw = json.dumps(safe_payload)
             dead = []
+            cb_inc = 0
             for loop, q in list(self._listeners):
                 try:
                     loop.call_soon_threadsafe(_enqueue_sse, q, {"event": event, "data": raw})
-                except Exception:
+                except Exception as exc:
                     dead.append((loop, q))
+                    if "closed" not in str(exc).lower() and not getattr(loop, "is_closed", lambda: False)():
+                        cb_inc += 1
+                        safe_e = redact.redact_secrets(f"{type(exc).__name__}: {exc}")
+                        sig = f"sse_emit:{safe_e}"
+                        if sig not in self._seen_cb_errors:
+                            self._seen_cb_errors.add(sig)
+                            _LOG.warning("SSE listener callback failed: %s", safe_e)
+            if cb_inc:
+                self._state["callback_errors"] = int(self._state.get("callback_errors") or 0) + cb_inc
             for item in dead:
                 self._listeners.discard(item)
             self._state_cv.notify_all()
@@ -461,6 +475,7 @@ class SessionStore:
                 "attention_pane": self._state["attention_pane"],
                 "brain_link": dict(self._state["brain"]["link"]),
                 "is_git_repo": self._state.get("is_git_repo", False),
+                "callback_errors": int(self._state.get("callback_errors") or 0),
             }
         self._emit("run.state", payload)
 
@@ -858,7 +873,8 @@ class SessionStore:
             "comp_mode": mode,
             "auto_approve": False,
             "auto_retry": False,
-            "max_retries": 2,
+            "max_retries": safety.runtime_limits(runner.load_config())["max_retries"],
+            "callback_errors": 0,
             "optimizer_mode": "auto",
             "optimizer_model": "auto",
             "timeout_defaults": failover.resolve_timeouts(),
@@ -2068,6 +2084,7 @@ class SessionStore:
                         "task_id": uuid.uuid4().hex[:8],
                         "started_at": None,
                         "duration_sec": 0.0,
+        "callback_errors": 0,
                         "logs": [],
                         "log_count": 0,
                         "files_changed": [],
@@ -2104,6 +2121,9 @@ class SessionStore:
             self._state["run_state"] = "Running"
             self._state["attention_pane"] = "agents"
             self._state["banner_error"] = None
+            self._state["callback_errors"] = 0
+            for a_rst in self._state["agents"]:
+                a_rst["callback_errors"] = 0
             self._persist()
             ag_snaps = [_strip_transient_agent(a) for a in self._state["agents"]]
             target_ids = [r.get("agent_id") for r in use_rows if r.get("agent_id")]
@@ -2284,6 +2304,7 @@ class SessionStore:
                         "last_activity_ts": attempt_started,
                         "timeout_limit": hard_cap,
                         "duration_sec": 0.0,
+        "callback_errors": 0,
                         "logs": [],
                         "log_count": 0,
                         "verify_exit_code": None,
@@ -2537,11 +2558,15 @@ class SessionStore:
                 with self._lock:
                     a = next((x for x in self._state["agents"] if x["id"] == agent_id), None)
                     if a:
+                        cb_err_delta = int(receipt.get("callback_errors") or 0)
+                        if cb_err_delta:
+                            self._state["callback_errors"] = int(self._state.get("callback_errors") or 0) + cb_err_delta
                         hist = list(a.get("attempt_history") or [])
                         hist.append(attempt_entry)
                         a.update({
                             "status": "retrying" if should_retry else r_st,
                             "duration_sec": receipt.get("duration_sec", 0.0),
+                            "callback_errors": int(a.get("callback_errors") or 0) + cb_err_delta,
                             "model_used": next_model if should_retry else used_m,
                             "files_changed": files_changed,
                             "deleted_files": sb_metrics.get("deleted_files") or [],
@@ -2793,7 +2818,34 @@ class SessionStore:
                 return
             raise
 
+        with self._lock:
+            base_hashes = dict(self._state.get("run_base_hashes") or {})
+        tampered_files: list[str] = []
+        if base_hashes and self.cwd.is_dir():
+            cur_disk = sandbox._scan_dir_files(self.cwd)
+            cur_hashes = {rel: hashlib.sha256(b).hexdigest() for rel, b in cur_disk.items()}
+            for rel in sorted(set(base_hashes.keys()) | set(cur_hashes.keys())):
+                if base_hashes.get(rel) != cur_hashes.get(rel):
+                    tampered_files.append(redact.redact_secrets(rel))
+        if tampered_files:
+            t_list = tampered_files[:50]
+            comp["tamper_detected"] = True
+            comp["tampered_files"] = t_list
+            comp["tamper_warning"] = "Needs attention: worker modified the real workspace"
+            comp["overall"] = safety.CompOverall.NEEDS_ATTENTION
+            comp["summary"] = redact.redact_secrets(
+                f"Needs attention: worker modified the real workspace ({len(t_list)} file(s): {', '.join(t_list[:5])}{'...' if len(t_list) > 5 else ''})"
+            )
+
         comp_report = comp_engine.build_comp_report(comp, agents_snap, prompt, acceptance_criteria=acc_criteria)
+        if tampered_files:
+            t_list = list(comp.get("tampered_files") or [])
+            comp_report["tamper_detected"] = True
+            comp_report["tamper_warning"] = comp["tamper_warning"]
+            comp_report["tampered_files"] = t_list
+            risks = list(comp_report.get("risks") or [])
+            risks.insert(0, redact.redact_secrets(f"Needs attention: worker modified the real workspace: {', '.join(t_list[:10])}"))
+            comp_report["risks"] = risks[:12]
 
         with self._lock:
             row_map = {r["agent_id"]: r for r in (comp.get("rows") or comp.get("candidates") or [])}
@@ -2942,7 +2994,22 @@ class SessionStore:
                     "agent_name": target_name,
                     "reason": reason_txt,
                     "tier": retry_tier,
+                    "tampered_files": list(comp.get("tampered_files") or []),
                 }
+                if comp.get("tamper_detected"):
+                    t_files = list(comp.get("tampered_files") or [])
+                    t_reason = redact.redact_secrets(
+                        f"Needs attention: worker modified the real workspace ({', '.join(t_files[:8])}{'...' if len(t_files) > 8 else ''})"
+                    )
+                    self._state["run_state"] = safety.RunState.NEEDS_ATTENTION
+                    self._state["brain"]["review_status"] = "Needs attention: worker modified the real workspace"
+                    self._state["banner_error"] = {
+                        "agent_id": target_id,
+                        "agent_name": "Workspace guard",
+                        "reason": t_reason,
+                        "tier": retry_tier,
+                        "tampered_files": t_files,
+                    }
                 self._state["attention_pane"] = target_id or "output"
                 if self._state.get("auto_retry") and target_id and target_ag:
                     cnt = int(self._state.get("retry_counts", {}).get(target_id, 0))
@@ -3303,6 +3370,10 @@ class SessionStore:
                 base_hashes=b_hashes,
             )
             bak_rel = f".orch/backup/{run_id}" if bak_dir.is_dir() else ""
+            applied_runs = list(self._state.get("applied_runs") or [])
+            if run_id and run_id not in applied_runs:
+                applied_runs.append(run_id)
+            self._state["applied_runs"] = applied_runs[-50:]
             self._state["output"]["applied"] = True
             self._state["output"]["backup_dir"] = bak_rel
             self._persist()

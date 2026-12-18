@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import cli
 import failover
 import model_config
 import plan_engine
@@ -407,6 +408,147 @@ class CoreUnitTests(unittest.TestCase):
         self.assertIsInstance(dup["run_state"], safety.RunState)
         dup["manifest"]["b.py"] = b"x"
         self.assertNotIn("b.py", src["manifest"])
+
+    def test_d2_real_workspace_tamper_detection(self) -> None:
+        ws = self.tmp / "tamper_ws"
+        ws.mkdir(parents=True, exist_ok=True)
+        _git(["init"], ws)
+        _git(["config", "user.name", "Test"], ws)
+        _git(["config", "user.email", "test@local"], ws)
+        (ws / "app.py").write_text("X = 1\n", encoding="utf-8")
+        _git(["add", "app.py"], ws)
+        _git(["commit", "-m", "init"], ws)
+
+        st = session_store.SessionStore(str(ws))
+        try:
+            def tamper_worker(*args, **kwargs):
+                # Mutate the REAL workspace path outside the isolated sandbox
+                (ws / "app.py").write_text("X = 999\n", encoding="utf-8")
+                (ws / "sneaky.txt").write_text("tampered\n", encoding="utf-8")
+                sb_cwd = Path(kwargs.get("cwd") or ws)
+                (sb_cwd / "clean.txt").write_text("ok\n", encoding="utf-8")
+                return {
+                    "task_id": kwargs.get("task_id") or "t1",
+                    "tier": "fast",
+                    "model_used": "fake/m",
+                    "status": "pass",
+                    "duration_sec": 0.1,
+                    "files_changed": ["clean.txt"],
+                    "out_of_scope_files": [],
+                    "diff_stat": "",
+                    "diff_preview": "",
+                    "verify_exit_code": 0,
+                    "verify_error_tail": "",
+                    "log_path": "",
+                    "callback_errors": 0,
+                }
+
+            with unittest.mock.patch.object(runner, "run_worker", side_effect=tamper_worker):
+                with st._lock:
+                    st._state["brain"]["active_prompt"] = "Write clean.txt"
+                    st._state["brain"]["plan"] = {
+                        "approved": False,
+                        "rows": [{"id": "agent-1", "title": "Core", "role": "Core", "agent_id": "agent-1", "model": "Auto", "subtask": "Write clean.txt", "target_files": ["clean.txt"], "verify_cmd": "", "depends_on": []}],
+                    }
+                st.approve_plan()
+                final = st.wait_for(
+                    lambda s: s["brain"]["stage"] == "Final" and s["run_state"] in ("Done", "Needs attention", "Error"),
+                    timeout=15.0,
+                )
+            self.assertEqual(final["run_state"], "Needs attention")
+            comp = final["comp_result"]
+            self.assertTrue(comp["tamper_detected"])
+            self.assertIn("Needs attention: worker modified the real workspace", comp["tamper_warning"])
+            self.assertIn("Needs attention: worker modified the real workspace", comp["summary"])
+            self.assertIn("app.py", comp["tampered_files"])
+            self.assertIn("sneaky.txt", comp["tampered_files"])
+            self.assertIn("Needs attention: worker modified the real workspace", final["brain"]["review_status"])
+            self.assertIn("app.py", final["banner_error"]["tampered_files"])
+        finally:
+            st.close()
+
+    def test_d4_callback_errors_logged_redacted_and_counted(self) -> None:
+        ws = self.tmp / "cb_ws"
+        ws.mkdir(parents=True, exist_ok=True)
+        def bad_cb(_chunk: str) -> None:
+            raise RuntimeError("boom with sk-SecretCbKey1234567890")
+
+        with self.assertLogs("agent_orch.runner", level="WARNING") as cm:
+            rec = runner.run_worker(
+                "Simple fake work [FAKE_DELAY=0.01]",
+                str(ws),
+                log_callback=bad_cb,
+                context=safety.WorkerContext(),
+            )
+        self.assertGreaterEqual(rec["callback_errors"], 2)
+        self.assertEqual(len(cm.output), 1)
+        self.assertNotIn("sk-SecretCbKey1234567890", cm.output[0])
+        self.assertIn("[REDACTED]", cm.output[0])
+
+        st = session_store.SessionStore(str(ws))
+        try:
+            bad_loop = unittest.mock.MagicMock()
+            bad_loop.is_closed.return_value = False
+            bad_loop.call_soon_threadsafe.side_effect = RuntimeError("queue exploded sk-SecretSseKey1234567890")
+            st._listeners.add((bad_loop, unittest.mock.MagicMock()))
+            with self.assertLogs("agent_orch.session_store", level="WARNING") as cm2:
+                st._emit("agent.log", {"chunk": "hello"})
+            self.assertEqual(len(cm2.output), 1)
+            self.assertNotIn("sk-SecretSseKey1234567890", cm2.output[0])
+            self.assertEqual(st.get_state()["callback_errors"], 1)
+        finally:
+            st.close()
+
+    def test_d5_orch_clean_dry_run_apply_and_unapplied_backup_protection(self) -> None:
+        from typer.testing import CliRunner
+
+        ws = self.tmp / "clean_ws"
+        (ws / ".agent-orch" / "logs").mkdir(parents=True, exist_ok=True)
+        (ws / ".orch" / "outputs" / "old_out").mkdir(parents=True, exist_ok=True)
+        (ws / ".orch" / "attachments" / "s1").mkdir(parents=True, exist_ok=True)
+        (ws / ".orch" / "backup" / "unapplied_r1").mkdir(parents=True, exist_ok=True)
+        (ws / ".orch" / "backup" / "applied_r2").mkdir(parents=True, exist_ok=True)
+
+        old_log = ws / ".agent-orch" / "logs" / "old.log"
+        old_out = ws / ".orch" / "outputs" / "old_out" / "f.txt"
+        old_att = ws / ".orch" / "attachments" / "s1" / "drop.txt"
+        bak_unapplied = ws / ".orch" / "backup" / "unapplied_r1" / "app.py"
+        bak_applied = ws / ".orch" / "backup" / "applied_r2" / "app.py"
+        src_keep = ws / "src_keep.txt"
+        sess_file = ws / ".agent-orch" / "session.json"
+
+        for f in (old_log, old_out, old_att, bak_unapplied, bak_applied, src_keep):
+            f.write_text("data\n", encoding="utf-8")
+        sess_file.write_text(json.dumps({"run_id": "cur_r", "applied_runs": ["applied_r2"], "output": {"applied": False}}), encoding="utf-8")
+
+        stale_ts = time.time() - (45 * 86400)
+        for f in (old_log, old_out, old_att, bak_unapplied, bak_applied, src_keep):
+            os.utime(f, (stale_ts, stale_ts))
+        for d in (old_out.parent, old_att.parent, bak_unapplied.parent, bak_applied.parent):
+            os.utime(d, (stale_ts, stale_ts))
+
+        cli_runner = CliRunner()
+        r_dry = cli_runner.invoke(cli.app, ["clean", "--cwd", str(ws)])
+        self.assertEqual(r_dry.exit_code, 0, r_dry.output)
+        dry_data = json.loads(r_dry.output)
+        self.assertTrue(dry_data["dry_run"])
+        self.assertTrue(old_log.exists())
+        self.assertTrue(bak_applied.exists())
+        self.assertTrue(bak_unapplied.exists())
+        self.assertEqual([b["run_id"] for b in dry_data["protected_backups"]], ["unapplied_r1"])
+
+        r_apply = cli_runner.invoke(cli.app, ["clean", "--cwd", str(ws), "--apply"])
+        self.assertEqual(r_apply.exit_code, 0, r_apply.output)
+        app_data = json.loads(r_apply.output)
+        self.assertFalse(app_data["dry_run"])
+        self.assertFalse(old_log.exists())
+        self.assertFalse(old_out.exists())
+        self.assertFalse(old_att.exists())
+        self.assertFalse(bak_applied.exists())
+        # Protected unapplied backup, session.json, and source files MUST remain intact
+        self.assertTrue(bak_unapplied.exists())
+        self.assertTrue(src_keep.exists())
+        self.assertTrue(sess_file.exists())
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ import typer
 import model_config
 import runner
 import safety
+import sandbox
 
 app = typer.Typer(help="Local Master-Worker Agent Orchestrator CLI.")
 
@@ -101,6 +102,19 @@ def mcp_config() -> None:
         }
     }
     typer.echo(json.dumps(payload, indent=2))
+
+
+@app.command()
+def clean(
+    cwd: str = typer.Option(".", "--cwd", help="Workspace directory to inspect or clean."),
+    apply: bool = typer.Option(False, "--apply", help="Delete expired artifacts (default is --dry-run)."),
+    dry_run: bool = typer.Option(True, "--dry-run/--no-dry-run", help="Preview deletions without removing files."),
+    ack: list[str] | None = typer.Option(None, "--ack", help="Run ID(s) to acknowledge so old backups may be pruned."),
+) -> None:
+    """Inspect or remove expired .orch/ and .agent-orch/ artifacts honoring retention limits."""
+    do_apply = bool(apply)
+    res = sandbox.clean_workspace(cwd=cwd, apply=do_apply, ack_runs=ack)
+    typer.echo(json.dumps(res, indent=2))
 
 
 if __name__ == "__main__":

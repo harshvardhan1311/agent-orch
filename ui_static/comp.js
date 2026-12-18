@@ -235,6 +235,9 @@ window.OrchComp = (() => {
     const unresolvedConflicts = conflicts.filter((c) => !c.resolution);
     const resolvedConflicts = conflicts.filter((c) => Boolean(c.resolution));
     unresolvedConflicts.forEach((c) => issues.push({ kind: 'conflict', conflict: c }));
+    if (comp.tamper_detected || (comp.tampered_files || []).length) {
+      issues.unshift({ kind: 'tamper', files: comp.tampered_files || [] });
+    }
     if (comp.integrated_verify_passed === false && !unresolvedConflicts.length && !(comp.rows || []).some((r) => !r.verify_passed)) {
       issues.push({ kind: 'int_verify' });
     }
@@ -253,7 +256,12 @@ window.OrchComp = (() => {
 
       issues.forEach((iss) => {
         const item = make('div', 'attention-item');
-        if (iss.kind === 'fail_agent') {
+        if (iss.kind === 'tamper') {
+          const filesTxt = (iss.files || []).join(', ');
+          const lbl = make('span', 'attention-text mono', `Needs attention: worker modified the real workspace${filesTxt ? ` (${filesTxt})` : ''}`);
+          lbl.title = filesTxt || 'Real workspace changed outside Apply';
+          item.appendChild(lbl);
+        } else if (iss.kind === 'fail_agent') {
           const r = iss.row;
           const fk = String(r.failure_kind || '');
           const reasonMsg = fk === 'rate_limit'

@@ -1,6 +1,7 @@
 """OpenCode CLI worker runner with streaming logs, scoped git diff, fake mode, and verification."""
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -39,6 +40,16 @@ _FATAL_OUTPUT_RE = re.compile(
     r"is no longer available|please retry in \d+[hm]|invalid api key|authentication failed|model_not_found)",
     re.I,
 )
+_LOG = logging.getLogger("agent_orch.runner")
+
+
+def _record_callback_error(exc: Exception, label: str, seen: set[str], counter: list[int]) -> None:
+    counter[0] += 1
+    safe_err = redact.redact_secrets(f"{type(exc).__name__}: {exc}")
+    key = f"{label}:{safe_err}"
+    if key not in seen:
+        seen.add(key)
+        _LOG.warning("Worker %s callback failed: %s", label, safe_err)
 
 
 def _build_opencode_cmd(binary: str, model: str, attach_url: str, auto: bool = False) -> list[str]:
@@ -527,6 +538,7 @@ def _run_fake_worker(
     timeout: int,
     idle_timeout: int = 120,
     activity_callback: Callable[[float], None] | None = None,
+    cb_errors: list[int] | None = None,
 ) -> tuple[str, str, bool]:
     delay_m = _FAKE_DELAY_RE.search(task_spec)
     delay = float(delay_m.group(1)) if delay_m else float(os.environ.get("ORCH_FAKE_DELAY", "0.06"))
@@ -534,6 +546,8 @@ def _run_fake_worker(
         f"[fake-opencode] model={model} cwd={cwd_path}",
         f"[fake-opencode] task={task_spec.splitlines()[0][:120]}",
     ]
+    cb_cnt = cb_errors if cb_errors is not None else [0]
+    seen_cb_errs: set[str] = set()
     with log_path.open("w", encoding="utf-8", buffering=1) as logf:
         last_emit_wall = [time.time()]
 
@@ -545,13 +559,13 @@ def _run_fake_worker(
             if activity_callback:
                 try:
                     activity_callback(last_emit_wall[0])
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _record_callback_error(exc, "activity", seen_cb_errs, cb_cnt)
             if log_callback:
                 try:
                     log_callback(safe)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _record_callback_error(exc, "log", seen_cb_errs, cb_cnt)
 
         for ln in lines:
             emit(ln + "\n")
@@ -694,6 +708,7 @@ def run_worker(
             "idle_timed_out": idle_timed_out,
             "timeout_limit": t_limit,
             "idle_limit": idle_limit,
+            "callback_errors": int(cb_errors[0]),
         }
 
     if not cwd_path.is_dir():
@@ -717,6 +732,7 @@ def run_worker(
     idle_cap = max(0, int(idle_timeout_sec if idle_timeout_sec is not None else cfg.get("idle_timeout_sec", 120)))
     fatal_err = ""
     idle_timed_out = False
+    cb_errors = [0]
 
     if is_fake:
         status, fatal_err, idle_timed_out = _run_fake_worker(
@@ -730,6 +746,7 @@ def run_worker(
             timeout,
             idle_timeout=idle_cap,
             activity_callback=activity_callback,
+            cb_errors=cb_errors,
         )
     else:
         attach_url = str(cfg.get("attach_url", "")).strip()
@@ -738,6 +755,7 @@ def run_worker(
         lock = threading.Lock()
         abort_reason: list[str] = []
         last_activity = [time.monotonic()]
+        seen_cb_errs: set[str] = set()
         with log_path.open("w", encoding="utf-8", buffering=1) as logf:
             def pump(stream, prefix=""):
                 try:
@@ -752,13 +770,13 @@ def run_worker(
                         if activity_callback:
                             try:
                                 activity_callback(time.time())
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                _record_callback_error(exc, "activity", seen_cb_errs, cb_errors)
                         if log_callback:
                             try:
                                 log_callback(clean)
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                _record_callback_error(exc, "log", seen_cb_errs, cb_errors)
                 except (OSError, ValueError):
                     pass
 
