@@ -8,7 +8,7 @@ import warnings
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-SESSION_STORE_LINE_BUDGET = 3345  # Exact post-F2 size of session_store.py; zero growth allowed.
+SESSION_STORE_LINE_BUDGET = 3286  # Strict Phase I ratchet (down from 3345): must never grow.
 LARGE_MODULE_LINE_LIMIT = 1200
 
 STATIC_HELPERS = {

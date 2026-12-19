@@ -1580,17 +1580,7 @@ class SessionStore:
                 comp = comp_engine.compare_race(str(self.cwd), agents_for_cmp, winner_id=select_winner, run_id=self._state.get("run_id") or "")
                 prompt = self._state["brain"].get("active_prompt") or ""
                 comp_report = comp_engine.build_comp_report(comp, agents_for_cmp, prompt)
-                self._state["comp_result"] = comp
-                self._state["comp_report"] = comp_report
-                self._state["output"]["verdict"] = comp["summary"]
-                self._state["output"]["diff"] = comp.get("diff") or ""
-                self._state["output"]["staged_unverified"] = bool(comp.get("staged_unverified", False))
-                self._state["output"]["staged_files"] = [
-                    {"path": f["path"], "size": f["size"], "deleted": f.get("deleted", False), "verified": bool(f.get("verified", True))}
-                    for f in comp.get("staged_files") or []
-                ]
-                self._state["output"]["apply_files"] = [f["path"] for f in comp.get("staged_files") or []]
-                self._state["output"]["applied"] = False
+                apply_service.sync_comp_output_state(self._state, comp, comp_report, include_verify_log=False)
                 self._persist()
                 comp_snap = json.loads(json.dumps(comp))
                 rep_snap = json.loads(json.dumps(comp_report))
@@ -2853,20 +2843,7 @@ class SessionStore:
                 if a["id"] in row_map and row_map[a["id"]].get("retry_feedback"):
                     a["retry_feedback"] = row_map[a["id"]]["retry_feedback"]
                     updated_agents.append(_strip_transient_agent(a))
-            self._state["comp_result"] = comp
-            self._state["comp_report"] = comp_report
-            self._state["output"]["verdict"] = comp["summary"]
-            self._state["output"]["diff"] = comp.get("diff") or ""
-            self._state["output"]["verify_log"] = comp.get("verify_log") or ""
-            staged = comp.get("staged_files") or []
-            staged_unverified = bool(comp.get("staged_unverified", False))
-            self._state["output"]["staged_unverified"] = staged_unverified
-            self._state["output"]["staged_files"] = [
-                {"path": s["path"], "size": s.get("size", 0), "deleted": s.get("deleted", False), "verified": bool(s.get("verified", not staged_unverified))}
-                for s in staged
-            ]
-            self._state["output"]["apply_files"] = [s["path"] for s in staged]
-            self._state["output"]["applied"] = False
+            apply_service.sync_comp_output_state(self._state, comp, comp_report, include_verify_log=True)
             self._state["brain"]["review_status"] = "Brain reviewing..."
             attempt_grp = int(self._state.get("attempt_group") or 1)
             self._persist()
@@ -3092,20 +3069,7 @@ class SessionStore:
         comp_report = comp_engine.build_comp_report(updated_comp, agents_snap, prompt)
 
         with self._lock:
-            self._state["comp_result"] = updated_comp
-            self._state["comp_report"] = comp_report
-            self._state["output"]["verdict"] = updated_comp["summary"]
-            self._state["output"]["diff"] = updated_comp.get("diff") or ""
-            self._state["output"]["verify_log"] = updated_comp.get("verify_log") or ""
-            staged = updated_comp.get("staged_files") or []
-            staged_unverified = bool(updated_comp.get("staged_unverified", False))
-            self._state["output"]["staged_unverified"] = staged_unverified
-            self._state["output"]["staged_files"] = [
-                {"path": s["path"], "size": s.get("size", 0), "deleted": s.get("deleted", False), "verified": bool(s.get("verified", not staged_unverified))}
-                for s in staged
-            ]
-            self._state["output"]["apply_files"] = [s["path"] for s in staged]
-            self._state["output"]["applied"] = False
+            apply_service.sync_comp_output_state(self._state, updated_comp, comp_report, include_verify_log=True)
             unresolved = [c for c in (updated_comp.get("conflicts") or []) if c.get("resolution") is None]
             self._persist()
             comp_snap = json.loads(json.dumps(updated_comp))
@@ -3269,10 +3233,9 @@ class SessionStore:
         with self._lock:
             comp = self._state.get("comp_result") or {}
             staged = self._resolve_staged_locked() if comp else []
-            base_c = self._run_base_commit or self._state.get("run_base_commit") or ""
-            repo_r = self._run_repo_root or (sandbox.git_repo_root(self.cwd) if base_c else None)
-            b_manifest = snapshot(self._run_base_manifest) if (not base_c and self._run_base_manifest) else None
-            b_hashes = self._state.get("run_base_hashes") or None
+            base_c, repo_r, b_manifest, b_hashes = apply_service.resolve_apply_base(
+                self.cwd, self._state, self._run_base_commit, self._run_repo_root, self._run_base_manifest, snapshot
+            )
             return apply_service.build_apply_preview(self.cwd, self._state, staged, base_commit=base_c, repo_root=repo_r, base_manifest=b_manifest, base_hashes=b_hashes)
 
     def apply_output(
@@ -3285,10 +3248,9 @@ class SessionStore:
             raise ValueError("Confirmation required before applying changes to workspace")
         with self._lock:
             staged = self._resolve_staged_locked()
-            base_c = self._run_base_commit or self._state.get("run_base_commit") or ""
-            repo_r = self._run_repo_root or (sandbox.git_repo_root(self.cwd) if base_c else None)
-            b_manifest = snapshot(self._run_base_manifest) if (not base_c and self._run_base_manifest) else None
-            b_hashes = self._state.get("run_base_hashes") or None
+            base_c, repo_r, b_manifest, b_hashes = apply_service.resolve_apply_base(
+                self.cwd, self._state, self._run_base_commit, self._run_repo_root, self._run_base_manifest, snapshot
+            )
             applied, bak_rel = apply_service.apply_output(
                 self.cwd, self._state, staged, confirmed=confirmed, force_failed=force_failed,
                 overwrite_files=overwrite_files, base_commit=base_c, repo_root=repo_r, base_manifest=b_manifest, base_hashes=b_hashes,
@@ -3305,12 +3267,7 @@ class SessionStore:
 
     def save_output_file(self) -> dict:
         with self._lock:
-            text = redact.redact_secrets(self._state["output"].get("final_text") or self._state["output"].get("verdict") or "No output yet.")
-            out_dir = self.cwd / ".agent-orch" / "outputs"
-            out_dir.mkdir(parents=True, exist_ok=True)
-            fp = out_dir / f"output-{self._state['run_id']}.md"
-            fp.write_text(text, encoding="utf-8")
-        return {"path": str(fp)}
+            return apply_service.save_output_markdown(self.cwd, self._state, redact.redact_secrets)
 
     def read_full_log(self, agent_id: str) -> str:
         with self._lock:

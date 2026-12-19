@@ -278,3 +278,58 @@ def apply_output(
     state["output"]["applied"] = True
     state["output"]["backup_dir"] = bak_rel
     return applied, bak_rel
+
+
+def sync_comp_output_state(
+    state: dict,
+    comp: dict,
+    comp_report: dict,
+    include_verify_log: bool = True,
+) -> None:
+    """Synchronize comp_result, comp_report, and staged/output fields onto session state in place."""
+    state["comp_result"] = comp
+    state["comp_report"] = comp_report
+    state["output"]["verdict"] = comp["summary"]
+    state["output"]["diff"] = comp.get("diff") or ""
+    if include_verify_log:
+        state["output"]["verify_log"] = comp.get("verify_log") or ""
+    staged = comp.get("staged_files") or []
+    staged_unverified = bool(comp.get("staged_unverified", False))
+    state["output"]["staged_unverified"] = staged_unverified
+    state["output"]["staged_files"] = [
+        {
+            "path": s["path"],
+            "size": s.get("size", 0),
+            "deleted": s.get("deleted", False),
+            "verified": bool(s.get("verified", not staged_unverified if include_verify_log else True)),
+        }
+        for s in staged
+    ]
+    state["output"]["apply_files"] = [s["path"] for s in staged]
+    state["output"]["applied"] = False
+
+
+def resolve_apply_base(
+    cwd: Path,
+    state: dict,
+    run_base_commit: str,
+    run_repo_root: Path | None,
+    run_base_manifest: dict | None,
+    snapshot_fn: Callable,
+) -> tuple[str, Path | None, dict | None, dict | None]:
+    """Resolve base commit, repo root, manifest snapshot, and baseline hashes for apply/preview."""
+    base_c = run_base_commit or state.get("run_base_commit") or ""
+    repo_r = run_repo_root or (sandbox.git_repo_root(cwd) if base_c else None)
+    b_manifest = snapshot_fn(run_base_manifest) if (not base_c and run_base_manifest) else None
+    b_hashes = state.get("run_base_hashes") or None
+    return base_c, repo_r, b_manifest, b_hashes
+
+
+def save_output_markdown(cwd: Path, state: dict, redact_fn: Callable[[str], str]) -> dict:
+    """Persist redacted final/verdict markdown output under .agent-orch/outputs and return path."""
+    text = redact_fn(state["output"].get("final_text") or state["output"].get("verdict") or "No output yet.")
+    out_dir = cwd / ".agent-orch" / "outputs"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fp = out_dir / f"output-{state['run_id']}.md"
+    fp.write_text(text, encoding="utf-8")
+    return {"path": str(fp)}
