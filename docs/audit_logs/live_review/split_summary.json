@@ -1,0 +1,83 @@
+{
+  "mode": "split",
+  "elapsed_sec": 120.7,
+  "run_state": "Error",
+  "brain_stage": "Final",
+  "review_status": "Final ready",
+  "review_error": "",
+  "plan_is_fallback": false,
+  "plan_fallback_reason": "",
+  "plan_rows": [
+    {
+      "id": "agent-1",
+      "title": "Fix sub() bug in calc.py",
+      "model": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+      "target_files": [
+        "calc.py"
+      ],
+      "verify_cmd": "python -m unittest test_calc.py"
+    },
+    {
+      "id": "agent-2",
+      "title": "Add usage note to README.md",
+      "model": "opencode/big-pickle",
+      "target_files": [
+        "README.md"
+      ],
+      "verify_cmd": "python -m unittest test_calc.py"
+    }
+  ],
+  "comp_overall": "FAIL",
+  "comp_summary": "1 failing agent(s); inspect verdict or retry.",
+  "winner_id": null,
+  "agents": [
+    {
+      "id": "agent-1",
+      "model": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+      "status": "pass",
+      "verify_exit": 0,
+      "files": [
+        "calc.py"
+      ],
+      "duration_sec": 20.17
+    },
+    {
+      "id": "agent-2",
+      "model": "opencode/big-pickle",
+      "status": "fail",
+      "verify_exit": 1,
+      "files": [
+        "README.md"
+      ],
+      "duration_sec": 50.41
+    }
+  ],
+  "final_text_preview": "**Summary**\n\nThe comp_report indicates an overall **FAIL** in split mode. The task was to fix the `sub` bug in `calc.py` (change `return a + b` to `return a - b`) and add a usage note to `README.md`, keeping `test_calc.py` passing.\n\n- **Agent 1** succeeded: verified_passed=true, fixed `calc.py` (the diff shows `return a + b` \u2192 `return a - b`).\n- **Agent 2** failed verification: verify_passed=false, attempted to modify `README.md` but verification failed. This is the reported risk.\n\n**RETRY_AGENT: agent-2 | verify_failed | tier=reasoning**",
+  "messages": [
+    {
+      "role": null,
+      "kind": "text",
+      "engine": "",
+      "text": "Fix the bug in calc.py where sub(a, b) returns a + b instead of a - b, and add a brief usage note to README.md. Keep tests in test_calc.py passing with python -m unittest."
+    },
+    {
+      "role": null,
+      "kind": "text",
+      "engine": "Brain (model nvidia/nvidia/nemotron-3.5-lightning-30b-a3b)",
+      "text": "Planned 2 agent section(s)."
+    },
+    {
+      "role": null,
+      "kind": "comp_report",
+      "engine": "",
+      "text": "1 failing agent(s); inspect verdict or retry."
+    },
+    {
+      "role": null,
+      "kind": "review",
+      "engine": "Brain (model nvidia/nvidia/nemotron-3.5-lightning-30b-a3b)",
+      "text": "The comp_report indicates an overall **FAIL** in split mode. The task was to fix the `sub` bug in `calc.py` (change `return a + b` to `return a - b`) and add a usage note to `README.md`, keeping `test_calc.py` passing. - **Agent 1** succeeded: verified_passed=true, fixed `calc.py` (the diff shows `r"
+    }
+  ],
+  "degraded": []
+}

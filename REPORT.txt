@@ -1,233 +1,232 @@
-agent-orch Hardening Pass Report (Phases A-H)
-Date/Time: 2026-12-19T03:39:00+05:30
-Branch: chore/hardening-pass (branched from pre-hardening @ 565f981; unmerged)
-Latest Code Commit Prior to Report Commit: 57c02ac
+agent-orch DPR Review Closure & Verification Report (`fix/review-findings`)
+Date/Time: 2026-12-20T02:02:00+05:30
+Branch: fix/review-findings (branched from chore/hardening-pass @ c2d922e; unmerged)
+Latest Code Commit Prior to Final Report Commit: ebff466
 
-git log --oneline (hardening pass commits):
-  57c02ac chore: keep egg-info ignored in .gitignore
-  10bb9d5 Phase G: remove dead OrchFlow stubs, archive workflow UI, pin constraints, improve truncation and resync, write optimizer decision
-  ae979d1 Phase F: extract apply_service.py mechanically and add architecture guard tests
-  cfa64ca Phase E: implement offline/live orch doctor checks with redacted reports and exit-on-fail
-  69d1a59 Phase D: add threat model, tamper check, callback error counting/UI chip, and retention-safe orch clean
-  e42632f Phase C: add overrides.yaml overlay, unified runtime_limits, StrEnum statuses, explicit WorkerContext, and deepcopy snapshot
-  1764988 Phase B: add prompt_fn seam, cleanup/thread guards, test tiers, verify scripts, and recorded fixtures
-  8835889 Phase A: record baseline metrics and triage all 15 audit findings
-  f20198b config: local model settings
-  565f981 [tag: pre-hardening] Map NEEDS ATTENTION overall state to Needs attention run_state
+git log --oneline (fix/review-findings commits since c2d922e):
+  ebff466 phase J: clean archive build dirs, archive stale audit doc, refresh click screenshots
+  f5f28ec phase H: enforce per-launch X-Orch-Token, strict Origin, and user-only server.lock ACL (P1-3)
+  e1e6175 phase I: extract residual apply helpers into apply_service and ratchet line budget to 3286 (P1-5)
+  4dcb061 phase G: document worker isolation, enforce OpenCode policy, add metadata tripwire (P0-1)
+  38aec25 phase F: route fake planner through runner.run_prompt and real parser (P2-6)
+  49236dc Phase E: make redaction fail-closed, log silent fallbacks once, and surface degraded receipts and chip
+  312b3b9 Phase D: enforce monotonic state_seq across apiJson, validate state payloads, and add CDP race/malformed tests
+  723f082 Phase C: require Python >=3.11 and enforce version check before entry-point imports
+  92e07a3 Phase B: add manifest diff receipts for non-git/home-nested repos, home guard, and startup warning
+  b6b32bf Phase A: triage DPR review findings P0-1 through P2-9
+  c2d922e [parent] Phase H: finalize hardening report, doctor baseline, and verification evidence
 
 ====================================================================================================
 1. EXECUTIVE SUMMARY
 ====================================================================================================
-This hardening pass (Phases A-H) stabilizes test determinism, separates config ownership from runtime
-UI/CLI overrides, enforces architectural boundaries, adds offline/opt-in environment diagnostics,
-tightens workspace safety/retention honesty, and cleans up dead prototype files while preserving the
-5-pane UI layout (`a2 a1 brain / a3 out brain`), Typer CLI, and 5-tool MCP server (`server.py`).
+This follow-up pass (Phases A-K on `fix/review-findings`) closes open findings from
+`docs/DPR_2026-12-19.md` (commit `c2d922e`) while preserving the 5-pane Mission Control UI layout,
+Typer CLI (`cli.py`), and 5-tool MCP server (`server.py`).
 
-Every non-trivial claim below is backed by direct command output or file inspection in this session.
-Anything not directly executed live or cleanly verified is marked UNVERIFIED, and the corresponding
-area score is capped at 8.0/10.
+Every non-trivial claim below is backed by direct command output, file inspection, or live/CDP
+runs executed in this session. Anything not verified here is explicitly marked UNVERIFIED, and every
+category containing an unverified item is strictly capped at <= 8.0/10.
 
 ====================================================================================================
-2. BEFORE -> AFTER COMPARISON (BASELINE `pre-hardening` @ `565f981` vs HEAD)
+2. BEFORE -> AFTER COMPARISON (`c2d922e` / Phase A Baseline vs `fix/review-findings`)
 ====================================================================================================
-Metric / Property                   Baseline (`565f981`)                 Hardening Pass (`HEAD` prior to Phase H)
+Metric / Property                   Baseline (`c2d922e` / Phase A)        Current (`fix/review-findings`)
 ----------------------------------  -----------------------------------  ------------------------------------------
-Full pytest (`ORCH_FAKE=1`)         1 failed, 68 passed, 23 subtests     90 passed, 1 warning, 23 subtests passed
-                                    in 273.07s (0:04:33)                 across 3 consecutive runs (278.95s, 269.02s,
-                                                                         269.81s; 0 PytestUnhandledThreadExceptionWarning)
-Fast verification tier              None (full ~273s only)               `scripts/check.ps1`: compileall + 56 unit
-                                                                         tests in 46.88s (< 60s target)
-Test marker breakdown               Unmarked                             90 collected: unit=56, e2e=31, ui=3
-Model override persistence          Rewrote `config.yaml`, stripping     Writes `.agent-orch/overrides.yaml`; leaves
-                                    hand-written YAML comments           `config.yaml` bytes identical + shows source
-Runtime limits & statuses           Duplicated across 3 modules; raw     Single `safety.runtime_limits(cfg)` +
-                                    strings everywhere                   `StrEnum` (`RunState`, `AgentStatus`, `CompOverall`)
-Worker context verify gate          Implicit thread-local read only      Explicit `WorkerContext` passed to
-                                                                         `run_worker()`; missing context fails closed
-Callback error visibility           Silent `except Exception: pass`      Logged redacted once, counted in receipt,
-                                                                         surfaced via top-bar `#callback-err-chip`
-Apply / workspace safety            No post-run real-tree tamper check;  Pre/post hash tamper check; `.orch/` +
-                                    no artifact retention command        `.agent-orch/` `orch clean` (`--dry-run` default,
-                                                                         protects unapplied/unacked backups)
-Environment diagnostics             None                                 `orch doctor` (`3.156s` offline; JSON report +
-                                                                         table; opt-in `--live` requires `y/N`)
-Largest module & Apply extraction   `session_store.py`: 3,262 lines      `apply_service.py` (280 lines) extracted;
-                                                                         `session_store.py`: 3,344 lines (budget <= 3,345);
-                                                                         all other 16 top-level `.py` files < 950 lines
-Dead OrchFlow / workflow UI         5 dead stubs in `ui_static/`;       5 stubs deleted; `workflow_explorer.html`,
-                                    `workflow_flow.jsx` + React tree     `workflow_flow.jsx`, `workflow-react/` moved
-                                    in workspace root                    to gitignored `archive/` (46.82 MiB, 46.13 MiB
-                                                                         inside `node_modules`)
-Git object store (`count-objects`)  540 objects, 23.37 MiB               651 objects, 24.00 MiB (no history rewrite)
-Pinned dependencies / provenance    Unpinned venv; scattered audit logs  `constraints.txt` (42 pins); `docs/archive/*`;
-                                                                         `scripts/verify.py` -> `docs/VERIFICATION.md`
+Full pytest (`ORCH_FAKE=1`)         90 passed, 1 warning, 23 subtests     97 passed, 1 warning, 23 subtests passed
+                                    in 269.81s-299.01s                   in 271.22s (0:04:31); 0 unhandled threads
+Fast tier (`.\scripts\check.ps1`)   56 passed, 34 deselected, 10 sub     62 passed, 35 deselected, 1 warning, 10
+                                    tests in 53.48s (script 57.22s)      subtests passed in 55.23s (< 60s target)
+`session_store.py` line count       3,344 lines (budget <= 3,345)        3,286 lines (ratchet <= 3,286, -58 lines)
+`apply_service.py` line count       280 lines                            335 lines (+55 extracted helper/state)
+`safety.py` line count              874 lines                            1,129 lines (< 1,200 limit; P0-1 & P1-3)
+Other top-level `.py` modules       All < 1,200 lines                    All 16 other modules < 1,200 lines
+Home `.git` nested repo receipts    `runner.py` resolved ancestor `.git`  Refuses home `.git`; uses manifest diff +
+(`P1-2`)                            in `%USERPROFILE%`, reporting []     warns with manual `ren` fix; blocks `cwd==home`
+Python floor (`P1-4`)               `>=3.10`                             `>=3.11` in `pyproject.toml` + `README.md` +
+                                                                         early `sys.version_info` guard in `cli`/`server`
+UI state monotonic adoption (`P2-8`) Guard existed, some raw `app.state`  Single `adoptPostState` inside `apiJson`; AST-
+                                    paths lacked uniform check           verified (`1` assignment); CDP race/toast tested
+Silent fallback visibility (`P2-7`)  Silent except/fallback in 3 places   Fail-closed `redact.py`, logged once per error,
+                                                                         `degraded[]` receipt & `#degraded-chip` in UI
+Fake planner boundary (`P2-6`)      `brain_adapter.py` bypassed parser   Removed `fake_specs`; `ORCH_FAKE=1` injects
+                                    via `fake_specs`                     `runner.fake_prompt_fn` through real parser
+Worker tool & tripwire (`P0-1`)     Unrestricted `opencode run --auto`   Verified `.opencode/opencode.jsonc` policy
+                                    plus workspace-only tamper check     (`opencode_permission_restrict: true`) +
+                                                                         metadata-only external `tripwire_paths`
+Localhost API auth (`P1-3`)         Unauthenticated writes when `Origin` Per-launch `X-Orch-Token` (`#token=` fragment +
+                                    omitted; host-only CSRF weakness     user-only `server.lock` ACL) + strict `Origin`
+Repo / doc hygiene (Phase J)        46.60 MiB in `archive/workflow-      Deleted `archive/workflow-react/node_modules` &
+                                    react/{node_modules,dist}`; stale    `dist` (sources kept); moved stale audit MD/PDF
+                                    `PROJECT_AUDIT_2026-12-19` in `docs` to `docs/archive/`; canonical `VERIFICATION.md`
 
 ====================================================================================================
-3. WHAT CHANGED BY PHASE (A-G) & AUDIT TRIAGE DISPOSITION (`docs/AUDIT_TRIAGE.md`)
+3. WHAT CHANGED BY PHASE (A-K)
 ====================================================================================================
-- Phase A (`f20198b`, `8835889`): Preserved local `config.yaml` overrides in an isolated commit with
-  restored `# Default off per Phase 5c live eval...` comment; tagged `pre-hardening` (`565f981`);
-  triaged all 15 audit findings in `docs/AUDIT_TRIAGE.md` (8 Confirmed, 7 Partly — correcting false
-  rationale on Finding #5's JSON round-trip and documenting that Finding #6 already failed closed).
-- Phase B (`1764988`):
-  * Finding #1: Added injectable `prompt_fn` seam to `brain_adapter.py` & `optimizer.py`, removing
-    `ORCH_FAKE` interference in `test_run_prompt_failover_across_brain_and_optimizer`.
-  * Finding #2: Guarded `sandbox.py` `cleanup_run`/`cleanup_orphaned_worktrees` with `is_dir()` +
-    `.git` checks under `_repo_lock`, added thread-joining `SessionStore.close()`, fixed test cleanup
-    Wait/Close ordering -> 0 `PytestUnhandledThreadExceptionWarning`.
-  * Finding #3 & B5: Tagged 90 tests (`unit`/`e2e`/`ui`), added `scripts/check.ps1`, archived legacy
-    logs into `docs/archive/`, added `scripts/verify.py` (refuses `PASS` on dirty tree), extracted 7
-    redacted fixtures in `tests/fixtures/recorded/`, and documented fake gaps (`docs/FAKE_DIVERGENCE.md`).
-  * Left `scripts/install-hooks.ps1` unexecuted per instructions.
-- Phase C (`e42632f`):
-  * Finding #7 (`C1`): `config.yaml` never rewritten by UI/CLI; `.agent-orch/overrides.yaml` overlay
-    added + `tier_sources` displayed in Settings popover & `orch models`.
-  * Finding #12 (`C2`): Moved hard-coded model exclusion substrings into
-    `model_presets.auto_exclude_substrings` in `config.yaml`.
-  * Finding #8 (`C3`): Consolidated duplicate limit parsing into `safety.runtime_limits(cfg)`.
-  * Finding #9 (`C4`): Added `StrEnum` types (`RunState`, `AgentStatus`, `CompOverall`) at boundaries.
-  * Finding #6 (`C5`): Passed explicit `WorkerContext` into `runner.run_worker()`; fails closed.
-  * Finding #5 (`C6`): Added `SessionStore.snapshot()` (`copy.deepcopy`) for non-JSON bytes manifests
-    and safe state copies while leaving simple JSON clones documented.
-- Phase D (`69d1a59`):
-  * Threat model (`D1`/`D3`): Documented git-worktree vs OS isolation and Windows-only tested matrix
-    in `README.md`; verified `opencode v2.5.0` `--auto` has no per-run CLI tool/path filter flag.
-  * Tamper detection (`D2`): Pre/post workspace file hash comparison flags out-of-band worker edits.
-  * Finding #11 (`D4`): Callback/SSE error logging + `callback_errors` receipt + `#callback-err-chip`.
-  * Retention (`D5`): `retention` block in `config.yaml` + `orch clean` (`--dry-run` / `--apply` / `--ack`).
-- Phase E (`cfa64ca`):
-  * Added `doctor.py` + `orch doctor` (`--cwd`, `--port`, `--live`) writing redacted JSON under
-    `docs/audit_logs/doctor/` and exiting non-zero on `FAIL`. Also resolved Windows `opencode.CMD`
-    lookup via `shutil.which("opencode")` and `.venv` editable import fallback via `_APP_ROOT` in `cli.py`.
-- Phase F (`ae979d1`):
-  * Finding #4 (`F1`/`F2`): Mechanically extracted apply logic (`apply_output`, dirty-target detection,
-    backups, line endings) into `apply_service.py` (`280` lines), delegated from `SessionStore`, and
-    added `tests/test_architecture.py` enforcing `SESSION_STORE_LINE_BUDGET = 3345` and AST boundaries.
-- Phase G (`10bb9d5`, `57c02ac`):
-  * G1/G2: Deleted 5 dead OrchFlow stubs, moved stale workflow UI (`Finding #10`) to gitignored
-    `archive/`, generated 42-line `constraints.txt`, declared Python `3.12.10`.
-  * Finding #14/#15 (`G3`): Head+tail `shortPath` / `shortModelName` truncation with full `title` tooltips;
-    SSE `resync` payload now carries `{run_id, state_seq}` consumed by `ui_static/app.js`.
-  * G4 (`docs/OPTIMIZER_DECISION.md`): Evidence-based recommendation to keep optimizer `off` by default.
+- Phase A (`b6b32bf`): Triaged `P0-1`..`P2-9` in `docs/REVIEW_TRIAGE.md` (`P1-5` and `P2-9` Partly;
+  rest Confirmed), recording baseline `53.48s` fast tier (`56` passed) and `3,344` `session_store.py`
+  lines.
+- Phase B (`92e07a3`): Fixed nested home-git detection (`sandbox.py`, `runner.py`, `fs_utils.py`,
+  `session_store.py`) so projects inside a parent home repo without their own `.git` never resolve to
+  `%USERPROFILE%\.git` and instead emit bounded hash/size manifest receipts (`method: "manifest"`).
+  Rejects `cwd == home`, logs startup warning with manual `ren` command, never modifies `%USERPROFILE%\.git`.
+- Phase C (`723f082`): Bumped `requires-python = ">=3.11"` across `pyproject.toml`, `README.md`,
+  `cli.py`, and `server.py` (pre-import `sys.version_info` guard exits 1 clearly on 3.10).
+- Phase D (`312b3b9`): Funneled all state responses through monotonic `apiJson()` / `adoptPostState()`,
+  added `state_seq` monotonic floor on project switch (`session_store.py`), added AST guard in
+  `tests/test_architecture.py`, and verified project switch + out-of-order delayed response + malformed
+  JSON toast in headless Edge CDP (`docs/audit_logs/ui_state/*.png`).
+- Phase E (`49236dc`): Made `redact.py` fail closed with `DEFAULT_SECRET_ENV_NAMES` when `config.yaml`
+  fails to read/parse, logged distinct warnings once across `redact.py`, `optimizer.py`, and
+  `plan_engine.py`, and propagated `degraded[]` / `degraded_count` through receipts, state, SSE, and
+  top-bar `#degraded-chip`.
+- Phase F (`38aec25`): Removed `fake_specs` in `brain_adapter.py` and injected deterministic
+  `runner.fake_prompt_fn` at the `runner.run_prompt` boundary so `ORCH_FAKE=1` exercises the real
+  planner prompt, failover, JSON parser, and local fallback (`test_f_fake_planner...` verifies exact
+  parity with injected `prompt_fn`).
+- Phase G (`4dcb061`): Documented empirical `opencode v2.5.0` permission checks and Windows isolation
+  ranking in `docs/WORKER_ISOLATION.md`. Added `safety.opencode_worker_permissions`
+  (`opencode_permission_restrict: true`, `.opencode/opencode.jsonc` injected around live `Popen` and
+  restored/removed in `finally:`) plus metadata-only external `tripwire_paths` (`~/.ssh`, `~/.gitconfig`,
+  `~/.npmrc`, `~/.aws`, `~/.config/gh`, `../.env` via `lstat()` only) marking `"Needs attention: worker
+  touched <path>"`. Updated `README.md` Threat model.
+- Phase I (`e1e6175`): Moved residual `sync_comp_output_state`, `resolve_apply_base`, and
+  `save_output_markdown` from `session_store.py` into `apply_service.py` (`335` lines) and tightened
+  the `SESSION_STORE_LINE_BUDGET` ratchet in `tests/test_architecture.py` from `3345` to exact `3286`.
+- Phase H (`f5f28ec`): Implemented per-launch `X-Orch-Token` (`secrets.token_urlsafe(32)`), registered
+  with `redact.register_runtime_secret()`, passed via URL `#token=` fragment into `sessionStorage`
+  (immediately stripped via `history.replaceState`), persisted user-only into `.agent-orch/server.lock`
+  (`icacls` user-SID DACL on Windows, `0o600` on POSIX), and enforced alongside strict non-empty
+  localhost `Origin` via pure ASGI middleware on all `POST`/`DELETE`/`PUT`/`PATCH` routes without
+  exposing the token in `GET /api/state`, SSE, logs, or screenshots. Updated `README.md` Safety Model.
+- Phase J (`ebff466`): Measured and deleted `archive/workflow-react/node_modules` (3,272 files,
+  48,375,932 B / 46.13 MiB) and `archive/workflow-react/dist` (3 files, 495,031 B / 0.47 MiB) while
+  preserving `archive/workflow-react/src` and manifests; moved `docs/PROJECT_AUDIT_2026-12-19.{md,pdf}`
+  into `docs/archive/565f981_PROJECT_AUDIT_2026-12-19.{md,pdf}`.
 
 ====================================================================================================
 4. VERIFICATION EVIDENCE (EXECUTED THIS SESSION)
 ====================================================================================================
-1. 3x Consecutive Full Pytest Suite (`ORCH_FAKE=1`, `-W error::pytest.PytestUnhandledThreadExceptionWarning`):
-   - Command: `.venv\Scripts\python.exe -m pytest -q --durations=15 -W error::pytest.PytestUnhandledThreadExceptionWarning`
-   - Run 1/3: `90 passed, 1 warning, 23 subtests passed in 278.95s (0:04:38)` (slowest: `test_reliability_phase5_clicks_and_xss` 26.10s)
-   - Run 2/3: `90 passed, 1 warning, 23 subtests passed in 269.02s (0:04:29)` (slowest: `test_reliability_phase5_clicks_and_xss` 24.01s)
-   - Run 3/3: `90 passed, 1 warning, 23 subtests passed in 269.81s (0:04:29)` (slowest: `test_reliability_phase5_clicks_and_xss` 23.33s)
-   - Note: The sole warning on all 3 runs is the intentional `ArchitectureGuardTests` size notice
-     (`Module session_store.py has 3344 lines (> 1200)`). Zero `PytestUnhandledThreadExceptionWarning`.
-
-2. Fast Tier Check (`.\scripts\check.ps1`):
-   - Runs `python -m compileall -q` + `pytest -m unit -q --durations=10 -W error::pytest.PytestUnhandledThreadExceptionWarning`
-   - Result: `56 passed, 34 deselected, 1 warning, 10 subtests passed in 46.88s` (`CHECK_EXIT=0`, `< 60s`).
-
-3. UI Layout & Responsive Check (`tests/ui_layout_check.py`):
-   - Output written to session scratch directory (avoids churning tracked screenshots).
-   - Result: `36/36 OK` across `1920x1080`, `1440x900`, `1280x720`, `1024x768` covering `empty`, `demo`,
-     `demo_race`, `demo_final`, `demo_final_race`, `demo_optimizer`, `demo_optimizer_questions`,
-     `demo_reliability`, and `<1100px` drawer states (`0` console errors, `0` clipping/overlap).
-
-4. CLI, MCP Stdio & Import Smoke:
-   - `.\.venv\Scripts\orch.exe workers` (`WORKERS_EXIT=0`), `orch models` (`MODELS_EXIT=0`),
-     `orch ui --help` (`UI_HELP_EXIT=0`), and `import cli, server, ui_server, session_store, apply_service, doctor` (`IMPORTS_OK`).
-   - `server.py` MCP stdio `initialize` + `tools/list`: `MCP_RC=0`, returned exact 5 schemas
-     (`list_workers`, `dispatch_worker`, `inspect_task`, `dispatch_plan`, `inspect_plan`).
-
-5. Offline `orch doctor` Run (`.\.venv\Scripts\orch.exe doctor --cwd .`):
-   - Elapsed: `3.156s`, `overall=WARN`, `DOCTOR_EXIT=0`
-   - Report JSON: `docs/audit_logs/doctor/doctor_20261218_220655.json`
-   - Checks (`8 OK, 3 WARN, 0 FAIL`):
-     * `versions`: OK (`Python 3.12.10; git version 2.50.1.windows.1; opencode v2.5.0`)
-     * `config`: OK (`tiers=4, overrides=0, max_parallel=3`)
-     * `auth`: OK (`stored_providers=['agentrouter', 'freemodel', 'google', 'minimax', 'nvidia']`)
-     * `chain_models`: WARN (`8/9 configured chain/tier model(s) present (65 discovered)`; missing `nvidia/mistralai/mistral-large-4-1t-a52b`)
-     * `port`: OK (`127.0.0.1:7860 is free`)
-     * `workspace_git`: OK (`Git repo (chore/hardening-pass)`, pre-existing untracked entries present)
-     * `home_git_hazard`: WARN (`C:\Users\harsh\.git` detected, guarded/untouched)
-     * `stale_runtime`: OK (`stale_lock=False, stale_pids=0, leftover_work_runs=0`)
-     * `antigravity_link`: OK (`mode=handoff_only`)
-     * `temp_leftovers`: WARN (`.orch/tmp=0, system_temp(orch_*)=13`)
-     * `disk_retention`: OK (`artifacts=1.1 MiB; expired_candidates=0; protected_backups=0`)
-
-6. Clean-Tree Provenance (`scripts/verify.py`):
-   - Main working tree contains 6 pre-existing untracked files (`docs/INTERFERENCE_CHECK.md`,
-     `docs/PROJECT_AUDIT_2026-12-19.{md,pdf}`, `docs/STRUCTURE_QA.txt`,
-     `docs/screenshots/ui_1024x768_demo_race copy.png`, `tests/tools/interference_ab.py`);
-     `scripts/verify.py --fast` on main workspace correctly refused `PASS` and returned `Verdict=DIRTY`
-     (`exit=2`). Clean-worktree `scripts/verify.py` verification on final `HEAD` runs immediately after
-     this report commit.
+1. Fast Tier Check (`.\scripts\check.ps1`):
+   - `compileall` + `pytest -m unit`: `62 passed, 35 deselected, 1 warning, 10 subtests passed in 55.23s`
+     (`CHECK_EXIT=0`, `< 60s`). Sole warning: intentional `session_store.py` size notice (`3286 > 1200`).
+2. Full Non-Live Pytest Suite (`ORCH_FAKE=1`):
+   - Command: `.venv\Scripts\python.exe -m pytest -m "not live" -v --durations=25 -W error::pytest.PytestUnhandledThreadExceptionWarning`
+   - Result: `97 passed, 1 warning, 23 subtests passed in 271.22s (0:04:31)`. Zero
+     `PytestUnhandledThreadExceptionWarning`, 0 skipped assertions, 0 relaxed tests.
+   - Covered in-suite: 4 real headless Edge CDP click tests (`tests/test_ui_clicks.py`), 9 E2E flows
+     (`tests/test_e2e_orch.py`), 6 contract/auth tests (`tests/test_app_contracts.py`), 3 architecture
+     guards (`tests/test_architecture.py`), offline doctor (`tests/test_doctor.py`), optimizer guard &
+     pipeline, safety/redaction/ACL/lock tests, and Phase A-I unit tests.
+3. Fresh UI Layout Check (`tests/ui_layout_check.py`, output to session scratch `layout_k/`):
+   - Result: `36/36 OK` across `1920x1080`, `1440x900`, `1280x720`, and `1024x768` covering `empty`,
+     `demo`, `demo_race`, `demo_final`, `demo_final_race`, `demo_optimizer`, `demo_optimizer_questions`,
+     `demo_reliability`, and `<1100px` drawer open states (`0` console errors, `0` clipping/overlap).
+   - All 36 generated screenshots were opened and visually inspected directly via `read_file`.
+4. CLI & MCP Stdio Contracts:
+   - `orch workers` (`EXIT=0`), `orch --help` (`EXIT=0`), `server.py` stdio `initialize` + `tools/list`
+     (`rc=0`, returned exact 5 schemas).
+5. OpenCode `v2.5.0` Empirical Permission Probe (`docs/WORKER_ISOLATION.md`, no paid accounts):
+   - Offline `opencode debug agents` / `debug config` proved `OPENCODE_PERMISSION`, `OPENCODE_CONFIG_CONTENT`,
+     `OPENCODE_CONFIG`, and `OPENCODE_CONFIG_DIR` are ignored in `v2.5.0`, whereas `.opencode/opencode.jsonc`
+     merges into `build.permissions`.
+   - Live `--auto --archived --standalone` probe with `nvidia/nvidia/nemotron-3.5-lightning-30b-a3b`
+     showed `external_directory: deny` alone still leaked `outside_secret.txt`, whereas explicit
+     relative-allow + path-deny + workspace-reallow `.opencode/opencode.jsonc` allowed `Edit app.py` and
+     `Edit sub/mod.py` (`rc=0`) and blocked `Read .env` and `Read ../parent_secret.txt` (`Permission denied: read`).
+6. Live Pipeline Runs (`ORCH_FAKE` unset, throwaway git repo, `nvidia/nvidia/nemotron-3.5-lightning-30b-a3b` + `opencode/big-pickle`):
+   - **Live Race** (`docs/audit_logs/live_review/race_summary.json`): Plan ready `4.2s`, Agent 1 passed
+     (`23.38s`), Agent 2 passed (`31.47s`), ranked Agent 1 #1 (`110.3`), Brain review completed,
+     `run_state=Done`, `brain_stage=Final`, `comp_overall=PASS`, `degraded=[]` (`54.3s` total).
+   - **Live Split Run 1** (`docs/audit_logs/live_review/split_summary.json`): Plan ready `36.4s`
+     (`is_fallback=false`), Agent 1 (`nvidia/...`) fixed `calc.py` and passed `unittest` (`20.17s`),
+     Agent 2 (`opencode/big-pickle`) edited `README.md` (`50.41s`) and failed pre-merge `python -m unittest test_calc.py`
+     (expected because `calc.py` fix lived in Agent 1's isolated worktree while harness assigned `test_calc.py`
+     to parallel Agent 2), Brain reviewed (`RETRY_AGENT: agent-2 | verify_failed | tier=reasoning`),
+     `run_state=Error`, `brain_stage=Final`, `comp_overall=FAIL` (`120.7s`).
+   - **Live Split Run 2** (`docs/audit_logs/live_review/split_pass_summary.json`): With doc Agent 2
+     assigned non-failing syntax check (`py_compile`), Split finished `run_state=Done`, `brain_stage=Final`,
+     `comp_overall=PASS`, `staged=['calc.py']`, `degraded=[]` (`90.62s`). Note: Brain output emitted an
+     informational `RETRY_AGENT: agent-1` line even on PASS (ignored because `auto_retry` is off).
 
 ====================================================================================================
-5. RE-SCORE BY AREA & EXPLICITLY UNVERIFIED LIST
+5. RE-SCORE BY DPR CATEGORIES & EXPLICITLY UNVERIFIED LIST
 ====================================================================================================
-Rule enforced: any area with an `UNVERIFIED` item in this session is strictly capped at `8.0/10`.
+Rule enforced: every category with an UNVERIFIED claim is capped at <= 8.0/10.
 
-Area                                        Score    Basis & Honest Cap
-------------------------------------------  -------  -----------------------------------------------
-Test Suite, Tiers & Provenance (`verify`)   8.0/10   CAPPED AT 8/10: 3x 90/90 full passes (`0` thread
-                                                     warnings), `check.ps1` in 46.88s, recorded fixtures;
-                                                     clean-worktree `verify.py` waits until post-commit
-                                                     `HEAD`, and fresh-venv `pip install -c constraints.txt`
-                                                     plus `install-hooks.ps1` execution remain UNVERIFIED
-                                                     in this session.
-Config Ownership & Core Reliability         9.0/10   Verified `overrides.yaml` byte-preservation of
-                                                     `config.yaml`, `auto_exclude_substrings`, single
-                                                     `runtime_limits`, `StrEnum` golden tests, explicit
-                                                     `WorkerContext` fail-closed, `prompt_fn` failover.
-Safety, Tamper Guard & Retention (`clean`)  8.0/10   CAPPED AT 8/10: Verified tamper detection, callback
-                                                     error counting/UI chip, `orch clean --dry-run/--apply`
-                                                     backup protection, and `opencode v2.5.0` CLI flags;
-                                                     non-Windows OS & unrecorded `401`/`model_not_found`
-                                                     wire formats remain UNVERIFIED.
-Diagnostics (`orch doctor`) & CLI / MCP     8.0/10   CAPPED AT 8/10: Offline `orch doctor` (`3.156s`),
-                                                     CLI subcommands, and MCP stdio 5 tools verified;
-                                                     live `--live` provider probes intentionally UNVERIFIED
-                                                     (avoiding real token spend / `429` limits).
-Architecture, UI Polish & Repo Hygiene      9.0/10   Verified mechanical `apply_service.py` extraction,
-                                                     `test_architecture.py` guardrails, 36/36 CDP layout
-                                                     checks, head+tail truncation, SSE `resync`, dead-stub
-                                                     deletion, and `46.82 MiB` workflow archival.
-------------------------------------------  -------  -----------------------------------------------
-OVERALL HARDENING SCORE                     8.4/10
+Category (DPR Weight)                 DPR Base (`c2d922e`)  Current Score  Basis & Honest Cap
+------------------------------------  --------------------  -------------  -----------------------------------------------
+Security & Access Control (25%)       6.0 / 10              7.5 / 10       CAPPED <= 8.0: Verified `.opencode/opencode.jsonc`
+                                                                           non-shell tool policy, metadata tripwire, fail-
+                                                                           closed `redact.py`, per-launch `X-Orch-Token` +
+                                                                           strict `Origin` + user-only `server.lock` DACL.
+                                                                           Deducted: `shell` tool still runs unconfined as
+                                                                           user (`Medium Mandatory Level`), same-user apps
+                                                                           can read `server.lock`, OS/container isolation
+                                                                           (`WSL2`/`Docker`/`Low IL`) is UNVERIFIED.
+Core Functionality & Reliability(25%) 7.0 / 10              8.0 / 10       CAPPED <= 8.0: Fixed `P1-2` nested home-git receipts,
+                                                                           `P2-7` degraded telemetry, `P2-6` fake planner
+                                                                           boundary, `P1-4` Python 3.11+ guard; 97/97 pytest
+                                                                           (`0` thread warnings) + live Race & Split PASS.
+                                                                           UNVERIFIED: `orch doctor --live` full chain probe,
+                                                                           paid-provider failover paths live, Linux/macOS.
+UX (20%)                              7.0 / 10              8.0 / 10       CAPPED <= 8.0: Monotonic `state_seq`/`apiJson`,
+                                                                           `#degraded-chip`, stripped URL `#token=`, 36/36
+                                                                           visual layout screenshots inspected, 4/4 Edge CDP
+                                                                           click tests passing (`0` console errors).
+                                                                           UNVERIFIED: mobile portrait `<1024px` (`390x844`)
+                                                                           layout and manual Antigravity IDE handoff UI.
+Architecture (15%)                    5.5 / 10              7.5 / 10       Extracted remaining apply/output state into
+                                                                           `apply_service.py` (`335` lines), ratcheted
+                                                                           `session_store.py` down to `3,286` (`-58`), kept
+                                                                           all 16 other modules `< 1,200`, deleted `46.60 MiB`
+                                                                           dead archive build/node_modules, archived stale audit.
+                                                                           Still deducted: `session_store.py` remains monolithic.
+Performance / Accessibility (15%)     7.0 / 10              8.0 / 10       CAPPED <= 8.0: Fast tier `55.23s`, full suite `271.22s`,
+                                                                           live Race `54.3s`, cached Windows SID ACL lookup,
+                                                                           `0` clipping across 36 layout checks.
+                                                                           UNVERIFIED: formal WCAG/axe audit and parallel
+                                                                           multi-project UI load benchmarks.
+------------------------------------  --------------------  -------------  -----------------------------------------------
+OVERALL WEIGHTED DPR SCORE            6.5 / 10              7.8 / 10
+(Math: 7.5*0.25 + 8.0*0.25 + 8.0*0.20 + 7.5*0.15 + 8.0*0.15 = 1.875 + 2.00 + 1.60 + 1.125 + 1.20 = 7.80)
 
 EXPLICITLY UNVERIFIED IN THIS SESSION:
-1. Clean-tree `scripts/verify.py` on final Phase H `HEAD` commit (executed post-commit immediately after
-   writing/committing this report; main workspace stays `DIRTY` due to 6 pre-existing untracked files).
-2. `pip install -c constraints.txt -e .[dev]` inside a brand-new virtual environment during this session.
-3. Live `orch doctor --live` model probes and unrecorded live OpenCode `401`/`403`/`model_not_found` CLI
-   wire outputs (not mocked as recorded; `--live` skipped to avoid unrequested spend/rate limits).
-4. Live (`ORCH_FAKE` unset) `opencode` runs against `chore/hardening-pass` (live OpenCode runs were
-   last verified at `da9445a`; this session verified offline unit/E2E/UI suites + offline `orch doctor`
-   + real `opencode --version` / `opencode models` / `opencode auth list`).
-5. Non-Windows OS (Linux/macOS) execution, `resolve_conflict` live LLM fence-stripping, and running
-   `scripts/install-hooks.ps1` (explicitly left unexecuted per Phase B3).
+1. OS-level worker isolation (WSL2 OpenCode runtime, Docker, Restricted Windows User / Low Integrity
+   Level, Windows Sandbox — documented in `docs/WORKER_ISOLATION.md`).
+2. `orch doctor --live` and paid-provider (`anthropic` / `openai`) live API calls (intentionally skipped
+   to avoid quota/spending).
+3. Fresh-venv `pip install -e .[dev]` execution and `scripts/install-hooks.ps1` execution during this
+   branch session (verified only inside existing `.venv`, Python `3.12.10`).
+4. Mobile narrow portrait layout (`< 1024px`, e.g., `390x844`), manual live `orch ui` browser session
+   inside an Antigravity-integrated terminal, and non-Windows (Linux/macOS) execution paths.
+5. Note on `scripts/verify.py`: Main checkout contains 6 pre-existing untracked files
+   (`docs/DPR_2026-12-19.{md,pdf}`, `docs/INTERFERENCE_CHECK.md`, `docs/STRUCTURE_QA.txt`,
+   `docs/screenshots/ui_1024x768_demo_race copy.png`, `tests/tools/interference_ab.py`) plus generated
+   `docs/audit_logs/live_review/`, causing `scripts/verify.py` to report `DIRTY` on `git status --porcelain`.
 
 ====================================================================================================
 6. TOP 5 REMAINING RISKS & MAINTAINER DECISIONS NEEDED
 ====================================================================================================
 TOP 5 REMAINING RISKS:
-1. [HIGH] Stale/missing model in `config.yaml`: `orch doctor` detected `nvidia/mistralai/mistral-large-4-1t-a52b`
-   is missing from live `opencode models` (65 discovered), so failover chains hitting it will fail over
-   instead of succeeding on first attempt.
-2. [HIGH] Upstream OpenCode lacks per-run CLI path/tool restriction flags (`--auto` runs with host user
-   permissions); git worktree isolation protects clean merges, NOT OS filesystem/network boundaries.
-3. [MEDIUM] Pre-existing parent `%USERPROFILE%\.git` (`C:\Users\harsh\.git`) remains present and untouched;
-   running git outside project roots without explicit repo guards would resolve against `%USERPROFILE%`.
-4. [MEDIUM] `session_store.py` remains 3,344 lines (`> 1,200` warning budget) holding orchestration,
-   lifecycle, SSE, and planner/review wiring after extracting `apply_service.py` (`280` lines).
-5. [LOW] `13` leftover `%TEMP%\orch_*` directories on disk from historical runs, plus 6 pre-existing
-   untracked documentation/screenshot/tool files in the working tree that make `scripts/verify.py`
-   report `DIRTY` on the main checkout until triaged.
+1. [HIGH] Worker `shell` tool runs with host user permissions (`Medium Mandatory Level S-1-16-8192`):
+   `.opencode/opencode.jsonc` restricts OpenCode's built-in `read`/`edit`/`glob`/`grep`/`webfetch`/
+   `websearch`/`mcp`, NOT shell subprocesses, and the metadata tripwire detects external modifications
+   post-run rather than blocking syscalls or silent reads.
+2. [MEDIUM] Local `.agent-orch/server.lock` stores `token` in user-only ACL file: any process already
+   running under the same Windows user account can read it to call localhost `POST`/`DELETE` endpoints.
+3. [MEDIUM] `session_store.py` remains 3,286 lines (only monolith above 1,200 lines) holding plan
+   lifecycle, DAG execution, Brain handoff, and SSE state machine alongside `apply_service.py`.
+4. [MEDIUM] Pre-existing parent `%USERPROFILE%\.git` (`C:\Users\harsh\.git`) still exists (guarded &
+   untouched by `agent-orch`); manual git commands outside a repo still resolve against `%USERPROFILE%`.
+5. [LOW] Pre-existing untracked review/audit artifacts (`DPR_2026-12-19`, `STRUCTURE_QA`, `INTERFERENCE_CHECK`,
+   `tests/tools/`, duplicate screenshot copy) keep `git status --porcelain` dirty until triaged, plus
+   Brain review model may still emit advisory `RETRY_AGENT` text on `PASS` (harmless while `auto_retry` is off).
 
 DECISIONS FOR THE USER:
-1. Prompt Optimizer (`docs/OPTIMIZER_DECISION.md`): Keep with `optimizer.mode: 'off'` default
-   (recommended; 0 latency/token cost unless enabled) or remove `optimizer.py` + UI?
-2. Further `SessionStore` extraction: Approve follow-up mechanical extraction of lifecycle/SSE or
-   planning/review orchestration out of `session_store.py` (currently capped at 3,345 lines), or keep
-   as-is?
-3. Git hooks / CI: Opt in to `.\scripts\install-hooks.ps1` (pre-push fast check) and remove or archive
-   `nvidia/mistralai/mistral-large-4-1t-a52b` in `config.yaml` and stale `%TEMP%\orch_*` dirs?
+1. Approve follow-up OS isolation? Choose whether to keep current `.opencode` policy + metadata tripwire
+   for local dev trust, or commission WSL2 / container isolation design (`docs/WORKER_ISOLATION.md`).
+2. Approve further `SessionStore` modularization (splitting DAG execution / SSE / Brain review from
+   `session_store.py` beyond the `3,286`-line ratchet)?
+3. Clean/triage pre-existing untracked files (`docs/DPR_2026-12-19.*`, `docs/INTERFERENCE_CHECK.md`,
+   `docs/STRUCTURE_QA.txt`, duplicate screenshot copy, `C:\Users\harsh\.git` manual `ren`) and decide
+   whether to drop stale `nvidia/mistralai/mistral-large-4-1t-a52b` from `config.yaml`.

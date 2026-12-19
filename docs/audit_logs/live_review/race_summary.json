@@ -1,0 +1,87 @@
+{
+  "mode": "race",
+  "elapsed_sec": 54.3,
+  "run_state": "Done",
+  "brain_stage": "Final",
+  "review_status": "Final ready",
+  "review_error": "",
+  "plan_is_fallback": false,
+  "plan_fallback_reason": "",
+  "plan_rows": [
+    {
+      "id": "agent-1",
+      "title": "Candidate 1: Fix the bug in calc.py so sub(a, b) returns a - ",
+      "model": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+      "target_files": [
+        "calc.py"
+      ],
+      "verify_cmd": "python -m unittest test_calc.py"
+    },
+    {
+      "id": "agent-2",
+      "title": "Candidate 2: Fix the bug in calc.py so sub(a, b) returns a - ",
+      "model": "opencode/big-pickle",
+      "target_files": [],
+      "verify_cmd": "python -m unittest test_calc.py"
+    }
+  ],
+  "comp_overall": "PASS",
+  "comp_summary": "Winner: Agent 1 (nvidia/nvidia/nemotron-3.5-lightning-30b-a3b) ranked #1 with score 110.3.",
+  "winner_id": "agent-1",
+  "agents": [
+    {
+      "id": "agent-1",
+      "model": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+      "status": "pass",
+      "verify_exit": 0,
+      "files": [
+        "calc.py"
+      ],
+      "duration_sec": 23.38
+    },
+    {
+      "id": "agent-2",
+      "model": "opencode/big-pickle",
+      "status": "pass",
+      "verify_exit": 0,
+      "files": [
+        "calc.py"
+      ],
+      "duration_sec": 31.47
+    }
+  ],
+  "final_text_preview": "# Brain Review Summary\n\n**Race Result:** Agent 1 (nvidia/nvidia/nemotron-3.5-lightning-30b-a3b) won with score 110.3 vs Agent 2's 108.7.\n\n**Bug Fix:** Both agents correctly fixed `calc.py` \u2014 changed `sub(a, b)` from `return a + b` (BUG) to `return a - b`.\n\n**Verification:** Both agents passed verification (`verify_passed: true`). No rate_limit or timeout infrastructure failures occurred.\n\n**Selected Agent:** Agent 1 was automatically selected by the system (not manually selected by user).\n\n---\n\nRETRY_AGENT: None \u2014 both agents passed verification with no infrastructure failures.",
+  "messages": [
+    {
+      "role": null,
+      "kind": "text",
+      "engine": "",
+      "text": "Fix the bug in calc.py so sub(a, b) returns a - b and verify with python -m unittest test_calc.py."
+    },
+    {
+      "role": null,
+      "kind": "text",
+      "engine": "local fallback",
+      "text": "Prepared 2 isolated Race candidates."
+    },
+    {
+      "role": null,
+      "kind": "comp_report",
+      "engine": "",
+      "text": "Winner: Agent 1 (nvidia/nvidia/nemotron-3.5-lightning-30b-a3b) ranked #1 with score 110.3."
+    },
+    {
+      "role": null,
+      "kind": "info",
+      "engine": "Brain (model nvidia/nvidia/nemotron-3.5-lightning-30b-a3b)",
+      "text": "Ignored unknown RETRY_AGENT 'None' ()."
+    },
+    {
+      "role": null,
+      "kind": "review",
+      "engine": "Brain (model nvidia/nvidia/nemotron-3.5-lightning-30b-a3b)",
+      "text": "**Race Result:** Agent 1 (nvidia/nvidia/nemotron-3.5-lightning-30b-a3b) won with score 110.3 vs Agent 2's 108.7. **Bug Fix:** Both agents correctly fixed `calc.py` \u2014 changed `sub(a, b)` from `return a + b` (BUG) to `return a - b`."
+    }
+  ],
+  "degraded": []
+}
