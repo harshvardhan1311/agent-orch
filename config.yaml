@@ -48,6 +48,14 @@ env_passthrough:
 - OPENROUTER_API_KEY
 - OLLAMA_HOST
 verify_allowlist: []
+opencode_permission_restrict: true
+tripwire_paths:
+- ~/.ssh
+- ~/.gitconfig
+- ~/.npmrc
+- ~/.aws
+- ~/.config/gh
+- ../.env
 tiers:
   brain: nvidia/nvidia/nemotron-3.5-lightning-30b-a3b
   fast: google/gemini-3.5-flash-lite

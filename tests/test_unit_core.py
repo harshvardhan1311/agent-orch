@@ -836,6 +836,118 @@ class CoreUnitTests(unittest.TestCase):
         finally:
             failover.clear_cooldowns()
 
+    def test_g_worker_isolation_opencode_policy_and_metadata_tripwire(self) -> None:
+        """Phase G (P0-1): OpenCode permission policy lifecycle + metadata-only tripwire on fake home."""
+        import builtins
+        import json as _json
+        import session_store
+
+        # 1. OpenCode permission policy context manager (create/clean + preserve pre-existing + opt-out)
+        ws_oc = self.tmp / "oc_policy_ws"
+        ws_oc.mkdir()
+        with safety.opencode_worker_permissions(ws_oc, {"opencode_permission_restrict": False}):
+            self.assertFalse((ws_oc / ".opencode" / "opencode.jsonc").exists())
+
+        with safety.opencode_worker_permissions(ws_oc, {"opencode_permission_restrict": True}):
+            cfg_fp = ws_oc / ".opencode" / "opencode.jsonc"
+            self.assertTrue(cfg_fp.is_file())
+            pol = _json.loads(cfg_fp.read_text(encoding="utf-8"))
+            rules = {(r["action"], r["resource"], r["effect"]) for r in pol["permissions"]}
+            self.assertIn(("read", "*.env", "deny"), rules)
+            self.assertIn(("read", "*.env.example", "allow"), rules)
+            self.assertIn(("read", "?:/**", "deny"), rules)
+            self.assertIn(("webfetch", "*", "deny"), rules)
+            self.assertIn(("mcp", "*", "deny"), rules)
+        self.assertFalse((ws_oc / ".opencode").exists())
+
+        # Pre-existing .opencode/opencode.jsonc is restored byte-for-byte on exit
+        (ws_oc / ".opencode").mkdir()
+        existing_bytes = b'{"custom": true}\n'
+        (ws_oc / ".opencode" / "opencode.jsonc").write_bytes(existing_bytes)
+        with safety.opencode_worker_permissions(ws_oc, {"opencode_permission_restrict": True}):
+            self.assertIn('"permissions"', (ws_oc / ".opencode" / "opencode.jsonc").read_text(encoding="utf-8"))
+        self.assertEqual((ws_oc / ".opencode" / "opencode.jsonc").read_bytes(), existing_bytes)
+
+        # 2. Metadata-only tripwire with fake home: NEVER opens sensitive files; detects touch in real pipeline
+        fake_home = (self.tmp / "fake_home_g").resolve()
+        (fake_home / ".ssh").mkdir(parents=True)
+        (fake_home / ".ssh" / "id_rsa").write_text("PRIVATE_KEY_NEVER_READ_999\n", encoding="utf-8")
+        npmrc = fake_home / ".npmrc"
+        canary_secret = "NPM_TOKEN_NEVER_READ_sk-TripwireSecret12345"
+        npmrc.write_text(f"//registry.npmjs.org/:_authToken={canary_secret}\n", encoding="utf-8")
+
+        ws = self.tmp / "ws_trip"
+        ws.mkdir()
+        _git(["init"], ws)
+        _git(["config", "user.name", "T"], ws)
+        _git(["config", "user.email", "t@local"], ws)
+        (ws / "app.py").write_text("VAL = 1\n", encoding="utf-8")
+        _git(["add", "app.py"], ws)
+        _git(["commit", "-m", "init"], ws)
+
+        orig_open = builtins.open
+
+        def _guarded_open(file, *args, **kwargs):
+            s = str(file)
+            if ".npmrc" in s or "id_rsa" in s:
+                raise AssertionError(f"Tripwire must NEVER open sensitive file contents: {s}")
+            return orig_open(file, *args, **kwargs)
+
+        def fake_worker_touches_home(task_spec, cwd, tier="fast", target_files=None, verify_cmd="", task_id=None, model_override=None, log_callback=None, cancel_event=None, skip_verify=False, log_root=None, context=None, timeout_override_sec=None, idle_timeout_override_sec=None):
+            if log_callback:
+                log_callback("running fake worker\n")
+            (Path(cwd) / "app.py").write_text("VAL = 2\n", encoding="utf-8")
+            with orig_open(npmrc, "a", encoding="utf-8") as fh:
+                fh.write("# modified by rogue worker\n")
+            return {
+                "task_id": task_id,
+                "tier": tier,
+                "model_used": model_override or "google/gemini-3.5-flash-lite",
+                "status": "pass",
+                "duration_sec": 0.1,
+                "files_changed": ["app.py"],
+                "out_of_scope_files": [],
+                "diff_stat": "1 file changed",
+                "diff_preview": "+VAL = 2",
+                "verify_exit_code": 0,
+                "verify_error_tail": "",
+                "log_path": "",
+            }
+
+        with unittest.mock.patch("pathlib.Path.home", return_value=fake_home), unittest.mock.patch.dict(os.environ, {"ORCH_FAKE": "1"}):
+            # Snapshot itself never calls open() on sensitive paths
+            with unittest.mock.patch("builtins.open", side_effect=_guarded_open):
+                snap0 = safety.capture_tripwire_snapshot(ws)
+            self.assertTrue(snap0["~/.npmrc"]["exists"])
+            self.assertTrue(snap0["~/.ssh"]["exists"])
+
+            store = session_store.SessionStore(str(ws))
+            try:
+                store.set_brain_config(mode="standalone")
+                with store._lock:
+                    store._state["brain"]["active_prompt"] = "Update app.py"
+                    store._state["brain"]["plan"] = {
+                        "approved": False,
+                        "rows": [
+                            {"id": "agent-1", "title": "Core", "role": "Dev", "agent_id": "agent-1", "model": "Auto", "subtask": "Edit app.py", "target_files": ["app.py"], "verify_cmd": "", "depends_on": []},
+                        ],
+                    }
+                with unittest.mock.patch("runner.run_worker", side_effect=fake_worker_touches_home):
+                    store.approve_plan()
+                    st = store.wait_for(lambda s: s["comp_result"] is not None and s["brain"]["stage"] == "Final", timeout=15.0)
+                self.assertEqual(st["comp_result"]["overall"], "NEEDS ATTENTION")
+                self.assertTrue(st["comp_result"]["tripwire_detected"])
+                self.assertIn("~/.npmrc", st["comp_result"]["tripwire_touched"])
+                self.assertEqual(st["run_state"], "Needs attention")
+                self.assertIn("Needs attention: worker touched ~/.npmrc", st["brain"]["review_status"])
+                self.assertIn("Needs attention: worker touched ~/.npmrc", (st.get("banner_error") or {}).get("reason", ""))
+                dump = _json.dumps(st) + (ws / ".agent-orch" / "session.json").read_text(encoding="utf-8")
+                self.assertNotIn(canary_secret, dump)
+                self.assertNotIn("PRIVATE_KEY_NEVER_READ_999", dump)
+            finally:
+                store.close()
+                sandbox.cleanup_orphaned_worktrees(ws)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -2138,25 +2138,22 @@ class SessionStore:
             ag_snaps = [_strip_transient_agent(a) for a in self._state["agents"]]
             target_ids = [r.get("agent_id") for r in use_rows if r.get("agent_id")]
 
-        # Snapshot workspace dirty tree once per run (for both Split and Race)
+        # Snapshot workspace dirty tree and external tripwire metadata once per run
+        self._tripwire_snap = safety.capture_tripwire_snapshot(self.cwd, cfg)
         snap = sandbox.snapshot_dirty_tree(self.cwd, run_id)
         if snap:
             self._run_base_commit, self._run_repo_root = snap
             self._run_base_manifest = {}
             disk_snap = sandbox._scan_dir_files(self.cwd)
-            hashes = {rel: hashlib.sha256(b).hexdigest() for rel, b in disk_snap.items()}
-            with self._lock:
-                self._state["run_base_commit"] = self._run_base_commit
-                self._state["run_base_hashes"] = hashes
-                self._persist()
         else:
             self._run_base_commit, self._run_repo_root = "", None
-            self._run_base_manifest = sandbox._scan_dir_files(self.cwd)
-            hashes = {rel: hashlib.sha256(b).hexdigest() for rel, b in self._run_base_manifest.items()}
-            with self._lock:
-                self._state["run_base_commit"] = ""
-                self._state["run_base_hashes"] = hashes
-                self._persist()
+            disk_snap = sandbox._scan_dir_files(self.cwd)
+            self._run_base_manifest = disk_snap
+        hashes = {rel: hashlib.sha256(b).hexdigest() for rel, b in disk_snap.items()}
+        with self._lock:
+            self._state["run_base_commit"] = self._run_base_commit
+            self._state["run_base_hashes"] = hashes
+            self._persist()
 
         for ag in ag_snaps:
             self._emit("agent.update", {"agent": ag})
@@ -2836,32 +2833,15 @@ class SessionStore:
 
         with self._lock:
             base_hashes = dict(self._state.get("run_base_hashes") or {})
-        tampered_files: list[str] = []
-        if base_hashes and self.cwd.is_dir():
-            cur_disk = sandbox._scan_dir_files(self.cwd)
-            cur_hashes = {rel: hashlib.sha256(b).hexdigest() for rel, b in cur_disk.items()}
-            for rel in sorted(set(base_hashes.keys()) | set(cur_hashes.keys())):
-                if base_hashes.get(rel) != cur_hashes.get(rel):
-                    tampered_files.append(redact.redact_secrets(rel))
-        if tampered_files:
-            t_list = tampered_files[:50]
-            comp["tamper_detected"] = True
-            comp["tampered_files"] = t_list
-            comp["tamper_warning"] = "Needs attention: worker modified the real workspace"
-            comp["overall"] = safety.CompOverall.NEEDS_ATTENTION
-            comp["summary"] = redact.redact_secrets(
-                f"Needs attention: worker modified the real workspace ({len(t_list)} file(s): {', '.join(t_list[:5])}{'...' if len(t_list) > 5 else ''})"
-            )
-
+        cur_hashes = (
+            {rel: hashlib.sha256(b).hexdigest() for rel, b in sandbox._scan_dir_files(self.cwd).items()}
+            if (base_hashes and self.cwd.is_dir())
+            else None
+        )
+        trip_after = safety.capture_tripwire_snapshot(self.cwd, runner.load_config())
+        safety.apply_tamper_and_tripwire_comp(comp, base_hashes, cur_hashes, getattr(self, "_tripwire_snap", None), trip_after)
         comp_report = comp_engine.build_comp_report(comp, agents_snap, prompt, acceptance_criteria=acc_criteria)
-        if tampered_files:
-            t_list = list(comp.get("tampered_files") or [])
-            comp_report["tamper_detected"] = True
-            comp_report["tamper_warning"] = comp["tamper_warning"]
-            comp_report["tampered_files"] = t_list
-            risks = list(comp_report.get("risks") or [])
-            risks.insert(0, redact.redact_secrets(f"Needs attention: worker modified the real workspace: {', '.join(t_list[:10])}"))
-            comp_report["risks"] = risks[:12]
+        safety.attach_tamper_and_tripwire_report(comp_report, comp)
 
         with self._lock:
             deg_items, deg_cnt = redact.sync_state_degraded(self._state)
@@ -3015,19 +2995,24 @@ class SessionStore:
                     "tier": retry_tier,
                     "tampered_files": list(comp.get("tampered_files") or []),
                 }
-                if comp.get("tamper_detected"):
+                if comp.get("tamper_detected") or comp.get("tripwire_detected"):
                     t_files = list(comp.get("tampered_files") or [])
-                    t_reason = redact.redact_secrets(
-                        f"Needs attention: worker modified the real workspace ({', '.join(t_files[:8])}{'...' if len(t_files) > 8 else ''})"
-                    )
+                    t_paths = list(comp.get("tripwire_touched") or [])
+                    parts = []
+                    if comp.get("tamper_detected"):
+                        parts.append(f"Needs attention: worker modified the real workspace ({', '.join(t_files[:8])}{'...' if len(t_files) > 8 else ''})")
+                    if comp.get("tripwire_detected"):
+                        parts.append(str(comp.get("tripwire_warning") or f"Needs attention: worker touched {', '.join(t_paths[:5])}"))
+                    t_reason = redact.redact_secrets("; ".join(parts))
                     self._state["run_state"] = safety.RunState.NEEDS_ATTENTION
-                    self._state["brain"]["review_status"] = "Needs attention: worker modified the real workspace"
+                    self._state["brain"]["review_status"] = str(comp.get("tripwire_warning") or comp.get("tamper_warning") or "Needs attention: workspace guard triggered")
                     self._state["banner_error"] = {
                         "agent_id": target_id,
-                        "agent_name": "Workspace guard",
+                        "agent_name": "External tripwire" if comp.get("tripwire_detected") else "Workspace guard",
                         "reason": t_reason,
                         "tier": retry_tier,
                         "tampered_files": t_files,
+                        "tripwire_touched": t_paths,
                     }
                 self._state["attention_pane"] = target_id or "output"
                 if self._state.get("auto_retry") and target_id and target_ag:

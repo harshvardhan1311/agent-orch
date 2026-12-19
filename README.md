@@ -74,15 +74,18 @@ When enabled (`auto` or `always` in `config.yaml` or Brain Settings), an optiona
 
 ## Threat model
 
-- **What the "sandbox" is:** A `git worktree` under `.orch/work/<run>/<agent>` (or a temp-directory file copy for non-git folders) created solely for parallel branch isolation and conflict detection during merge — **NOT** an OS, container, or filesystem sandbox.
-- **Worker permissions & OpenCode flags:** Live workers invoke `opencode run -m <model> --auto ...` under the **host user's OS permissions** (filesystem, processes, network). Verified on `opencode v2.5.0` via `opencode --help` and `opencode run --help`: `--auto` ("Auto-approve permissions that are not explicitly denied") is present, and `opencode` does **not** expose per-run CLI flags to restrict tools or paths (`--tools`/`--allow`/`--deny` do not exist; any external user config overrides remain **UNVERIFIED**).
-- **What `agent-orch` protects against:**
-  - Unapproved `verify_cmd` execution / shell injection: `shell=False` argv execution, shell metacharacter blocking (`& | > < ; \` $( ) ^ %`), default allow-list + per-project explicit UI approval, and fail-closed `WorkerContext`.
-  - Secret leakage in persisted logs, session state, SSE streams, diffs, `comp_report`, handoff summaries, and error messages (`redact.py`).
+- **What the "sandbox" is:** A `git worktree` under `.orch/work/<run>/<agent>` (or a temp-directory file copy for non-git folders) created solely for **merge isolation and conflict detection** — **NOT** an OS, container, or security sandbox.
+- **Worker permissions & OpenCode policy (`opencode v2.5.0`):** Live workers invoke `opencode run -m <model> --auto --archived --standalone` under the **host user's Windows permissions** (`Medium Mandatory Level`). Verified `opencode` behavior: CLI flags like `--tools`/`--allow`/`--deny` do not exist, and `OPENCODE_PERMISSION` / `OPENCODE_CONFIG_CONTENT` / `OPENCODE_CONFIG` env vars are ignored by `v2.5.0`, whereas project-local `.opencode/opencode.jsonc` rules ARE enforced on built-in tools (`opencode_permission_restrict: true` blocks built-in `read`/`edit`/`glob`/`grep` outside `cwd`, `*.env`, `*.pem`, `*id_rsa*`, `webfetch`, `websearch`, and `mcp`, and is removed/restored in `finally:` before diffs).
+- **What IS detected / enforced:**
+  - Unapproved `verify_cmd` execution / shell injection: `shell=False` argv execution, shell metacharacter blocking, default allow-list + explicit per-project UI approval, and fail-closed `WorkerContext`.
+  - Secret redaction before persisting logs, SSE, session state, diffs, `comp_report`, handoff summaries, or errors (`redact.py`).
   - Workspace path traversal via HTTP filesystem routes (`fs_utils.py`) and foreign-origin browser requests (`ui_server.py`).
-  - Accidental workspace clobbering during Apply: refuses failed verification unless overridden, detects files modified since baseline snapshot requiring per-file Overwrite, backs up overwritten files to `.orch/backup/<run>/`, and preserves CRLF/LF line endings.
-  - Unexpected real-workspace tampering by a worker: compares pre/post-run workspace file hashes and flags `"Needs attention: worker modified the real workspace"` listing affected paths.
-- **What `agent-orch` does NOT protect against:** A worker process reading or writing outside its assigned worktree or making network calls permitted by your OS account (workspace tampering is detected post-run, not prevented at the OS syscall boundary).
+  - Accidental workspace clobbering during Apply (refuses failed verification unless overridden, checks baseline hashes requiring per-file Overwrite, backs up to `.orch/backup/<run>/`, preserves CRLF/LF).
+  - Post-run real-workspace tampering: compares pre/post-run workspace file hashes and flags `"Needs attention: worker modified the real workspace"`.
+  - Post-run outside-workspace metadata tripwire (`tripwire_paths`: `~/.ssh`, `~/.gitconfig`, `~/.npmrc`, `~/.aws`, `~/.config/gh`, `../.env`): compares existence, `mtime_ns`, and byte size via `lstat()` **without ever reading file contents**, and flags `"Needs attention: worker touched <path>"`.
+- **What is NOT prevented or detected:**
+  - OpenCode's `shell` tool runs with host user OS rights, so shell commands (PowerShell/Python/`cmd`) can read/write arbitrary user files outside the workspace or access the network (external tampering is only detected **post-run** for configured `tripwire_paths`, not blocked at syscall level, and silent reads outside the workspace are undetected).
+  - Real-time prevention against OS-level malware or unmonitored user directories; OS containers/Low-IL/WSL2/Windows Sandbox are not implemented (see `docs/WORKER_ISOLATION.md`).
 - **Platform support (verified matrix):** Tested **only on Windows 11** (`Python 3.12.10`, `git version 2.50.1.windows.1`, `opencode v2.5.0`, Win32 Job Objects & `taskkill`). Linux/macOS execution paths are **UNVERIFIED**.
 
 ## Tests

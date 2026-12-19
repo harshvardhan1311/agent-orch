@@ -928,46 +928,47 @@ def run_worker(
                 except (OSError, ValueError):
                     pass
 
-            proc = subprocess.Popen(
-                cmd,
-                cwd=cwd_path,
-                env=safety.restricted_opencode_env(cfg),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                shell=False,
-            )
-            safety.attach_to_job(proc)
-            safety.register_pid(log_base, proc, task_id=task_id, agent_id=agent_id, run_id=run_id)
-            if proc.stdin:
-                proc.stdin.write(_build_prompt(task_spec, target_files, context_paths=context_paths, context_block=context_block))
-                proc.stdin.close()
-            threads = [
-                threading.Thread(target=pump, args=(proc.stdout, ""), daemon=True),
-                threading.Thread(target=pump, args=(proc.stderr, "[stderr] "), daemon=True),
-            ]
-            for t in threads:
-                t.start()
-
-            try:
-                status, fatal_err, idle_timed_out = _poll_proc(
-                    proc,
-                    hard_timeout=timeout,
-                    idle_timeout=idle_cap,
-                    cancel_event=cancel_event,
-                    abort_reason=abort_reason,
-                    last_activity_ref=last_activity,
-                    lock=lock,
-                    logf=logf,
-                    log_callback=log_callback,
+            with safety.opencode_worker_permissions(cwd_path, cfg):
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=cwd_path,
+                    env=safety.restricted_opencode_env(cfg),
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    shell=False,
                 )
-            finally:
-                safety.unregister_pid(log_base, proc.pid)
-            for t in threads:
-                t.join(timeout=2)
+                safety.attach_to_job(proc)
+                safety.register_pid(log_base, proc, task_id=task_id, agent_id=agent_id, run_id=run_id)
+                if proc.stdin:
+                    proc.stdin.write(_build_prompt(task_spec, target_files, context_paths=context_paths, context_block=context_block))
+                    proc.stdin.close()
+                threads = [
+                    threading.Thread(target=pump, args=(proc.stdout, ""), daemon=True),
+                    threading.Thread(target=pump, args=(proc.stderr, "[stderr] "), daemon=True),
+                ]
+                for t in threads:
+                    t.start()
+
+                try:
+                    status, fatal_err, idle_timed_out = _poll_proc(
+                        proc,
+                        hard_timeout=timeout,
+                        idle_timeout=idle_cap,
+                        cancel_event=cancel_event,
+                        abort_reason=abort_reason,
+                        last_activity_ref=last_activity,
+                        lock=lock,
+                        logf=logf,
+                        log_callback=log_callback,
+                    )
+                finally:
+                    safety.unregister_pid(log_base, proc.pid)
+                for t in threads:
+                    t.join(timeout=2)
 
     max_diff_chars = int(cfg.get("max_diff_chars", 5000))
     if receipt_method == "git":
