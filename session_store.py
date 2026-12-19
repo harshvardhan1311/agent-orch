@@ -2911,13 +2911,12 @@ class SessionStore:
             return
 
         if ign := review_res.get("ignored_retry"):
-            self._add_message(
-                "system",
-                f"Ignored unknown RETRY_AGENT '{ign.get('agent_id')}' ({ign.get('reason')}).",
-                kind="info",
-                extra={"attempt_group": attempt_grp},
-                engine=review_engine,
-            )
+            self._add_message("system", f"Ignored unknown RETRY_AGENT '{ign.get('agent_id')}' ({ign.get('reason')}).", kind="info", extra={"attempt_group": attempt_grp}, engine=review_engine)
+        if adv := review_res.get("advisory_retry"):
+            with self._lock:
+                seen_adv = any(m.get("advisory_retry") and int(m.get("attempt_group") or 0) == int(attempt_grp) for m in self._state["brain"]["messages"])
+            if not seen_adv and str(adv.get("agent_id") or "").lower() not in ("", "none", "na", "n/a"):
+                self._add_message("system", f"Advisory RETRY_AGENT ignored ({adv.get('agent_id')}): {adv.get('reason') or 'run passed'}", kind="info", extra={"attempt_group": attempt_grp, "advisory_retry": adv}, engine=review_engine)
         reaction_txt = review_res.get("reaction") or comp.get("summary") or "Final review ready."
         self._add_message(
             "brain",
@@ -2952,6 +2951,9 @@ class SessionStore:
             else:
                 failing = comp.get("failing_agents") or []
                 first = failing[0] if failing else {}
+                cand_fail_ids = {str(c.get("agent_id")) for c in (self._state.get("comp_report") or {}).get("candidates", []) if (not c.get("verify_passed")) and c.get("failure_kind") != "blocked_by_dependency"}
+                if retry_aid and cand_fail_ids and retry_aid not in cand_fail_ids:
+                    retry_aid = next(iter(cand_fail_ids), None)
                 target_id = retry_aid or (first.get("agent_id") if not review_res.get("ignored_retry") else "") or ""
                 target_ag = next((a for a in self._state["agents"] if a["id"] == target_id), None)
                 target_name = (target_ag or {}).get("name") or first.get("name") or "Agent"

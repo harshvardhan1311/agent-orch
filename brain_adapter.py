@@ -3,6 +3,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -24,6 +25,8 @@ _TRIVIAL_WORDS = {
 _VAGUE_VERBS = {"fix", "improve", "refactor", "build", "make", "update", "change", "add", "create", "check", "help"}
 LINK_TTL_SEC = 60.0
 redact_secrets = redact.redact_secrets
+_LOG = logging.getLogger("agent_orch.brain")
+_SEEN_ADVISORY_RETRIES: set[tuple[str, str]] = set()
 
 
 def _windows_safe_verify(cmd: str, venv_py: str) -> str:
@@ -136,6 +139,53 @@ def parse_retry_agent_line(reply: str) -> tuple[str | None, str, str]:
         reason = " | ".join(reason_parts).strip()
         return cand_id, reason, tier_val
     return None, "", ""
+
+
+def select_retry_target(
+    cand_id: str | None,
+    cand_reason: str,
+    cand_tier: str,
+    comp_report: dict,
+    valid_ids: set[str],
+) -> tuple[str | None, str, str, dict | None, dict | None]:
+    """Enforce RETRY_AGENT hygiene: ignore on PASS, require valid failing candidate via failure_kind/attempts."""
+    overall = str(comp_report.get("overall") or "").strip().upper()
+    if overall == "PASS":
+        adv = None
+        if cand_id:
+            adv = {"agent_id": cand_id, "reason": redact_secrets(cand_reason), "tier": cand_tier}
+            key = (f"{comp_report.get('mode', '')}:{comp_report.get('prompt', '')[:80]}", f"{cand_id}:{cand_reason[:60]}")
+            if key not in _SEEN_ADVISORY_RETRIES:
+                _SEEN_ADVISORY_RETRIES.add(key)
+                _LOG.info("Advisory RETRY_AGENT ignored (comp.overall=PASS): %s (%s)", cand_id, redact_secrets(cand_reason or cand_tier or "advisory"))
+        return None, "", "", None, adv
+
+    if not cand_id:
+        return None, "", "", None, None
+    if cand_id not in valid_ids:
+        return None, "", "", {"agent_id": cand_id, "reason": redact_secrets(cand_reason), "tier": cand_tier}, None
+
+    cands = [c for c in (comp_report.get("candidates") or []) if isinstance(c, dict) and c.get("agent_id")]
+    if not cands:
+        return cand_id, redact_secrets(cand_reason), cand_tier, None, None
+
+    failed = [
+        c for c in cands
+        if (not c.get("verify_passed")) and str(c.get("failure_kind") or "") != "blocked_by_dependency"
+    ]
+    failed.sort(key=lambda c: (int(c.get("attempts") or 1), 0 if c.get("failure_kind") in ("verify_failed", "rate_limit", "timeout", "out_of_scope") else 1))
+    failed_ids = {str(c["agent_id"]) for c in failed}
+
+    if cand_id in failed_ids:
+        return cand_id, redact_secrets(cand_reason), cand_tier, None, None
+    if failed:
+        chosen = failed[0]
+        cid = str(chosen["agent_id"])
+        fk = str(chosen.get("failure_kind") or "verify_failed")
+        msg = cand_reason or f"Targeted actual failing candidate {cid} ({fk}, attempts={chosen.get('attempts') or 1}) instead of {cand_id}"
+        return cid, redact_secrets(msg), cand_tier, None, {"agent_id": cand_id, "reason": f"Redirected from non-failing {cand_id} to {cid}", "tier": cand_tier}
+    # No candidate actually failed (e.g. only conflict or passing agents)
+    return None, "", "", None, {"agent_id": cand_id, "reason": redact_secrets(cand_reason or "No failing candidate in report"), "tier": cand_tier}
 
 
 def _detect_test_cmd(cwd_path: Path, venv_py: str) -> tuple[str, str]:
@@ -482,7 +532,8 @@ class StandaloneBrainAdapter(BrainAdapter):
             c for c in cands
             if not c.get("verify_passed") and c.get("failure_kind") != "blocked_by_dependency"
         ]
-        if (mode == "split" or overall != "PASS") and failing_cands:
+        failing_cands.sort(key=lambda c: (int(c.get("attempts") or 1), 0 if c.get("failure_kind") else 1))
+        if overall != "PASS" and failing_cands:
             fc = failing_cands[0]
             retry_agent_id = fc.get("agent_id")
             fk = fc.get("failure_kind") or ""
@@ -552,6 +603,7 @@ class StandaloneBrainAdapter(BrainAdapter):
             "retry_reason": redact_secrets(retry_reason),
             "retry_tier": "",
             "ignored_retry": None,
+            "advisory_retry": None,
             "unmet_criteria": unmet_criteria,
         }
 
@@ -631,18 +683,10 @@ class StandaloneBrainAdapter(BrainAdapter):
                     "ignored_retry": None,
                 }
             valid_ids = {str(a.get("id")) for a in (agents or []) if a.get("id")}
-            retry_id = None
-            retry_reason = ""
-            retry_tier = ""
-            ignored_retry = None
             cand_id, cand_reason, cand_tier = parse_retry_agent_line(reply)
-            if cand_id:
-                if cand_id in valid_ids:
-                    retry_id = cand_id
-                    retry_reason = cand_reason
-                    retry_tier = cand_tier
-                else:
-                    ignored_retry = {"agent_id": cand_id, "reason": redact_secrets(cand_reason), "tier": cand_tier}
+            retry_id, retry_reason, retry_tier, ignored_retry, advisory_retry = select_retry_target(
+                cand_id, cand_reason, cand_tier, comp_report, valid_ids
+            )
             unmet_criteria = [
                 redact_secrets(um.strip())
                 for um in re.findall(r"UNMET_CRITERIA:\s*(.+)", reply)
@@ -669,6 +713,7 @@ class StandaloneBrainAdapter(BrainAdapter):
                 "retry_reason": redact_secrets(retry_reason),
                 "retry_tier": retry_tier,
                 "ignored_retry": ignored_retry,
+                "advisory_retry": advisory_retry,
                 "unmet_criteria": unmet_criteria,
             }
         except Exception as exc:
