@@ -683,6 +683,28 @@ class CoreUnitTests(unittest.TestCase):
             finally:
                 st.close()
 
+    def test_c_python_version_guard_and_metadata(self) -> None:
+        import tomllib
+
+        meta = tomllib.loads((Path(runner.__file__).resolve().parent / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(meta["project"]["requires-python"], ">=3.11")
+        readme = (Path(runner.__file__).resolve().parent / "README.md").read_text(encoding="utf-8")
+        self.assertIn(">=3.11", readme)
+
+        cli_path = str(Path(runner.__file__).resolve().parent / "cli.py")
+        srv_path = str(Path(runner.__file__).resolve().parent / "server.py")
+        for target in (cli_path, srv_path):
+            code = (
+                "import sys, runpy; "
+                "sys.version_info = (3, 10, 12, 'final', 0); "
+                f"runpy.run_path({target!r}, run_name='__main__')"
+            )
+            proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("Python 3.11 or newer", proc.stderr)
+            self.assertIn("3.10.12", proc.stderr)
+            self.assertNotIn("StrEnum", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

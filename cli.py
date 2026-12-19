@@ -1,7 +1,15 @@
+import sys
+
+if sys.version_info < (3, 11):
+    sys.stderr.write(
+        f"agent-orch requires Python 3.11 or newer (found {sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}). "
+        "Please install Python 3.11+ and recreate .venv.\n"
+    )
+    raise SystemExit(1)
+
 import json
 from pathlib import Path
 import shutil
-import sys
 import typer
 
 _APP_ROOT = str(Path(__file__).resolve().parent)

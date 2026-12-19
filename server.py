@@ -1,3 +1,11 @@
+import sys
+
+if sys.version_info < (3, 11):
+    sys.stderr.write(
+        f"agent-orch MCP server requires Python 3.11 or newer (found {sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}).\n"
+    )
+    raise SystemExit(1)
+
 import json
 from pathlib import Path
 import shutil
