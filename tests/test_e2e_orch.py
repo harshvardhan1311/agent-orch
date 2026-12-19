@@ -511,9 +511,9 @@ class AgentOrchE2ETests(unittest.TestCase):
                 ],
             }
         asyncio.run(_asgi(app, "POST", "/api/plan/approve", {}))
-        st_cap = _wait_until(store, lambda s: s["run_state"] == "Error" and s["brain"]["stage"] == "Final" and s["retry_counts"].get("agent-1", 0) >= 1)
+        st_cap = _wait_until(store, lambda s: s["run_state"] == "Needs attention" and s["brain"]["stage"] == "Final" and s["retry_counts"].get("agent-1", 0) >= 1)
         self.assertEqual(st_cap["retry_counts"].get("agent-1"), 1)
-        _wait_until(store, lambda s: s["run_state"] in ("Idle", "Done", "Error") and all(a.get("status") != "running" for a in s["agents"]))
+        _wait_until(store, lambda s: s["run_state"] in ("Idle", "Done", "Needs attention", "Error") and all(a.get("status") != "running" for a in s["agents"]))
 
 
 if __name__ == "__main__":

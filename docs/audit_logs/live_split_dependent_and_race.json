@@ -1,0 +1,140 @@
+{
+  "split_dependent": {
+    "elapsed_sec": 123.97,
+    "run_state": "Done",
+    "brain_stage": "Final",
+    "review_status": "Final ready",
+    "review_error": "",
+    "plan_is_fallback": false,
+    "plan_fallback_reason": "",
+    "verify_warnings": [],
+    "comp_overall": "PASS",
+    "comp_summary": "All 2 agent(s) merged cleanly and passed verification.",
+    "staged_files": [
+      "calc.py",
+      "test_calc.py"
+    ],
+    "staged_calc_contains_fix": true,
+    "real_opencode_cfg_exists_after": false,
+    "final_text_populated": true,
+    "final_text_preview": "**Overall:** PASS \u2014 both sections merged cleanly and passed verification.\n\n**Section 1 (agent-1, opencode/big-pickle)**\n- Fixed `calc.py`: `sub(a, b)` now returns `a - b` (was `a + b`).\n- Scope: `calc.py` (+1/-1). Verification passed.\n\n**Section 2 (agent-2, nvidia/nemotron-3.5-lightning-30b-a3b, depends on Section 1)**\n- Added `test_calc.py` with `unittest` cases covering `add` and `sub` (including negative/zero cases).\n- Scope: `test_calc.py` (+21/-0). Verification passed.\n\n**Notes:** No conflicts, no out-of-scope changes, and no degraded agents. Minor nit: `test_calc.py` is missing a trailin",
+    "degraded": [],
+    "receipts": [
+      {
+        "id": "agent-1",
+        "name": "Agent 1",
+        "role": "coder",
+        "tier": "fast",
+        "model": "opencode/big-pickle",
+        "model_used": "opencode/big-pickle",
+        "status": "pass",
+        "depends_on": [],
+        "blocked_by": [],
+        "duration_sec": 33.75,
+        "target_files": [
+          "calc.py"
+        ],
+        "files_changed": [
+          "calc.py"
+        ],
+        "out_of_scope_files": [],
+        "verify_cmd": "C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -m py_compile calc.py",
+        "verify_exit_code": 0,
+        "verify_error": "",
+        "failure_kind": "",
+        "lines_added": 1,
+        "lines_deleted": 1,
+        "attempt_history": [
+          {
+            "attempt": 1,
+            "task_id": "74555f01",
+            "model": "opencode/big-pickle",
+            "status": "pass",
+            "failure_kind": "",
+            "reason": "",
+            "started": 1797717669.805,
+            "ended": 1797717704.352,
+            "partial_files": []
+          }
+        ]
+      },
+      {
+        "id": "agent-2",
+        "name": "Agent 2",
+        "role": "tester",
+        "tier": "fast",
+        "model": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+        "model_used": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+        "status": "pass",
+        "depends_on": [
+          "agent-1"
+        ],
+        "blocked_by": [],
+        "duration_sec": 31.44,
+        "target_files": [
+          "test_calc.py"
+        ],
+        "files_changed": [
+          "test_calc.py"
+        ],
+        "out_of_scope_files": [],
+        "verify_cmd": "C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -m unittest test_calc",
+        "verify_exit_code": 0,
+        "verify_error": "",
+        "failure_kind": "",
+        "lines_added": 21,
+        "lines_deleted": 0,
+        "attempt_history": [
+          {
+            "attempt": 1,
+            "task_id": "2739178c",
+            "model": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+            "status": "pass",
+            "failure_kind": "",
+            "reason": "",
+            "started": 1797717704.856,
+            "ended": 1797717737.074,
+            "partial_files": []
+          }
+        ]
+      }
+    ]
+  },
+  "race": {
+    "elapsed_sec": 67.62,
+    "run_state": "Done",
+    "brain_stage": "Final",
+    "review_status": "Final ready",
+    "review_error": "",
+    "comp_overall": "PASS",
+    "comp_summary": "Winner: Agent 2 (nvidia/nvidia/nemotron-3.5-lightning-30b-a3b) ranked #1 with score 109.5.",
+    "winner_id": "agent-2",
+    "candidates": [
+      {
+        "id": "agent-2",
+        "rank": 1,
+        "model": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+        "verify_passed": true,
+        "score": 109.5,
+        "files": [
+          "text_util.py"
+        ],
+        "duration_sec": 27.47
+      },
+      {
+        "id": "agent-1",
+        "rank": 2,
+        "model": "opencode/big-pickle",
+        "verify_passed": true,
+        "score": 108.1,
+        "files": [
+          "text_util.py"
+        ],
+        "duration_sec": 34.42
+      }
+    ],
+    "real_opencode_cfg_exists_after": false,
+    "final_text_populated": true,
+    "degraded": []
+  }
+}

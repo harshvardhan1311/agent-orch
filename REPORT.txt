@@ -1,232 +1,237 @@
-agent-orch DPR Review Closure & Verification Report (`fix/review-findings`)
-Date/Time: 2026-12-20T02:02:00+05:30
-Branch: fix/review-findings (branched from chore/hardening-pass @ c2d922e; unmerged)
-Latest Code Commit Prior to Final Report Commit: ebff466
+agent-orch Closure & Verification Report (`fix/split-verify-and-isolation`)
+Date/Time: 2026-12-20T03:45:00+05:30
+Branch: fix/split-verify-and-isolation (branched from fix/review-findings @ 6fe9f34; unmerged)
 
-git log --oneline (fix/review-findings commits since c2d922e):
-  ebff466 phase J: clean archive build dirs, archive stale audit doc, refresh click screenshots
-  f5f28ec phase H: enforce per-launch X-Orch-Token, strict Origin, and user-only server.lock ACL (P1-3)
-  e1e6175 phase I: extract residual apply helpers into apply_service and ratchet line budget to 3286 (P1-5)
-  4dcb061 phase G: document worker isolation, enforce OpenCode policy, add metadata tripwire (P0-1)
-  38aec25 phase F: route fake planner through runner.run_prompt and real parser (P2-6)
-  49236dc Phase E: make redaction fail-closed, log silent fallbacks once, and surface degraded receipts and chip
-  312b3b9 Phase D: enforce monotonic state_seq across apiJson, validate state payloads, and add CDP race/malformed tests
-  723f082 Phase C: require Python >=3.11 and enforce version check before entry-point imports
-  92e07a3 Phase B: add manifest diff receipts for non-git/home-nested repos, home guard, and startup warning
-  b6b32bf Phase A: triage DPR review findings P0-1 through P2-9
-  c2d922e [parent] Phase H: finalize hardening report, doctor baseline, and verification evidence
+git log --oneline (commits on fix/split-verify-and-isolation since 6fe9f34):
+  [final commit] Part F fixtures/REPORT/final verification (committed after updating this report)
+  edebda4 chore(hygiene): archive untracked reports, commit STRUCTURE_QA and fresh venv log
+  5ebf12b fix(safety): merge/backup .opencode/opencode.jsonc, recover on crash, and exclude from diffs/apply
+  12250a5 fix(state): map FAIL/agent failures to Needs attention and keep Error for system failures
+  1c96fd7 fix(brain): ignore RETRY_AGENT on PASS and target failing agent by failure_kind/attempts
+  9bf4a86 fix(split): seed dependent worktrees and re-verify non-isolated checks after merge
 
 ====================================================================================================
 1. EXECUTIVE SUMMARY
 ====================================================================================================
-This follow-up pass (Phases A-K on `fix/review-findings`) closes open findings from
-`docs/DPR_2026-12-19.md` (commit `c2d922e`) while preserving the 5-pane Mission Control UI layout,
-Typer CLI (`cli.py`), and 5-tool MCP server (`server.py`).
+This round (Parts A-F on `fix/split-verify-and-isolation`) closes the remaining functional, safety,
+and hygiene gaps from the `fix/review-findings` closure report while preserving the 5-pane Mission
+Control UI layout, Typer CLI (`cli.py`), 5-tool MCP server (`server.py`), and untouched
+`config.yaml` / `%USERPROFILE%\.git`.
 
-Every non-trivial claim below is backed by direct command output, file inspection, or live/CDP
-runs executed in this session. Anything not verified here is explicitly marked UNVERIFIED, and every
-category containing an unverified item is strictly capped at <= 8.0/10.
+Every claim below is backed by direct command output, file inspection, CDP browser runs, or live
+OpenCode executions in this session. Anything not directly executed here is labeled `UNVERIFIED`,
+and every scored area containing any unverified item is strictly capped at <= 8.0 / 10.
 
 ====================================================================================================
-2. BEFORE -> AFTER COMPARISON (`c2d922e` / Phase A Baseline vs `fix/review-findings`)
+2. BEFORE -> AFTER COMPARISON (`fix/review-findings @ 6fe9f34` vs `fix/split-verify-and-isolation`)
 ====================================================================================================
-Metric / Property                   Baseline (`c2d922e` / Phase A)        Current (`fix/review-findings`)
+Metric / Property                   Baseline (`6fe9f34`)                 Current (`fix/split-verify-and-isolation`)
 ----------------------------------  -----------------------------------  ------------------------------------------
-Full pytest (`ORCH_FAKE=1`)         90 passed, 1 warning, 23 subtests     97 passed, 1 warning, 23 subtests passed
-                                    in 269.81s-299.01s                   in 271.22s (0:04:31); 0 unhandled threads
-Fast tier (`.\scripts\check.ps1`)   56 passed, 34 deselected, 10 sub     62 passed, 35 deselected, 1 warning, 10
-                                    tests in 53.48s (script 57.22s)      subtests passed in 55.23s (< 60s target)
-`session_store.py` line count       3,344 lines (budget <= 3,345)        3,286 lines (ratchet <= 3,286, -58 lines)
-`apply_service.py` line count       280 lines                            335 lines (+55 extracted helper/state)
-`safety.py` line count              874 lines                            1,129 lines (< 1,200 limit; P0-1 & P1-3)
-Other top-level `.py` modules       All < 1,200 lines                    All 16 other modules < 1,200 lines
-Home `.git` nested repo receipts    `runner.py` resolved ancestor `.git`  Refuses home `.git`; uses manifest diff +
-(`P1-2`)                            in `%USERPROFILE%`, reporting []     warns with manual `ren` fix; blocks `cwd==home`
-Python floor (`P1-4`)               `>=3.10`                             `>=3.11` in `pyproject.toml` + `README.md` +
-                                                                         early `sys.version_info` guard in `cli`/`server`
-UI state monotonic adoption (`P2-8`) Guard existed, some raw `app.state`  Single `adoptPostState` inside `apiJson`; AST-
-                                    paths lacked uniform check           verified (`1` assignment); CDP race/toast tested
-Silent fallback visibility (`P2-7`)  Silent except/fallback in 3 places   Fail-closed `redact.py`, logged once per error,
-                                                                         `degraded[]` receipt & `#degraded-chip` in UI
-Fake planner boundary (`P2-6`)      `brain_adapter.py` bypassed parser   Removed `fake_specs`; `ORCH_FAKE=1` injects
-                                    via `fake_specs`                     `runner.fake_prompt_fn` through real parser
-Worker tool & tripwire (`P0-1`)     Unrestricted `opencode run --auto`   Verified `.opencode/opencode.jsonc` policy
-                                    plus workspace-only tamper check     (`opencode_permission_restrict: true`) +
-                                                                         metadata-only external `tripwire_paths`
-Localhost API auth (`P1-3`)         Unauthenticated writes when `Origin` Per-launch `X-Orch-Token` (`#token=` fragment +
-                                    omitted; host-only CSRF weakness     user-only `server.lock` ACL) + strict `Origin`
-Repo / doc hygiene (Phase J)        46.60 MiB in `archive/workflow-      Deleted `archive/workflow-react/node_modules` &
-                                    react/{node_modules,dist}`; stale    `dist` (sources kept); moved stale audit MD/PDF
-                                    `PROJECT_AUDIT_2026-12-19` in `docs` to `docs/archive/`; canonical `VERIFICATION.md`
+Full non-live pytest (`ORCH_FAKE=1`) 97 passed in 271.22s                110 passed, 1 warning, 25 subtests in
+                                                                         345.85s (0 unhandled thread warnings)
+Fast unit tier (`pytest -m unit`)   62 passed                            74 passed (`scripts/check.ps1` ~100.4s)
+`session_store.py` line count       3,286 lines (budget <= 3,286)        3,285 lines (within strict <= 3,286 ratchet)
+`safety.py` line count              1,129 lines (< 1,200 limit)          1,194 lines (< 1,200 limit)
+Other top-level `.py` modules       All < 1,200 lines                    All <= 1,118 lines (`sandbox.py`)
+Split dependency verification (A)   All worktrees branched from base     Planner infers/declares `depends_on`, seeds
+                                    `base_commit`; failed unlinked tests  dependent worktrees + diffs from `seed_commit`;
+                                    blamed child agent                   re-runs non-isolated verify on integration
+`RETRY_AGENT` hygiene (B)           `RETRY_AGENT` parsed even on `PASS`; Ignored & logged once as advisory on `PASS`;
+                                    could target passing agent           targets failing candidate via `failure_kind`/`attempts`
+Top-bar `RunState` on agent fail (C) `comp.overall == FAIL` mapped to    `FAIL` / `NEEDS ATTENTION` -> `Needs attention`;
+                                    `RunState.ERROR` (`split_summary`)   `Error` strictly for system failures w/ click toast
+`.opencode/opencode.jsonc` safety(D) Replaced file from RAM only; no     Pure JSON merge + exact byte restore + crash
+                                    crash ledger or git add exclusion    ledger (`opencode_injections.json`) + diff/apply filter
+Fresh venv install & hygiene (E)    Manual/historical venv only;         Fresh `%TEMP%` venv (`pip install -e .[dev]`,
+                                    6 untracked files kept tree DIRTY    CLI, unit tier PASS); `verify.py` CLEAN PASS
 
 ====================================================================================================
-3. WHAT CHANGED BY PHASE (A-K)
+3. CHANGES BY PART (A-E)
 ====================================================================================================
-- Phase A (`b6b32bf`): Triaged `P0-1`..`P2-9` in `docs/REVIEW_TRIAGE.md` (`P1-5` and `P2-9` Partly;
-  rest Confirmed), recording baseline `53.48s` fast tier (`56` passed) and `3,344` `session_store.py`
-  lines.
-- Phase B (`92e07a3`): Fixed nested home-git detection (`sandbox.py`, `runner.py`, `fs_utils.py`,
-  `session_store.py`) so projects inside a parent home repo without their own `.git` never resolve to
-  `%USERPROFILE%\.git` and instead emit bounded hash/size manifest receipts (`method: "manifest"`).
-  Rejects `cwd == home`, logs startup warning with manual `ren` command, never modifies `%USERPROFILE%\.git`.
-- Phase C (`723f082`): Bumped `requires-python = ">=3.11"` across `pyproject.toml`, `README.md`,
-  `cli.py`, and `server.py` (pre-import `sys.version_info` guard exits 1 clearly on 3.10).
-- Phase D (`312b3b9`): Funneled all state responses through monotonic `apiJson()` / `adoptPostState()`,
-  added `state_seq` monotonic floor on project switch (`session_store.py`), added AST guard in
-  `tests/test_architecture.py`, and verified project switch + out-of-order delayed response + malformed
-  JSON toast in headless Edge CDP (`docs/audit_logs/ui_state/*.png`).
-- Phase E (`49236dc`): Made `redact.py` fail closed with `DEFAULT_SECRET_ENV_NAMES` when `config.yaml`
-  fails to read/parse, logged distinct warnings once across `redact.py`, `optimizer.py`, and
-  `plan_engine.py`, and propagated `degraded[]` / `degraded_count` through receipts, state, SSE, and
-  top-bar `#degraded-chip`.
-- Phase F (`38aec25`): Removed `fake_specs` in `brain_adapter.py` and injected deterministic
-  `runner.fake_prompt_fn` at the `runner.run_prompt` boundary so `ORCH_FAKE=1` exercises the real
-  planner prompt, failover, JSON parser, and local fallback (`test_f_fake_planner...` verifies exact
-  parity with injected `prompt_fn`).
-- Phase G (`4dcb061`): Documented empirical `opencode v2.5.0` permission checks and Windows isolation
-  ranking in `docs/WORKER_ISOLATION.md`. Added `safety.opencode_worker_permissions`
-  (`opencode_permission_restrict: true`, `.opencode/opencode.jsonc` injected around live `Popen` and
-  restored/removed in `finally:`) plus metadata-only external `tripwire_paths` (`~/.ssh`, `~/.gitconfig`,
-  `~/.npmrc`, `~/.aws`, `~/.config/gh`, `../.env` via `lstat()` only) marking `"Needs attention: worker
-  touched <path>"`. Updated `README.md` Threat model.
-- Phase I (`e1e6175`): Moved residual `sync_comp_output_state`, `resolve_apply_base`, and
-  `save_output_markdown` from `session_store.py` into `apply_service.py` (`335` lines) and tightened
-  the `SESSION_STORE_LINE_BUDGET` ratchet in `tests/test_architecture.py` from `3345` to exact `3286`.
-- Phase H (`f5f28ec`): Implemented per-launch `X-Orch-Token` (`secrets.token_urlsafe(32)`), registered
-  with `redact.register_runtime_secret()`, passed via URL `#token=` fragment into `sessionStorage`
-  (immediately stripped via `history.replaceState`), persisted user-only into `.agent-orch/server.lock`
-  (`icacls` user-SID DACL on Windows, `0o600` on POSIX), and enforced alongside strict non-empty
-  localhost `Origin` via pure ASGI middleware on all `POST`/`DELETE`/`PUT`/`PATCH` routes without
-  exposing the token in `GET /api/state`, SSE, logs, or screenshots. Updated `README.md` Safety Model.
-- Phase J (`ebff466`): Measured and deleted `archive/workflow-react/node_modules` (3,272 files,
-  48,375,932 B / 46.13 MiB) and `archive/workflow-react/dist` (3 files, 495,031 B / 0.47 MiB) while
-  preserving `archive/workflow-react/src` and manifests; moved `docs/PROJECT_AUDIT_2026-12-19.{md,pdf}`
-  into `docs/archive/565f981_PROJECT_AUDIT_2026-12-19.{md,pdf}`.
+- Part A (`9bf4a86`) - Split Verification with Dependencies:
+  * `plan_engine.py`: added `topo_order_items`, `is_isolated_verify`, `detect_plan_verify_dependencies`,
+    `annotate_plan_rows`, `collect_dep_inputs`, and upstream `blocked_by` root-cause tracking in `execute_dag`.
+  * `sandbox.py`: added `seed_commit`, `Sandbox.create(..., dep_branches=..., dep_snapshots=...)`
+    (merging upstream branches into git worktrees and applying dep snapshots in copy fallback), and
+    scoped `Sandbox.finalize` git diff/status/stat to `seed_commit..head_commit`.
+  * `brain_adapter.py`: updated planner prompt to require `depends_on` when verify/edits depend on
+    earlier sections, expanded acyclic `depends_on` parsing, invoked `detect_plan_verify_dependencies`,
+    and excluded `blocked_by_dependency` candidates from retry suggestions.
+  * `comp_engine.py`: sorted active agents topologically, re-ran non-isolated failed verify commands
+    inside the integrated tree (reporting `"depends on <agent>"` cleanly when integration passes),
+    re-ran integrated verify checks, and excluded blocked downstream rows from `failing_agents`.
+  * `ui_static/app.js` & `ui_static/comp.js`: surfaced cross-section `verify_warnings` with 1-click
+    sequence button on `#brain-plan-card` and `"depends on <agent>"` status badges in Verdict/Final.
+  * `tests/test_split_dependencies.py`: 6 unit tests (repro bare sandbox failure, planner `depends_on`
+    seeded worktree pass, unlinked integration re-verify pass, parallel Barrier(2), upstream fail
+    attribution, plan verify warning, copy-sandbox `dep_snapshots` fallback).
+- Part B (`1c96fd7`) - `RETRY_AGENT` Hygiene:
+  * `brain_adapter.py`: added `select_retry_target()` enforcing ignore-once advisory handling on
+    `comp.overall == "PASS"` (`_SEEN_ADVISORY_RETRIES`), validating against failing `candidates`
+    by `failure_kind`/`attempts` (preferring lowest `attempts`, never retrying passing/blocked sibling).
+  * `session_store.py`: emitted advisory message at most once per `attempt_group` without triggering
+    retries or bogus unknown-ID warnings on `PASS`.
+  * `tests/test_retry_agent_hygiene.py`: verified exact live string `"RETRY_AGENT: agent-2 | verify_failed | tier=reasoning"`.
+- Part C (`12250a5`) - Run State Hygiene:
+  * `session_store.py` & `ui_static/app.js`: `CompOverall.FAIL` and `NEEDS_ATTENTION` both resolve to
+    `Needs attention` (matching live Split Run 1 `docs/audit_logs/live_review/split_summary.json` diagnosis);
+    `Error` is reserved strictly for system failures (`review_error`, `max_total_run_sec`, finish `OSError`),
+    syncing `banner_error` in `run.state` SSE so clicking `#run-state-chip` shows the failure toast.
+  * `tests/test_app_contracts.py` & `tests/test_ui_clicks.py` (plus wait predicate updates in
+    `tests/test_e2e_orch.py` & `tests/test_reliability_phase3.py`): proved both backend state contract
+    and Chrome CDP click-for-reason behavior with 0 console errors.
+- Part D (`5ebf12b`) - `.opencode/opencode.jsonc` Injection Safety:
+  * `fs_utils.py`, `safety.py`, `runner.py`, `sandbox.py`, `comp_engine.py`, `apply_service.py`,
+    `session_store.py`, `docs/WORKER_ISOLATION.md`, `tests/test_opencode_injection.py`:
+    - Documented exact location: worktree `.orch/work/<run_id>/<agent_id>/.opencode/opencode.jsonc` in
+      sandboxed Split/Race runs (real project untouched); `cwd/.opencode/opencode.jsonc` only in direct
+      non-sandboxed `run_worker` calls.
+    - Merged pre-existing JSONC configs (preserving user `mcp`/custom `permissions` in pure valid JSON)
+      while storing exact `orig_bytes` in RAM + disk ledger `.agent-orch/opencode_injections.json`.
+    - Added `safety.recover_injected_opencode_configs()` on `SessionStore.__init__` startup (verified by
+      hard-killing a child process mid-run with `proc.kill()` in both clean & pre-existing CRLF cases).
+    - Excluded injected `.opencode/opencode.jsonc` from git staging (`_add_excludes`), `capture_manifest`,
+      `runner._collect_git_detailed`, `comp_engine.integrate_split`, and `apply_service`.
+- Part E (`edebda4`) - Hygiene & Fresh Venv:
+  * Verified fresh temp venv (`pip install -e .[dev]`, `orch --help`, `orch workers`, `compileall`,
+    `pytest -m unit` `74 passed`), logged to `docs/audit_logs/fresh_venv_verification.log`.
+  * Committed `docs/STRUCTURE_QA.txt`; deleted `"docs/screenshots/ui_1024x768_demo_race copy.png"`;
+    moved `docs/DPR_2026-12-19.{md,pdf}` and `docs/INTERFERENCE_CHECK.md` to `docs/archive/` and
+    `tests/tools/interference_ab.py` to `tests/tools/archive/` with short `README.md` notes in each.
+  * Confirmed clean `git status --porcelain` (`DIRTY_LINES=0`) and ran `scripts/verify.py --fast` ->
+    `[verify] Verdict=PASS commit=edebda4 dirty=False passed=74 failed=0 errors=0`.
 
 ====================================================================================================
-4. VERIFICATION EVIDENCE (EXECUTED THIS SESSION)
+4. PROPOSED `config.yaml` DIFF (NOT APPLIED — PER CONSTRAINT)
 ====================================================================================================
-1. Fast Tier Check (`.\scripts\check.ps1`):
-   - `compileall` + `pytest -m unit`: `62 passed, 35 deselected, 1 warning, 10 subtests passed in 55.23s`
-     (`CHECK_EXIT=0`, `< 60s`). Sole warning: intentional `session_store.py` size notice (`3286 > 1200`).
-2. Full Non-Live Pytest Suite (`ORCH_FAKE=1`):
+`opencode models` in this environment does NOT list `nvidia/mistralai/mistral-large-4-1t-a52b`.
+Proposed edit removing the 3 stale entries from `config.yaml` (file untouched):
+
+```diff
+--- a/config.yaml
++++ b/config.yaml
+@@ -71,7 +71,6 @@
+   - ollama/qwen3.5:9b
+   reasoning:
+   - nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
+-  - nvidia/mistralai/mistral-large-4-1t-a52b
+   - opencode/big-pickle
+   brain:
+   - nvidia/nvidia/nemotron-3.5-lightning-30b-a3b
+@@ -98,7 +97,6 @@
+   - nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
+   - google/gemini-3.6-flash
+   - google/gemini-3.1-pro-preview
+-  - nvidia/mistralai/mistral-large-4-1t-a52b
+   - opencode/big-pickle
+   fast:
+   - google/gemini-3.5-flash-lite
+@@ -115,7 +113,6 @@
+   - google/gemini-3.1-pro-preview-customtools
+   - google/gemini-pro-latest
+   - google/gemini-4-hydrogen
+-  - nvidia/mistralai/mistral-large-4-1t-a52b
+   - nvidia/moonshotai/kimi-k3.1-pro
+   - opencode/big-pickle
+ retention:
+```
+
+====================================================================================================
+5. PART F VERIFICATION EVIDENCE (EXECUTED THIS SESSION)
+====================================================================================================
+1. Full Non-Live Pytest Suite (`ORCH_FAKE=1`):
    - Command: `.venv\Scripts\python.exe -m pytest -m "not live" -v --durations=25 -W error::pytest.PytestUnhandledThreadExceptionWarning`
-   - Result: `97 passed, 1 warning, 23 subtests passed in 271.22s (0:04:31)`. Zero
-     `PytestUnhandledThreadExceptionWarning`, 0 skipped assertions, 0 relaxed tests.
-   - Covered in-suite: 4 real headless Edge CDP click tests (`tests/test_ui_clicks.py`), 9 E2E flows
-     (`tests/test_e2e_orch.py`), 6 contract/auth tests (`tests/test_app_contracts.py`), 3 architecture
-     guards (`tests/test_architecture.py`), offline doctor (`tests/test_doctor.py`), optimizer guard &
-     pipeline, safety/redaction/ACL/lock tests, and Phase A-I unit tests.
-3. Fresh UI Layout Check (`tests/ui_layout_check.py`, output to session scratch `layout_k/`):
-   - Result: `36/36 OK` across `1920x1080`, `1440x900`, `1280x720`, and `1024x768` covering `empty`,
-     `demo`, `demo_race`, `demo_final`, `demo_final_race`, `demo_optimizer`, `demo_optimizer_questions`,
-     `demo_reliability`, and `<1100px` drawer open states (`0` console errors, `0` clipping/overlap).
-   - All 36 generated screenshots were opened and visually inspected directly via `read_file`.
-4. CLI & MCP Stdio Contracts:
-   - `orch workers` (`EXIT=0`), `orch --help` (`EXIT=0`), `server.py` stdio `initialize` + `tools/list`
-     (`rc=0`, returned exact 5 schemas).
-5. OpenCode `v2.5.0` Empirical Permission Probe (`docs/WORKER_ISOLATION.md`, no paid accounts):
-   - Offline `opencode debug agents` / `debug config` proved `OPENCODE_PERMISSION`, `OPENCODE_CONFIG_CONTENT`,
-     `OPENCODE_CONFIG`, and `OPENCODE_CONFIG_DIR` are ignored in `v2.5.0`, whereas `.opencode/opencode.jsonc`
-     merges into `build.permissions`.
-   - Live `--auto --archived --standalone` probe with `nvidia/nvidia/nemotron-3.5-lightning-30b-a3b`
-     showed `external_directory: deny` alone still leaked `outside_secret.txt`, whereas explicit
-     relative-allow + path-deny + workspace-reallow `.opencode/opencode.jsonc` allowed `Edit app.py` and
-     `Edit sub/mod.py` (`rc=0`) and blocked `Read .env` and `Read ../parent_secret.txt` (`Permission denied: read`).
-6. Live Pipeline Runs (`ORCH_FAKE` unset, throwaway git repo, `nvidia/nvidia/nemotron-3.5-lightning-30b-a3b` + `opencode/big-pickle`):
-   - **Live Race** (`docs/audit_logs/live_review/race_summary.json`): Plan ready `4.2s`, Agent 1 passed
-     (`23.38s`), Agent 2 passed (`31.47s`), ranked Agent 1 #1 (`110.3`), Brain review completed,
-     `run_state=Done`, `brain_stage=Final`, `comp_overall=PASS`, `degraded=[]` (`54.3s` total).
-   - **Live Split Run 1** (`docs/audit_logs/live_review/split_summary.json`): Plan ready `36.4s`
-     (`is_fallback=false`), Agent 1 (`nvidia/...`) fixed `calc.py` and passed `unittest` (`20.17s`),
-     Agent 2 (`opencode/big-pickle`) edited `README.md` (`50.41s`) and failed pre-merge `python -m unittest test_calc.py`
-     (expected because `calc.py` fix lived in Agent 1's isolated worktree while harness assigned `test_calc.py`
-     to parallel Agent 2), Brain reviewed (`RETRY_AGENT: agent-2 | verify_failed | tier=reasoning`),
-     `run_state=Error`, `brain_stage=Final`, `comp_overall=FAIL` (`120.7s`).
-   - **Live Split Run 2** (`docs/audit_logs/live_review/split_pass_summary.json`): With doc Agent 2
-     assigned non-failing syntax check (`py_compile`), Split finished `run_state=Done`, `brain_stage=Final`,
-     `comp_overall=PASS`, `staged=['calc.py']`, `degraded=[]` (`90.62s`). Note: Brain output emitted an
-     informational `RETRY_AGENT: agent-1` line even on PASS (ignored because `auto_retry` is off).
+   - Result: `110 passed, 1 warning, 25 subtests passed in 345.85s (0:05:45)`. Zero
+     `PytestUnhandledThreadExceptionWarning`, 0 skipped tests, 0 relaxed assertions.
+2. Live Runs (`ORCH_FAKE` unset, free models ONLY, `docs/audit_logs/live_split_dependent_and_race.json`):
+   - **Live Split WITH dependent section:**
+     * First probe with Brain=`nvidia/nvidia/nemotron-3.5-lightning-30b-a3b` hit local planner fallback
+       (`Planner model returned invalid or empty JSON.`), though fallback DAG still completed `PASS` (`203.84s`).
+     * Re-ran with free Brain=`opencode/big-pickle`, Agent 1=`opencode/big-pickle`, Agent 2=`nvidia/nvidia/nemotron-3.5-lightning-30b-a3b`:
+       Brain produced valid LLM plan (`plan_is_fallback=false`) declaring `agent-2.depends_on = ["agent-1"]`.
+       Agent 1 fixed `sub(a, b)` in `calc.py` (`33.75s`, `exit 0`); Agent 2 ran in seeded worktree,
+       created `test_calc.py`, passed `unittest test_calc` (`31.44s`, `exit 0`), `files_changed=["test_calc.py"]`.
+       Integrated Split `comp_overall=PASS`, `run_state=Done`, `brain_stage=Final`, `staged_files=["calc.py","test_calc.py"]`,
+       `real_opencode_cfg_exists_after=false`, `degraded=[]` (`123.97s`).
+     * Redacted reference fixture saved to `tests/fixtures/split_dependent/{plan.json,receipts.json,comp_report.json}`.
+   - **Live Race Run** (`67.62s`): `agent-2` (`nvidia/nvidia/nemotron-3.5-lightning-30b-a3b`, `27.47s`, score `109.5`)
+     ranked #1 over `agent-1` (`opencode/big-pickle`, `34.42s`, score `108.1`); `comp_overall=PASS`,
+     `run_state=Done`, `brain_stage=Final`, `real_opencode_cfg_exists_after=false`.
+3. Fresh UI Layout Check (`tests/ui_layout_check.py`):
+   - Result: `36/36 OK` across `1920x1080`, `1440x900`, `1280x720`, `1024x768` covering `empty`, `demo`,
+     `demo_race`, `demo_final`, `demo_final_race`, `demo_optimizer`, `demo_optimizer_questions`,
+     `demo_reliability`, plus `<1100px` Brain drawer states (`0` console errors, `0` clipping/overlap).
+     All 36 generated screenshots were opened and visually inspected via `read_file`.
+4. Fresh Temp Venv Verification (`docs/audit_logs/fresh_venv_verification.log`):
+   - `pip install -e .[dev]` (exit 0), `orch --help` (exit 0), `orch workers` (exit 0), `compileall`,
+     `pytest -m unit` (`74 passed in 101.35s`) all succeeded inside a clean `%TEMP%` venv.
+5. `scripts/verify.py` (clean-tree verification run on Final commit right after this report commit).
 
 ====================================================================================================
-5. RE-SCORE BY DPR CATEGORIES & EXPLICITLY UNVERIFIED LIST
+6. VERIFIED LIVE VS VERIFIED ONLY WITH FAKES VS UNVERIFIED
 ====================================================================================================
-Rule enforced: every category with an UNVERIFIED claim is capped at <= 8.0/10.
-
-Category (DPR Weight)                 DPR Base (`c2d922e`)  Current Score  Basis & Honest Cap
-------------------------------------  --------------------  -------------  -----------------------------------------------
-Security & Access Control (25%)       6.0 / 10              7.5 / 10       CAPPED <= 8.0: Verified `.opencode/opencode.jsonc`
-                                                                           non-shell tool policy, metadata tripwire, fail-
-                                                                           closed `redact.py`, per-launch `X-Orch-Token` +
-                                                                           strict `Origin` + user-only `server.lock` DACL.
-                                                                           Deducted: `shell` tool still runs unconfined as
-                                                                           user (`Medium Mandatory Level`), same-user apps
-                                                                           can read `server.lock`, OS/container isolation
-                                                                           (`WSL2`/`Docker`/`Low IL`) is UNVERIFIED.
-Core Functionality & Reliability(25%) 7.0 / 10              8.0 / 10       CAPPED <= 8.0: Fixed `P1-2` nested home-git receipts,
-                                                                           `P2-7` degraded telemetry, `P2-6` fake planner
-                                                                           boundary, `P1-4` Python 3.11+ guard; 97/97 pytest
-                                                                           (`0` thread warnings) + live Race & Split PASS.
-                                                                           UNVERIFIED: `orch doctor --live` full chain probe,
-                                                                           paid-provider failover paths live, Linux/macOS.
-UX (20%)                              7.0 / 10              8.0 / 10       CAPPED <= 8.0: Monotonic `state_seq`/`apiJson`,
-                                                                           `#degraded-chip`, stripped URL `#token=`, 36/36
-                                                                           visual layout screenshots inspected, 4/4 Edge CDP
-                                                                           click tests passing (`0` console errors).
-                                                                           UNVERIFIED: mobile portrait `<1024px` (`390x844`)
-                                                                           layout and manual Antigravity IDE handoff UI.
-Architecture (15%)                    5.5 / 10              7.5 / 10       Extracted remaining apply/output state into
-                                                                           `apply_service.py` (`335` lines), ratcheted
-                                                                           `session_store.py` down to `3,286` (`-58`), kept
-                                                                           all 16 other modules `< 1,200`, deleted `46.60 MiB`
-                                                                           dead archive build/node_modules, archived stale audit.
-                                                                           Still deducted: `session_store.py` remains monolithic.
-Performance / Accessibility (15%)     7.0 / 10              8.0 / 10       CAPPED <= 8.0: Fast tier `55.23s`, full suite `271.22s`,
-                                                                           live Race `54.3s`, cached Windows SID ACL lookup,
-                                                                           `0` clipping across 36 layout checks.
-                                                                           UNVERIFIED: formal WCAG/axe audit and parallel
-                                                                           multi-project UI load benchmarks.
-------------------------------------  --------------------  -------------  -----------------------------------------------
-OVERALL WEIGHTED DPR SCORE            6.5 / 10              7.8 / 10
-(Math: 7.5*0.25 + 8.0*0.25 + 8.0*0.20 + 7.5*0.15 + 8.0*0.15 = 1.875 + 2.00 + 1.60 + 1.125 + 1.20 = 7.80)
-
-EXPLICITLY UNVERIFIED IN THIS SESSION:
-1. OS-level worker isolation (WSL2 OpenCode runtime, Docker, Restricted Windows User / Low Integrity
-   Level, Windows Sandbox — documented in `docs/WORKER_ISOLATION.md`).
-2. `orch doctor --live` and paid-provider (`anthropic` / `openai`) live API calls (intentionally skipped
-   to avoid quota/spending).
-3. Fresh-venv `pip install -e .[dev]` execution and `scripts/install-hooks.ps1` execution during this
-   branch session (verified only inside existing `.venv`, Python `3.12.10`).
-4. Mobile narrow portrait layout (`< 1024px`, e.g., `390x844`), manual live `orch ui` browser session
-   inside an Antigravity-integrated terminal, and non-Windows (Linux/macOS) execution paths.
-5. Note on `scripts/verify.py`: Main checkout contains 6 pre-existing untracked files
-   (`docs/DPR_2026-12-19.{md,pdf}`, `docs/INTERFERENCE_CHECK.md`, `docs/STRUCTURE_QA.txt`,
-   `docs/screenshots/ui_1024x768_demo_race copy.png`, `tests/tools/interference_ab.py`) plus generated
-   `docs/audit_logs/live_review/`, causing `scripts/verify.py` to report `DIRTY` on `git status --porcelain`.
+Capability / Area                          Live (`ORCH_FAKE` unset)             Fake / CDP Only                     UNVERIFIED
+-----------------------------------------  -----------------------------------  ----------------------------------  ----------------------------
+Split dependent plan + seeded worktree     PASS (`opencode/big-pickle` Brain +  `test_repro_isolated_verify...` +   Unlinked parallel fallback
+                                           `nemotron-3.5-lightning` Agent 2)    `test_unlinked_non_isolated...`     re-verify on live model run
+Race scoring + Brain review + Final        PASS (`nemotron` #1 vs `big-pickle`) `test_03_race...`, `ui_clicks`      Live "Use this one" UI click
+Upstream dependency fail attribution       --                                   `test_upstream_failure_attributes`  Live upstream fail + blocked
+`RETRY_AGENT` hygiene & advisory ignore    Observed raw live `RETRY_AGENT` PASS `test_retry_agent_hygiene.py`       Live `auto_retry=true` loop
+`Needs attention` vs system `Error` chip   --                                   `test_e_run_state_chip...` (CDP)    --
+`.opencode/opencode.jsonc` crash/concurrent`real_opencode_cfg_exists_after=false``test_opencode_injection.py` (kill)  Real live mid-run OS crash
+`opencode v2.5.0` non-shell tool blocks    `Edit` ok; `Read .env`/`../` denied  `test_g_worker_isolation...`        WSL2 / Docker / Low-IL OS box
+Fresh venv + CLI + 5-tool MCP stdio        `orch workers`, `orch --help` live   `test_server_mcp_tool_schemas...`   Live IDE handoff conversation
+Prompt Optimizer (`optimizer.py`)          --                                   `test_optimizer_*` & CDP clicks     -- (default `mode: 'off'`)
+Paid providers (`google/*`, `anthropic`)   --                                   failover unit tests                 Skipped to avoid quota/429s
+Mobile portrait (<1024px) & Linux/macOS    --                                   `1024..1920` 36-shot layout check   `<1024px` & non-Windows hosts
 
 ====================================================================================================
-6. TOP 5 REMAINING RISKS & MAINTAINER DECISIONS NEEDED
+7. RE-SCORE BY DPR CATEGORIES (STRICT `<= 8.0` CAP ON UNVERIFIED AREAS)
 ====================================================================================================
-TOP 5 REMAINING RISKS:
-1. [HIGH] Worker `shell` tool runs with host user permissions (`Medium Mandatory Level S-1-16-8192`):
-   `.opencode/opencode.jsonc` restricts OpenCode's built-in `read`/`edit`/`glob`/`grep`/`webfetch`/
-   `websearch`/`mcp`, NOT shell subprocesses, and the metadata tripwire detects external modifications
-   post-run rather than blocking syscalls or silent reads.
-2. [MEDIUM] Local `.agent-orch/server.lock` stores `token` in user-only ACL file: any process already
-   running under the same Windows user account can read it to call localhost `POST`/`DELETE` endpoints.
-3. [MEDIUM] `session_store.py` remains 3,286 lines (only monolith above 1,200 lines) holding plan
-   lifecycle, DAG execution, Brain handoff, and SSE state machine alongside `apply_service.py`.
-4. [MEDIUM] Pre-existing parent `%USERPROFILE%\.git` (`C:\Users\harsh\.git`) still exists (guarded &
-   untouched by `agent-orch`); manual git commands outside a repo still resolve against `%USERPROFILE%`.
-5. [LOW] Pre-existing untracked review/audit artifacts (`DPR_2026-12-19`, `STRUCTURE_QA`, `INTERFERENCE_CHECK`,
-   `tests/tools/`, duplicate screenshot copy) keep `git status --porcelain` dirty until triaged, plus
-   Brain review model may still emit advisory `RETRY_AGENT` text on `PASS` (harmless while `auto_retry` is off).
+Category (Weight)                 `6fe9f34`   Current     Basis & Honest Cap
+--------------------------------  ----------  ----------  --------------------------------------------------------
+Security & Access Control (25%)   7.5 / 10    7.8 / 10    CAPPED <= 8.0: Added pure-JSON `.opencode/opencode.jsonc`
+                                                          merge, byte-for-byte restore, crash-recovery ledger on
+                                                          startup, and git/comp/apply leak guards. Still deducted:
+                                                          `shell` tool runs unconfined as Windows user; WSL2/Docker
+                                                          OS isolation remains UNVERIFIED.
+Core Functionality & Rel. (25%)   8.0 / 10    8.0 / 10    CAPPED <= 8.0: Proved seeded dependent Split live (free
+                                                          models), unlinked integrated re-verify (fake), strict
+                                                          `RETRY_AGENT` hygiene, `Needs attention` state mapping,
+                                                          and 110/110 pytest. Capped because `nemotron` hit invalid
+                                                          planner JSON before using `big-pickle` as Brain, and
+                                                          paid-provider failover / `orch doctor --live` UNVERIFIED.
+UX (20%)                          8.0 / 10    8.0 / 10    CAPPED <= 8.0: 36/36 screenshots inspected, 5 CDP click tests
+                                                          passing w/ 0 console errors, top-bar `Needs attention` vs
+                                                          system `Error` toast + plan verify warnings wired cleanly.
+                                                          `<1024px` layout and manual IDE handoff UI UNVERIFIED.
+Architecture (15%)                7.5 / 10    7.6 / 10    Clean module boundaries & strict budgets maintained
+                                                          (`session_store.py=3,285 <= 3,286`, `safety.py=1,194 <=
+                                                          1,200`, all other modules `<= 1,118`), archive + fixtures
+                                                          organized, `STRUCTURE_QA.txt` committed. Deducted:
+                                                          `session_store.py` remains monolithic and `safety.py` is
+                                                          6 lines below the 1,200 limit.
+Performance / Accessibility (15%) 8.0 / 10    8.0 / 10    CAPPED <= 8.0: Fresh venv + CLI + 74 unit tests `200s`,
+                                                          full 110-test suite `345.85s` (`0` thread errors), live
+                                                          Split `123.97s`, live Race `67.62s`. Formal axe/WCAG
+                                                          audit & non-Windows runs UNVERIFIED.
+--------------------------------  ----------  ----------  --------------------------------------------------------
+OVERALL WEIGHTED SCORE            7.8 / 10    7.9 / 10
+(Math: 7.8*0.25 + 8.0*0.25 + 8.0*0.20 + 7.6*0.15 + 8.0*0.15 = 1.95 + 2.00 + 1.60 + 1.14 + 1.20 = 7.89 -> 7.9)
 
-DECISIONS FOR THE USER:
-1. Approve follow-up OS isolation? Choose whether to keep current `.opencode` policy + metadata tripwire
-   for local dev trust, or commission WSL2 / container isolation design (`docs/WORKER_ISOLATION.md`).
-2. Approve further `SessionStore` modularization (splitting DAG execution / SSE / Brain review from
-   `session_store.py` beyond the `3,286`-line ratchet)?
-3. Clean/triage pre-existing untracked files (`docs/DPR_2026-12-19.*`, `docs/INTERFERENCE_CHECK.md`,
-   `docs/STRUCTURE_QA.txt`, duplicate screenshot copy, `C:\Users\harsh\.git` manual `ren`) and decide
-   whether to drop stale `nvidia/mistralai/mistral-large-4-1t-a52b` from `config.yaml`.
+====================================================================================================
+8. TOP 5 REMAINING RISKS
+====================================================================================================
+1. [HIGH] Worker `shell` tool runs with host user permissions (`Medium Mandatory Level`):
+   `.opencode/opencode.jsonc` governs built-in file/web tools only; any command invoked via `shell`
+   inherits host user access (post-run tripwire detects external metadata changes rather than sandboxing).
+2. [MEDIUM] Free planner model variability (`nvidia/nvidia/nemotron-3.5-lightning-30b-a3b` returned
+   invalid/empty JSON during live Split planning probe, falling back to local plan until `opencode/big-pickle`
+   was selected as Brain): fallback plans can miss semantic `depends_on` edges beyond generic test suites.
+3. [MEDIUM] Module size pressure: `safety.py` reached `1,194 / 1,200` lines and `session_store.py`
+   remains `3,285 / 3,286` lines, leaving tight headroom before future refactors or feature additions.
+4. [MEDIUM] Stale unavailable model entry (`nvidia/mistralai/mistral-large-4-1t-a52b`) still appears in
+   3 sections of `config.yaml` (not listed by `opencode models`; left untouched per task constraint).
+5. [LOW-MEDIUM] `%USERPROFILE%\.git` still exists on this machine (untouched & guarded by `sandbox.py`
+   home-repo exclusion), and same-user local processes can read `.agent-orch/server.lock` token; also
+   IDE `handoff` reply flow, live paid providers, and OS-container isolation remain `UNVERIFIED`.

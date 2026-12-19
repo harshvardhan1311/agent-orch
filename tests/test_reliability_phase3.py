@@ -223,7 +223,7 @@ class Phase3AutoRetryTests(unittest.TestCase):
                         ],
                     }
                 st.approve_plan()
-                done = st.wait_for(lambda s: s["run_state"] in ("Done", "Error") and s["brain"]["stage"] == "Final", timeout=20.0)
+                done = st.wait_for(lambda s: s["run_state"] in ("Done", "Needs attention", "Error") and s["brain"]["stage"] == "Final", timeout=20.0)
 
                 a1 = next(x for x in done["agents"] if x["id"] == "agent-1")
                 a2 = next(x for x in done["agents"] if x["id"] == "agent-2")

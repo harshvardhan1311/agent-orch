@@ -1,0 +1,80 @@
+[
+  {
+    "id": "agent-1",
+    "name": "Agent 1",
+    "role": "coder",
+    "tier": "fast",
+    "model": "opencode/big-pickle",
+    "model_used": "opencode/big-pickle",
+    "status": "pass",
+    "depends_on": [],
+    "blocked_by": [],
+    "duration_sec": 33.75,
+    "target_files": [
+      "calc.py"
+    ],
+    "files_changed": [
+      "calc.py"
+    ],
+    "out_of_scope_files": [],
+    "verify_cmd": "C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -m py_compile calc.py",
+    "verify_exit_code": 0,
+    "verify_error": "",
+    "failure_kind": "",
+    "lines_added": 1,
+    "lines_deleted": 1,
+    "attempt_history": [
+      {
+        "attempt": 1,
+        "task_id": "74555f01",
+        "model": "opencode/big-pickle",
+        "status": "pass",
+        "failure_kind": "",
+        "reason": "",
+        "started": 1797717669.805,
+        "ended": 1797717704.352,
+        "partial_files": []
+      }
+    ]
+  },
+  {
+    "id": "agent-2",
+    "name": "Agent 2",
+    "role": "tester",
+    "tier": "fast",
+    "model": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+    "model_used": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+    "status": "pass",
+    "depends_on": [
+      "agent-1"
+    ],
+    "blocked_by": [],
+    "duration_sec": 31.44,
+    "target_files": [
+      "test_calc.py"
+    ],
+    "files_changed": [
+      "test_calc.py"
+    ],
+    "out_of_scope_files": [],
+    "verify_cmd": "C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -m unittest test_calc",
+    "verify_exit_code": 0,
+    "verify_error": "",
+    "failure_kind": "",
+    "lines_added": 21,
+    "lines_deleted": 0,
+    "attempt_history": [
+      {
+        "attempt": 1,
+        "task_id": "2739178c",
+        "model": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+        "status": "pass",
+        "failure_kind": "",
+        "reason": "",
+        "started": 1797717704.856,
+        "ended": 1797717737.074,
+        "partial_files": []
+      }
+    ]
+  }
+]

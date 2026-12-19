@@ -1,0 +1,47 @@
+{
+  "rows": [
+    {
+      "id": "agent-1",
+      "title": "Fix sub in calc.py",
+      "role": "coder",
+      "tier": "fast",
+      "agent_id": "agent-1",
+      "model": "opencode/big-pickle",
+      "resolved_model": "opencode/big-pickle",
+      "subtask": "Edit calc.py to fix the bug in sub(a, b) so it returns a - b (not a + b). Do not modify unrelated code. Verify the file compiles.",
+      "target_files": [
+        "calc.py"
+      ],
+      "context_files": [],
+      "verify_cmd": "C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -m py_compile calc.py",
+      "depends_on": [],
+      "verify_needs_approval": false,
+      "verify_reason": ""
+    },
+    {
+      "id": "agent-2",
+      "title": "Add unittest coverage for calc",
+      "role": "tester",
+      "tier": "fast",
+      "agent_id": "agent-2",
+      "model": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+      "resolved_model": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+      "subtask": "Create test_calc.py with unittest tests that import calc and verify add(a, b) and sub(a, b) behave correctly (including confirming sub performs subtraction). Run the tests to confirm they pass against the fixed calc.py.",
+      "target_files": [
+        "test_calc.py"
+      ],
+      "context_files": [],
+      "verify_cmd": "C:\\Users\\harsh\\agent-orch\\.venv\\Scripts\\python.exe -m unittest test_calc",
+      "depends_on": [
+        "agent-1"
+      ],
+      "verify_needs_approval": false,
+      "verify_reason": ""
+    }
+  ],
+  "approved": false,
+  "is_fallback": false,
+  "fallback_reason": "",
+  "omitted_tests_reason": "",
+  "verify_warnings": []
+}
