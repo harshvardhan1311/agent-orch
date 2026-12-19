@@ -239,7 +239,7 @@ window.OrchComp = (() => {
     const conflicts = comp.conflicts || [];
     const issues = [];
     (comp.rows || []).forEach((row) => {
-      if (!row.verify_passed) {
+      if (!row.verify_passed && row.failure_kind !== 'blocked_by_dependency') {
         issues.push({ kind: 'fail_agent', row });
       }
       if ((row.out_of_scope || []).length) {
@@ -385,7 +385,11 @@ window.OrchComp = (() => {
       tr.appendChild(nameTd);
 
       const vTd = make('td');
-      vTd.appendChild(makeStatusChip(row.verify_passed ? 'pass' : 'fail', row.verify_passed ? 'PASS' : 'FAIL'));
+      const vLabel = row.verify_status_label || (row.verify_passed ? 'PASS' : 'FAIL');
+      const vKind = row.verify_passed ? 'pass' : (row.failure_kind === 'blocked_by_dependency' ? 'warn' : 'fail');
+      const vChip = makeStatusChip(vKind, vLabel);
+      if (row.verify_status_label) vChip.title = row.retry_feedback || row.verify_status_label;
+      vTd.appendChild(vChip);
       tr.appendChild(vTd);
 
       const filesTd = make('td');
@@ -409,7 +413,7 @@ window.OrchComp = (() => {
       diffBtn.addEventListener('click', () => openInlineDiff(`${row.name} diff`, row.diff || comp.diff || ''));
       actRow.appendChild(diffBtn);
 
-      if (!row.verify_passed || (row.collision_files || []).length) {
+      if ((!row.verify_passed && row.failure_kind !== 'blocked_by_dependency') || (row.collision_files || []).length) {
         const retryBtn = make('button', 'btn btn-xs', 'Retry');
         retryBtn.type = 'button';
         retryBtn.title = `Retry ${row.name}`;

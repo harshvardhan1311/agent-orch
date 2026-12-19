@@ -456,6 +456,7 @@ class Sandbox:
         repo_root: Path | None = None,
         base_manifest: dict[str, bytes] | None = None,
         base_snap: dict[str, dict] | None = None,
+        seed_commit: str = "",
     ) -> None:
         self.workspace_cwd = workspace_cwd
         self.run_id = run_id
@@ -465,10 +466,11 @@ class Sandbox:
         self.agent_cwd = agent_cwd
         self.branch = branch
         self.base_commit = base_commit
+        self.seed_commit = seed_commit or base_commit
         self.repo_root = repo_root
         self.base_manifest = base_manifest or {}
         self.base_snap = base_snap or {}
-        self.head_commit = base_commit
+        self.head_commit = seed_commit or base_commit
 
     @classmethod
     def create(
@@ -478,6 +480,8 @@ class Sandbox:
         agent_id: str,
         base_commit: str = "",
         repo_root: Path | None = None,
+        dep_branches: list[str] | None = None,
+        dep_snapshots: list[dict[str, str | None]] | None = None,
     ) -> "Sandbox":
         ws = Path(workspace_cwd).resolve()
         home = _safe_home_dir()
@@ -507,10 +511,65 @@ class Sandbox:
                 if res.returncode == 0:
                     rel_sub = ws.relative_to(repo_root) if ws != repo_root and ws.is_relative_to(repo_root) else Path()
                     ag_cwd = (wt_root / rel_sub).resolve()
-                    return cls(ws, run_id, agent_id, "git", wt_root, ag_cwd, branch=branch, base_commit=base_commit, repo_root=repo_root)
+                    seed_commit = base_commit
+                    applied_any_dep = False
+                    for br in (dep_branches or []):
+                        if not br:
+                            continue
+                        vr = _git(git_bin, ["rev-parse", "--verify", br], repo_root)
+                        if vr.returncode == 0:
+                            mres = _git(
+                                git_bin,
+                                ["-c", "user.name=agent-orch", "-c", "user.email=orch@local", "merge", "--no-edit", br],
+                                wt_root,
+                            )
+                            if mres.returncode != 0:
+                                _git(git_bin, ["merge", "--abort"], wt_root)
+                            else:
+                                applied_any_dep = True
+                    if not applied_any_dep and dep_snapshots:
+                        wrote = False
+                        for snap_map in dep_snapshots:
+                            for rel, val in (snap_map or {}).items():
+                                dst = (ag_cwd / rel).resolve()
+                                if not dst.is_relative_to(ag_cwd):
+                                    continue
+                                if val is None:
+                                    if dst.is_file():
+                                        dst.unlink()
+                                        wrote = True
+                                else:
+                                    dst.parent.mkdir(parents=True, exist_ok=True)
+                                    dst.write_text(val, encoding="utf-8")
+                                    wrote = True
+                        if wrote:
+                            _git(git_bin, ["add", "-A", "--", ".", *_EXCLUDE_PATHSPECS], wt_root)
+                            _git(
+                                git_bin,
+                                ["-c", "user.name=agent-orch", "-c", "user.email=orch@local", "commit", "-m", "orch-seed-deps", "--allow-empty"],
+                                wt_root,
+                            )
+                    if dep_branches or dep_snapshots:
+                        seed_commit = _git(git_bin, ["rev-parse", "HEAD"], wt_root).stdout.strip() or base_commit
+                    return cls(ws, run_id, agent_id, "git", wt_root, ag_cwd, branch=branch, base_commit=base_commit, repo_root=repo_root, seed_commit=seed_commit)
 
         tmp_root = Path(tempfile.mkdtemp(prefix=f"orch_{run_id}_{agent_id}_")).resolve()
         manifest = _copy_workspace_files(ws, tmp_root)
+        if dep_snapshots:
+            for snap_map in dep_snapshots:
+                for rel, val in (snap_map or {}).items():
+                    dst = (tmp_root / rel).resolve()
+                    if not dst.is_relative_to(tmp_root):
+                        continue
+                    if val is None:
+                        manifest.pop(rel, None)
+                        if dst.is_file():
+                            dst.unlink()
+                    else:
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        raw_b = val.encode("utf-8")
+                        dst.write_bytes(raw_b)
+                        manifest[rel] = raw_b
         base_snap = capture_manifest(tmp_root)
         return cls(ws, run_id, agent_id, "copy", tmp_root, tmp_root, base_manifest=manifest, base_snap=base_snap)
 
@@ -529,13 +588,14 @@ class Sandbox:
                             ["-c", "user.name=agent-orch", "-c", "user.email=orch@local", "commit", "-m", f"orch-{self.agent_id}", "--allow-empty"],
                             self.worktree_root,
                         )
+                    base_ref = self.seed_commit or self.base_commit
                     head_res = _git(git_bin, ["rev-parse", "HEAD"], self.worktree_root)
-                    self.head_commit = head_res.stdout.strip() or self.base_commit
+                    self.head_commit = head_res.stdout.strip() or base_ref
 
                     rel_sub = self.agent_cwd.relative_to(self.worktree_root) if self.agent_cwd != self.worktree_root else Path()
                     prefix = f"{rel_sub.as_posix()}/" if str(rel_sub) != "." else ""
 
-                    names_res = _git(git_bin, ["diff", "--name-status", self.base_commit, self.head_commit], self.worktree_root)
+                    names_res = _git(git_bin, ["diff", "--name-status", base_ref, self.head_commit], self.worktree_root)
                     created: list[str] = []
                     modified: list[str] = []
                     changed: list[str] = []
@@ -557,11 +617,11 @@ class Sandbox:
                             modified.append(rel)
 
                     oos = [f for f in changed if allowed and not runner._is_path_allowed(f, allowed)]
-                    diff_args = ["diff", self.base_commit, self.head_commit]
+                    diff_args = ["diff", base_ref, self.head_commit]
                     if changed:
                         diff_args.extend(["--", *changed])
                     diff_full = _git(git_bin, diff_args, self.agent_cwd).stdout if changed else ""
-                    stat_txt = _git(git_bin, ["diff", "--stat", self.base_commit, self.head_commit, "--", *changed], self.agent_cwd).stdout.strip() if changed else ""
+                    stat_txt = _git(git_bin, ["diff", "--stat", base_ref, self.head_commit, "--", *changed], self.agent_cwd).stdout.strip() if changed else ""
                     added_lines, removed_lines = count_diff_lines(diff_full)
                     snapshots = self._snapshot_files(changed, deleted)
                     return {

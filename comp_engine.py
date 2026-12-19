@@ -12,6 +12,7 @@ import subprocess
 MAX_RACE_PATCH_BYTES = 2 * 1024 * 1024  # 2 MB cap per Race candidate output package
 
 import apply_service
+import plan_engine
 import redact
 import runner
 import safety
@@ -209,6 +210,47 @@ def _run_verify_commands(
     return True, 0, "\n\n".join(logs)
 
 
+def _matching_passing_deps(agent: dict, passing: list[dict], refs: list[dict]) -> list[dict]:
+    """Identify which passing agent(s) supply files/modules required by `agent`."""
+    pass_by_id = {p["id"]: p for p in passing}
+    chosen: list[dict] = []
+    seen: set[str] = set()
+
+    def _add(p: dict | None) -> None:
+        if p and p["id"] not in seen:
+            seen.add(p["id"])
+            chosen.append(p)
+
+    for did in agent.get("depends_on") or []:
+        _add(pass_by_id.get(did))
+    for rf in refs:
+        _add(pass_by_id.get(rf.get("dep_id") or ""))
+
+    snaps = agent.get("snapshots") or {}
+    snap_mods: set[str] = set()
+    snap_blob = "\n".join(v for v in snaps.values() if isinstance(v, str))
+    for m in re.finditer(r"(?:from|import)\s+([A-Za-z_][\w.]*)", snap_blob):
+        snap_mods.add(m.group(1))
+        snap_mods.add(m.group(1).split(".", 1)[0])
+    err_txt = str(agent.get("verify_error") or "")
+
+    for p in passing:
+        for ch_file in p.get("files_changed") or []:
+            nf = ch_file.replace("\\", "/").strip("./")
+            bn = nf.rsplit("/", 1)[-1]
+            stem = bn[:-3] if bn.endswith(".py") else bn
+            if (nf and (nf in err_txt or nf in snap_blob)) or (bn and (bn in err_txt or bn in snap_blob)) or (stem and stem in snap_mods):
+                _add(p)
+                break
+    if not chosen:
+        for p in passing:
+            if p.get("files_changed"):
+                _add(p)
+    if not chosen and passing:
+        _add(passing[0])
+    return chosen
+
+
 def integrate_split(
     cwd: str,
     run_id: str,
@@ -218,10 +260,18 @@ def integrate_split(
     base_manifest: dict[str, bytes] | None = None,
     approved_verify_cmds: list[str] | set[str] | None = None,
 ) -> dict:
-    """Merge passing Split-mode agent branches/patches into one integration sandbox and verify."""
+    """Merge Split-mode agent branches/patches in DAG order, re-verify non-isolated checks, and attribute failures."""
     ws = Path(cwd).resolve()
-    active = [a for a in agents if a.get("assigned") or a.get("status") not in ("idle", None)]
+    raw_active = [a for a in agents if a.get("assigned") or a.get("status") not in ("idle", None)]
+    active = plan_engine.topo_order_items(raw_active)
     passing = [a for a in active if a.get("status") == "pass"]
+    verify_candidates = [
+        a for a in active
+        if a.get("status") == "fail"
+        and _canonical_failure_kind(a) == "verify_failed"
+        and str(a.get("verify_cmd") or "").strip()
+        and (a.get("branch") or a.get("snapshots"))
+    ]
 
     conflicts: list[dict] = []
     conflicted_paths: set[str] = set()
@@ -230,64 +280,187 @@ def integrate_split(
     verify_logs: list[str] = []
     int_verify_ok = True
     int_verify_code: int | None = 0
+    dep_resolved: dict[str, dict] = {}
+    integrated_agents: list[dict] = list(passing)
 
     for a in active:
         v_head = f"[{a['name']}] status={a.get('status')} verify_cmd={a.get('verify_cmd') or 'none'} exit={a.get('verify_exit_code')}"
         verify_logs.append(f"{v_head}\n{a.get('verify_error') or 'OK'}" if a.get("verify_error") else v_head)
 
-    if passing:
+    if passing or verify_candidates:
         int_sb = sandbox.Sandbox.create(ws, run_id, "int", base_commit=base_commit, repo_root=repo_root)
         try:
             git_bin = shutil.which("git")
             file_owner: dict[str, tuple[str, str]] = {}
+            is_git_int = int_sb.kind == "git" and int_sb.repo_root and git_bin
 
-            if int_sb.kind == "git" and int_sb.repo_root and git_bin:
-                for a in passing:
-                    br = a.get("branch") or ""
-                    if not br or not (a.get("files_changed") or []):
+            def _git_merge_agent(ag: dict, *, record_conflicts: bool = True) -> bool:
+                br = ag.get("branch") or ""
+                if not br or not (ag.get("files_changed") or []):
+                    return True
+                mres = sandbox._git(git_bin, ["merge", "--no-commit", "--no-ff", br], int_sb.worktree_root)
+                if mres.returncode == 0:
+                    st = sandbox._git(git_bin, ["status", "--porcelain"], int_sb.worktree_root)
+                    if st.stdout.strip():
+                        sandbox._git(
+                            git_bin,
+                            ["-c", "user.name=agent-orch", "-c", "user.email=orch@local", "commit", "-m", f"merge-{ag['id']}", "--no-edit"],
+                            int_sb.worktree_root,
+                        )
+                    for f in ag.get("files_changed") or []:
+                        file_owner[f] = (ag["id"], ag["name"])
+                    return True
+                if record_conflicts:
+                    unmerged = sandbox._git(git_bin, ["diff", "--name-only", "--diff-filter=U"], int_sb.worktree_root).stdout.splitlines()
+                    rel_sub = int_sb.agent_cwd.relative_to(int_sb.worktree_root) if int_sb.agent_cwd != int_sb.worktree_root else Path()
+                    prefix = f"{rel_sub.as_posix()}/" if str(rel_sub) != "." else ""
+                    for raw_p in unmerged:
+                        raw_p = raw_p.strip()
+                        if not raw_p:
+                            continue
+                        rel = Path(raw_p).as_posix().removeprefix(prefix)
+                        base_txt = sandbox._git(git_bin, ["show", f":1:{raw_p}"], int_sb.worktree_root).stdout
+                        ours_txt = sandbox._git(git_bin, ["show", f":2:{raw_p}"], int_sb.worktree_root).stdout
+                        theirs_txt = sandbox._git(git_bin, ["show", f":3:{raw_p}"], int_sb.worktree_root).stdout
+                        fp = int_sb.worktree_root / raw_p
+                        marked_txt = fp.read_text(encoding="utf-8", errors="replace") if fp.is_file() else ""
+                        prev_id, prev_name = file_owner.get(rel, ("previous", "Previous Agent"))
+                        conflicted_paths.add(rel)
+                        conflicts.append({
+                            "path": rel,
+                            "agent_a": prev_id,
+                            "agent_a_name": prev_name,
+                            "agent_b": ag["id"],
+                            "agent_b_name": ag["name"],
+                            "base": base_txt,
+                            "version_a": ours_txt,
+                            "version_b": theirs_txt,
+                            "conflict_marked": marked_txt,
+                            "resolution": None,
+                            "resolved_content": None,
+                        })
+                sandbox._git(git_bin, ["merge", "--abort"], int_sb.worktree_root)
+                return False
+
+            base_map = {} if is_git_int else {k: v.decode("utf-8", errors="replace") for k, v in (base_manifest or int_sb.base_manifest).items()}
+            current_map = dict(base_map)
+
+            def _copy_merge_agent(ag: dict, *, record_conflicts: bool = True) -> bool:
+                snaps = ag.get("snapshots") or {}
+                for rel, new_txt in snaps.items():
+                    base_txt = base_map.get(rel, "")
+                    cur_txt = current_map.get(rel, "")
+                    if new_txt is None:
+                        current_map.pop(rel, None)
+                        fp = (int_sb.agent_cwd / rel).resolve()
+                        if fp.is_file():
+                            fp.unlink()
+                        file_owner[rel] = (ag["id"], ag["name"])
                         continue
-                    mres = sandbox._git(git_bin, ["merge", "--no-commit", "--no-ff", br], int_sb.worktree_root)
-                    if mres.returncode == 0:
-                        st = sandbox._git(git_bin, ["status", "--porcelain"], int_sb.worktree_root)
-                        if st.stdout.strip():
-                            sandbox._git(
-                                git_bin,
-                                ["-c", "user.name=agent-orch", "-c", "user.email=orch@local", "commit", "-m", f"merge-{a['id']}", "--no-edit"],
-                                int_sb.worktree_root,
-                            )
-                        for f in a.get("files_changed") or []:
-                            file_owner[f] = (a["id"], a["name"])
+                    if rel not in file_owner:
+                        current_map[rel] = new_txt
+                        fp = (int_sb.agent_cwd / rel).resolve()
+                        fp.parent.mkdir(parents=True, exist_ok=True)
+                        fp.write_text(new_txt, encoding="utf-8")
+                        file_owner[rel] = (ag["id"], ag["name"])
                     else:
-                        unmerged = sandbox._git(git_bin, ["diff", "--name-only", "--diff-filter=U"], int_sb.worktree_root).stdout.splitlines()
-                        rel_sub = int_sb.agent_cwd.relative_to(int_sb.worktree_root) if int_sb.agent_cwd != int_sb.worktree_root else Path()
-                        prefix = f"{rel_sub.as_posix()}/" if str(rel_sub) != "." else ""
-                        for raw_p in unmerged:
-                            raw_p = raw_p.strip()
-                            if not raw_p:
-                                continue
-                            rel = Path(raw_p).as_posix().removeprefix(prefix)
-                            base_txt = sandbox._git(git_bin, ["show", f":1:{raw_p}"], int_sb.worktree_root).stdout
-                            ours_txt = sandbox._git(git_bin, ["show", f":2:{raw_p}"], int_sb.worktree_root).stdout
-                            theirs_txt = sandbox._git(git_bin, ["show", f":3:{raw_p}"], int_sb.worktree_root).stdout
-                            fp = int_sb.worktree_root / raw_p
-                            marked_txt = fp.read_text(encoding="utf-8", errors="replace") if fp.is_file() else ""
-                            prev_id, prev_name = file_owner.get(rel, ("previous", "Previous Agent"))
+                        prev_id, prev_name = file_owner[rel]
+                        ok, merged_txt = _merge_3way_text(base_txt, cur_txt, new_txt, prev_name, ag["name"])
+                        if ok:
+                            current_map[rel] = merged_txt
+                            fp = (int_sb.agent_cwd / rel).resolve()
+                            fp.parent.mkdir(parents=True, exist_ok=True)
+                            fp.write_text(merged_txt, encoding="utf-8")
+                        else:
+                            if not record_conflicts:
+                                return False
                             conflicted_paths.add(rel)
                             conflicts.append({
                                 "path": rel,
                                 "agent_a": prev_id,
                                 "agent_a_name": prev_name,
-                                "agent_b": a["id"],
-                                "agent_b_name": a["name"],
+                                "agent_b": ag["id"],
+                                "agent_b_name": ag["name"],
                                 "base": base_txt,
-                                "version_a": ours_txt,
-                                "version_b": theirs_txt,
-                                "conflict_marked": marked_txt,
+                                "version_a": cur_txt,
+                                "version_b": new_txt,
+                                "conflict_marked": merged_txt,
                                 "resolution": None,
                                 "resolved_content": None,
                             })
-                        # Abort conflicting merge cleanly; never silently keep --ours or count conflicted files as merged
-                        sandbox._git(git_bin, ["merge", "--abort"], int_sb.worktree_root)
+                            return False
+                return True
+
+            for a in passing:
+                if is_git_int:
+                    _git_merge_agent(a, record_conflicts=True)
+                else:
+                    _copy_merge_agent(a, record_conflicts=True)
+
+            # Re-verify agents whose isolated verify failed only due to missing dependency edits
+            if not conflicts and verify_candidates and passing:
+                for a in verify_candidates:
+                    other_rows = [o for o in active if o["id"] != a["id"]]
+                    iso, refs = plan_engine.is_isolated_verify(
+                        a.get("verify_cmd") or "",
+                        a.get("target_files") or a.get("files_changed") or [],
+                        other_rows,
+                        cwd=int_sb.agent_cwd,
+                    )
+                    deps_hit = _matching_passing_deps(a, passing, refs)
+                    if not (not iso or deps_hit):
+                        continue
+                    if is_git_int:
+                        pre_head = sandbox._git(git_bin, ["rev-parse", "HEAD"], int_sb.worktree_root).stdout.strip()
+                        saved_owners = dict(file_owner)
+                        merged_ok = _git_merge_agent(a, record_conflicts=False)
+                        if not merged_ok:
+                            continue
+                        v_ok, v_code, v_log = _run_verify_commands(
+                            int_sb.agent_cwd, [a.get("verify_cmd") or ""], approved_cmds=approved_verify_cmds, log_root=ws, run_id=run_id
+                        )
+                        if v_ok:
+                            dep_names = [d["name"] for d in deps_hit]
+                            dep_resolved[a["id"]] = {"dep_names": dep_names, "dep_ids": [d["id"] for d in deps_hit], "log": v_log}
+                            integrated_agents.append(a)
+                            verify_logs.append(f"[{a['name']} -> Integrated Re-Verify (depends on {', '.join(dep_names)})]\n{v_log}")
+                        else:
+                            if pre_head:
+                                sandbox._git(git_bin, ["reset", "--hard", pre_head], int_sb.worktree_root)
+                                sandbox._git(git_bin, ["clean", "-fd"], int_sb.worktree_root)
+                            file_owner.clear()
+                            file_owner.update(saved_owners)
+                            verify_logs.append(f"[{a['name']} -> Integrated Re-Verify FAILED (exit={v_code})]\n{v_log}")
+                    else:
+                        saved_map = dict(current_map)
+                        saved_owners = dict(file_owner)
+                        merged_ok = _copy_merge_agent(a, record_conflicts=False)
+                        if merged_ok:
+                            v_ok, v_code, v_log = _run_verify_commands(
+                                int_sb.agent_cwd, [a.get("verify_cmd") or ""], approved_cmds=approved_verify_cmds, log_root=ws, run_id=run_id
+                            )
+                        else:
+                            v_ok, v_code, v_log = False, 1, "Merge conflict during tentative integration."
+                        if v_ok:
+                            dep_names = [d["name"] for d in deps_hit]
+                            dep_resolved[a["id"]] = {"dep_names": dep_names, "dep_ids": [d["id"] for d in deps_hit], "log": v_log}
+                            integrated_agents.append(a)
+                            verify_logs.append(f"[{a['name']} -> Integrated Re-Verify (depends on {', '.join(dep_names)})]\n{v_log}")
+                        else:
+                            for rel in set(current_map) | set(saved_map):
+                                fp = (int_sb.agent_cwd / rel).resolve()
+                                if rel in saved_map:
+                                    fp.parent.mkdir(parents=True, exist_ok=True)
+                                    fp.write_text(saved_map[rel], encoding="utf-8")
+                                elif fp.is_file():
+                                    fp.unlink()
+                            current_map.clear()
+                            current_map.update(saved_map)
+                            file_owner.clear()
+                            file_owner.update(saved_owners)
+                            verify_logs.append(f"[{a['name']} -> Integrated Re-Verify FAILED (exit={v_code})]\n{v_log}")
+
+            if is_git_int:
                 # Finalize integration diff + staged files (excluding conflicted paths)
                 int_sb.finalize(max_diff=24000)
                 names_res = sandbox._git(git_bin, ["diff", "--name-status", int_sb.base_commit, int_sb.head_commit], int_sb.worktree_root)
@@ -314,50 +487,6 @@ def integrate_split(
                 if changed_int:
                     integrated_diff = sandbox._git(git_bin, ["diff", int_sb.base_commit, int_sb.head_commit, "--", *changed_int], int_sb.agent_cwd).stdout[:24000]
             else:
-                # Non-git fallback integration merge
-                base_map = {k: v.decode("utf-8", errors="replace") for k, v in (base_manifest or int_sb.base_manifest).items()}
-                current_map = dict(base_map)
-                for a in passing:
-                    snaps = a.get("snapshots") or {}
-                    for rel, new_txt in snaps.items():
-                        base_txt = base_map.get(rel, "")
-                        cur_txt = current_map.get(rel, "")
-                        if new_txt is None:
-                            current_map.pop(rel, None)
-                            fp = (int_sb.agent_cwd / rel).resolve()
-                            if fp.is_file():
-                                fp.unlink()
-                            file_owner[rel] = (a["id"], a["name"])
-                            continue
-                        if rel not in file_owner:
-                            current_map[rel] = new_txt
-                            fp = (int_sb.agent_cwd / rel).resolve()
-                            fp.parent.mkdir(parents=True, exist_ok=True)
-                            fp.write_text(new_txt, encoding="utf-8")
-                            file_owner[rel] = (a["id"], a["name"])
-                        else:
-                            prev_id, prev_name = file_owner[rel]
-                            ok, merged_txt = _merge_3way_text(base_txt, cur_txt, new_txt, prev_name, a["name"])
-                            if ok:
-                                current_map[rel] = merged_txt
-                                fp = (int_sb.agent_cwd / rel).resolve()
-                                fp.parent.mkdir(parents=True, exist_ok=True)
-                                fp.write_text(merged_txt, encoding="utf-8")
-                            else:
-                                conflicted_paths.add(rel)
-                                conflicts.append({
-                                    "path": rel,
-                                    "agent_a": prev_id,
-                                    "agent_a_name": prev_name,
-                                    "agent_b": a["id"],
-                                    "agent_b_name": a["name"],
-                                    "base": base_txt,
-                                    "version_a": cur_txt,
-                                    "version_b": new_txt,
-                                    "conflict_marked": merged_txt,
-                                    "resolution": None,
-                                    "resolved_content": None,
-                                })
                 metrics = int_sb.finalize(max_diff=24000)
                 integrated_diff = metrics.get("diff_preview") or ""
                 for rel, val in (metrics.get("snapshots") or {}).items():
@@ -372,8 +501,14 @@ def integrate_split(
                 int_verify_ok = False
                 int_verify_code = None
                 verify_logs.append(f"[Integration Verify] Skipped until {len(conflicts)} merge conflict(s) are resolved.")
-            else:
-                v_cmds = [a.get("verify_cmd") or "" for a in passing]
+            elif integrated_agents:
+                v_cmds: list[str] = []
+                for ag in integrated_agents:
+                    v_cmd = ag.get("verify_cmd") or ""
+                    other_rows = [o for o in active if o["id"] != ag["id"]]
+                    iso, _ = plan_engine.is_isolated_verify(v_cmd, ag.get("target_files") or ag.get("files_changed") or [], other_rows, cwd=int_sb.agent_cwd)
+                    if not iso or v_cmd:
+                        v_cmds.append(v_cmd)
                 int_verify_ok, int_verify_code, int_vlog = _run_verify_commands(
                     int_sb.agent_cwd, v_cmds, approved_cmds=approved_verify_cmds, log_root=ws, run_id=run_id
                 )
@@ -382,7 +517,7 @@ def integrate_split(
             int_sb.cleanup(delete_branch=True)
 
     sandbox.cleanup_run(ws, run_id)
-    return _build_split_result(active, conflicts, staged, integrated_diff, verify_logs, int_verify_ok, int_verify_code)
+    return _build_split_result(active, conflicts, staged, integrated_diff, verify_logs, int_verify_ok, int_verify_code, dep_resolved=dep_resolved)
 
 
 def _build_split_result(
@@ -393,12 +528,32 @@ def _build_split_result(
     verify_logs: list[str],
     int_verify_ok: bool,
     int_verify_code: int | None,
+    dep_resolved: dict[str, dict] | None = None,
 ) -> dict:
     conflict_by_agent: dict[str, list[str]] = {}
     for c in conflicts:
         if c.get("resolution") is None:
             conflict_by_agent.setdefault(c["agent_a"], []).append(c["path"])
             conflict_by_agent.setdefault(c["agent_b"], []).append(c["path"])
+
+    by_id = {a["id"]: a for a in active if a.get("id")}
+    dep_resolved = dep_resolved or {}
+
+    def _blocked_root_names(ag: dict) -> tuple[list[str], list[str]]:
+        seen: set[str] = set()
+        roots: list[str] = []
+        queue = list(ag.get("blocked_by") or ag.get("depends_on") or [])
+        while queue:
+            did = queue.pop(0)
+            if did in seen or did not in by_id:
+                continue
+            seen.add(did)
+            up = by_id[did]
+            if up.get("status") == "blocked":
+                queue.extend(up.get("blocked_by") or up.get("depends_on") or [])
+            elif up.get("status") not in (None, "pass"):
+                roots.append(did)
+        return roots, [by_id[r]["name"] for r in roots if r in by_id]
 
     rows: list[dict] = []
     failing: list[dict] = []
@@ -408,11 +563,32 @@ def _build_split_result(
     for a in active:
         st = a.get("status") or "idle"
         v_code = a.get("verify_exit_code")
-        v_ok = st == "pass" and (v_code in (None, 0))
+        res_info = dep_resolved.get(a["id"])
         ag_conflicts = conflict_by_agent.get(a["id"], [])
-        fb = _agent_feedback(a, ag_conflicts)
-        if not v_ok:
-            failing.append({"agent_id": a["id"], "name": a["name"], "reason": fb or f"status {st}"})
+        verify_status_label = ""
+        dep_agent_name = ""
+        if res_info:
+            v_ok = True
+            v_code = 0
+            st = "pass"
+            fk_row = ""
+            dep_names = list(res_info.get("dep_names") or [])
+            dep_agent_name = dep_names[0] if dep_names else ""
+            verify_status_label = f"depends on {', '.join(dep_names)}" if dep_names else "PASS (integrated)"
+            fb = ""
+        elif st == "blocked":
+            v_ok = False
+            roots, root_names = _blocked_root_names(a)
+            dep_agent_name = root_names[0] if root_names else ""
+            verify_status_label = f"depends on {', '.join(root_names)}" if root_names else "depends on upstream"
+            fk_row = "blocked_by_dependency"
+            fb = f"Blocked: {verify_status_label}"
+        else:
+            v_ok = st == "pass" and (v_code in (None, 0))
+            fk_row = _canonical_failure_kind(a)
+            fb = _agent_feedback(a, ag_conflicts)
+            if not v_ok:
+                failing.append({"agent_id": a["id"], "name": a["name"], "reason": fb or f"status {st}"})
         added = a.get("lines_added")
         removed = a.get("lines_deleted")
         if added is None or removed is None:
@@ -422,7 +598,9 @@ def _build_split_result(
             "name": a["name"],
             "model_used": a.get("model_used") or a.get("model") or "",
             "status": st,
-            "failure_kind": _canonical_failure_kind(a),
+            "failure_kind": fk_row,
+            "depends_on_agent": dep_agent_name,
+            "verify_status_label": verify_status_label,
             "attempts": max(1 if st != "idle" else 0, int(a.get("attempt") or len(a.get("attempt_history") or []) or 0)),
             "partial_files": list((a.get("partial_work") or {}).get("files") or [])[:8],
             "duration_sec": a.get("duration_sec") or 0.0,
@@ -824,7 +1002,9 @@ def build_comp_report(
                 if not fk:
                     fk = "out_of_scope"
             if not r.get("verify_passed"):
-                if fk == "rate_limit":
+                if fk == "blocked_by_dependency" and r.get("depends_on_agent"):
+                    risks.append(f"{r['name']} skipped verification (depends on {r['depends_on_agent']})")
+                elif fk == "rate_limit":
                     risks.append(f"{r['name']} hit rate limit (infra failure)")
                 elif fk == "timeout":
                     risks.append(f"{r['name']} timed out (infra failure)")
@@ -837,6 +1017,8 @@ def build_comp_report(
                 "name": r.get("name"),
                 "model": r.get("model_used"),
                 "verify_passed": r.get("verify_passed"),
+                "verify_status_label": r.get("verify_status_label") or "",
+                "depends_on_agent": r.get("depends_on_agent") or "",
                 "failure_kind": fk or ("" if r.get("verify_passed") else "other"),
                 "attempts": int(r.get("attempts") or 1),
                 "partial_files": list(r.get("partial_files") or [])[:8],

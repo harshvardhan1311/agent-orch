@@ -13,6 +13,7 @@ import urllib.request
 import failover
 import fs_utils
 import model_config
+import plan_engine
 import redact
 import runner
 
@@ -318,6 +319,7 @@ class StandaloneBrainAdapter(BrainAdapter):
                 + f"Goal: {prompt}\n"
                 + f"OS: Windows. Use Python checks like `{venv_py} -m py_compile <file>` or `{venv_py} -m unittest`; "
                 "NEVER use grep, test -f, /tmp, or background '&'.\n"
+                "IMPORTANT: If section B's edits or verify_cmd imports, tests, compiles, or reads files owned/created by section A, MUST include A's 0-based index in B's depends_on so B starts from A's changes.\n"
                 'Return ONLY a JSON array of objects with keys: title, role, tier ("fast" or "reasoning"), subtask, target_files (list), verify_cmd, depends_on (list of 0-based indices or empty).'
             )
             brain_t = int(timeout_override if (timeout_override is not None and int(timeout_override) > 0) else failover.resolve_timeouts(cfg).get("brain", 90))
@@ -354,7 +356,11 @@ class StandaloneBrainAdapter(BrainAdapter):
                             section_tier=sec_tier,
                         ) if chosen == "Auto" else chosen
                         deps_raw = item.get("depends_on") or []
-                        deps = [agents[d]["id"] for d in deps_raw if isinstance(d, int) and 0 <= d < idx]
+                        deps = [
+                            agents[d]["id"]
+                            for d in deps_raw
+                            if isinstance(d, int) and 0 <= d < min(len(data), len(agents)) and d != idx
+                        ]
                         tfiles = [str(f) for f in (item.get("target_files") or []) if isinstance(f, str)] or list(a.get("target_files") or [])
                         if ctx_paths and idx == 0:
                             for cp in ctx_paths:
@@ -421,6 +427,34 @@ class StandaloneBrainAdapter(BrainAdapter):
                     "verify_cmd": vcmd,
                     "depends_on": deps,
                 })
+        # Guard against cyclic depends_on if model output referenced indices out of order
+        row_deps = {r["agent_id"]: set(r.get("depends_on") or []) for r in parsed_rows if r.get("agent_id")}
+        for r in parsed_rows:
+            aid = r.get("agent_id")
+            if not aid:
+                continue
+            clean_deps: list[str] = []
+            for did in r.get("depends_on") or []:
+                if did == aid or did in clean_deps:
+                    continue
+                seen_c, stack_c = set(), [did]
+                creates_cycle = False
+                while stack_c:
+                    cur = stack_c.pop()
+                    if cur == aid:
+                        creates_cycle = True
+                        break
+                    if cur not in seen_c:
+                        seen_c.add(cur)
+                        stack_c.extend(row_deps.get(cur) or ())
+                if not creates_cycle:
+                    clean_deps.append(did)
+            r["depends_on"] = clean_deps
+            row_deps[aid] = set(clean_deps)
+
+        verify_warnings = plan_engine.detect_plan_verify_dependencies(
+            parsed_rows, agents=agents, cwd=cwd_path, auto_link=True
+        )
         engine = f"Brain (model {brain_model or 'fake'})" if used_llm else "local fallback"
         return {
             "kind": "plan",
@@ -430,6 +464,7 @@ class StandaloneBrainAdapter(BrainAdapter):
             "omitted_tests_reason": omitted_tests_reason,
             "message": f"Planned {len(parsed_rows)} agent section(s){note}.",
             "rows": parsed_rows,
+            "verify_warnings": verify_warnings,
             "context_stats": ctx_stats,
         }
 
@@ -443,7 +478,10 @@ class StandaloneBrainAdapter(BrainAdapter):
 
         retry_agent_id = None
         retry_reason = ""
-        failing_cands = [c for c in cands if not c.get("verify_passed")]
+        failing_cands = [
+            c for c in cands
+            if not c.get("verify_passed") and c.get("failure_kind") != "blocked_by_dependency"
+        ]
         if (mode == "split" or overall != "PASS") and failing_cands:
             fc = failing_cands[0]
             retry_agent_id = fc.get("agent_id")
@@ -483,9 +521,10 @@ class StandaloneBrainAdapter(BrainAdapter):
         for c in cands:
             files = ", ".join(c.get("files") or []) or "none"
             tag = " [SELECTED BY USER]" if (comp_report.get("selected_by_user") and c.get("selected")) else (" [SELECTED]" if c.get("selected") else "")
+            v_lbl = c.get("verify_status_label") or ("PASS" if c.get("verify_passed") else "FAIL")
             lines.append(
                 f"- {c.get('name')}{tag} [{c.get('model') or 'Auto'}]: "
-                f"{'PASS' if c.get('verify_passed') else 'FAIL'} ({c.get('lines')}) | files: {files}"
+                f"{v_lbl} ({c.get('lines')}) | files: {files}"
             )
         if conflicts:
             lines.extend(["", "Conflicts:"] + [f"- {c['path']} ({'resolved' if c['resolved'] else 'UNRESOLVED'})" for c in conflicts])
@@ -560,6 +599,7 @@ class StandaloneBrainAdapter(BrainAdapter):
             + f"comp_report:\n{json.dumps(comp_report, indent=2)}\n\n"
             + "Rules:\n"
             + "- For any candidate whose failure_kind is 'rate_limit' or 'timeout', treat it as an infrastructure/capacity failure: do NOT blame the agent's code for failed verification; recommend a retry, timeout raise, or model switch.\n"
+            + "- Do NOT suggest retrying a candidate with failure_kind == 'blocked_by_dependency'; target the upstream failing dependency instead. Ignore RETRY_AGENT when overall == 'PASS'.\n"
             + "- If a specific agent should be retried, output ONE plain-text line at the end with NO markdown formatting (no ** or backticks):\n"
             + "  RETRY_AGENT: <agent_id> | <reason> | tier=<fast|reasoning|same>\n"
             + "  using an exact agent_id from candidates."

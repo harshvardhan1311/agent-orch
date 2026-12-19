@@ -1652,6 +1652,25 @@
               box.appendChild(act);
               planCard.appendChild(box);
             });
+            (plan.verify_warnings || []).forEach((vw) => {
+              const wBox = C.make('div', 'overlap-warn verify-dep-warn');
+              wBox.appendChild(C.make('strong', '', `Verify dependency: ${vw.message || `${vw.agent_name} references ${(vw.files || []).join(', ')} (${vw.dep_name})`}`));
+              if (!vw.already_dependent && vw.dep_id && vw.agent_id) {
+                const act = C.make('div', 'btn-row');
+                const seqBtn = C.make('button', 'btn btn-xs', `Run ${vw.agent_name || vw.agent_id} after ${vw.dep_name || vw.dep_id}`);
+                seqBtn.type = 'button';
+                seqBtn.addEventListener('click', async () => {
+                  try {
+                    await postJson('/api/plan/fix-overlap', { kind: 'sequence', agent_a: vw.dep_id, agent_b: vw.agent_id }, seqBtn);
+                    renderAll();
+                    toast('Updated verify dependency order');
+                  } catch (err) { showError(err.message); }
+                });
+                act.appendChild(seqBtn);
+                wBox.appendChild(act);
+              }
+              planCard.appendChild(wBox);
+            });
           }
 
           editedRows.forEach((row, idx) => {
@@ -2442,7 +2461,7 @@
       C.clearEl(pFinal);
       const items = comp ? (comp.mode === 'race' ? (comp.candidates || []) : (comp.rows || [])) : [];
       if (comp && items.length) {
-        const failedItems = items.filter((r) => !r.verify_passed);
+        const failedItems = items.filter((r) => !r.verify_passed && r.failure_kind !== 'blocked_by_dependency');
         const unresolvedC = (comp.conflicts || []).filter((c) => !c.resolution);
         const tFiles = comp.tampered_files || [];
         const hasTamper = Boolean(comp.tamper_detected || tFiles.length);
@@ -2472,13 +2491,13 @@
           const rowEl = C.make('div', 'final-outcome-row');
           const fk = String(r.failure_kind || ag.failure_kind || '');
           const mod = C.shortModelName(r.model_used || ag.model_used || 'Auto');
-          const statusLbl = r.verify_passed ? 'PASS' : (fk ? fk.replace(/_/g, ' ') : (r.status || 'fail'));
+          const statusLbl = r.verify_status_label || (r.verify_passed ? 'PASS' : (fk ? fk.replace(/_/g, ' ') : (r.status || 'fail')));
           const info = C.make('span', 'final-outcome-info', `${r.name} (${mod}) · ${statusLbl} · +${r.lines_added || 0}/-${r.lines_deleted || 0}`);
           info.title = r.retry_feedback || `${r.name}: ${statusLbl}`;
           rowEl.appendChild(info);
 
           const acts = C.make('div', 'btn-row');
-          if (!r.verify_passed) {
+          if (!r.verify_passed && fk !== 'blocked_by_dependency') {
             const pCnt = Number((r.partial_files || []).length || ag.partial_work?.count || 0);
             if (pCnt > 0 && st.resume_partial !== 'never') {
               const pBtn = C.make('button', 'btn btn-xs', `Retry partial (${pCnt})`);

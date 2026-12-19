@@ -1,14 +1,16 @@
 """Plan engine: decompose prompts into DAG subtasks and execute dependency waves."""
 
+import ast
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import logging
 from pathlib import Path
 import re
+import shlex
 import threading
 import time
 import uuid
-from typing import Callable
+from typing import Any, Callable
 
 import failover
 import redact
@@ -128,6 +130,26 @@ def execute_dag(
     """Unified DAG wave scheduler handling upstream blocks, cycle detection, and cancellation."""
     if not nodes:
         return nodes
+    def _failed_roots(node: dict, node_map: dict[str, dict]) -> list[str]:
+        seen_b: set[str] = set()
+        roots: list[str] = []
+        stack = list(node.get("depends_on") or [])
+        while stack:
+            did = stack.pop(0)
+            if did in seen_b:
+                continue
+            seen_b.add(did)
+            dn = node_map.get(did)
+            if not dn or dn.get("status") in (None, "pass"):
+                continue
+            up_blocked = [x for x in ((dn.get("result") or {}).get("blocked_by") or []) if x]
+            if dn.get("status") == "blocked" and up_blocked:
+                stack.extend(up_blocked)
+            elif did not in roots:
+                roots.append(did)
+        return roots or [d for d in (node.get("depends_on") or []) if node_map.get(d, {}).get("status") not in (None, "pass")]
+
+    by_id = {n["id"]: n for n in nodes if n.get("id")}
     with ThreadPoolExecutor(max_workers=max(1, int(max_parallel or 1))) as pool:
         while not (cancel_event and cancel_event.is_set()):
             statuses = {n["id"]: n.get("status") for n in nodes}
@@ -145,8 +167,13 @@ def execute_dag(
                         on_update(n)
                     progressed = True
                 elif any(statuses.get(d) in FAILED for d in deps):
+                    roots = _failed_roots(n, by_id)
                     n["status"] = "blocked"
-                    n["result"] = {"status": "blocked", "error": "Blocked because an upstream dependency did not pass."}
+                    n["result"] = {
+                        "status": "blocked",
+                        "blocked_by": roots,
+                        "error": f"depends on {', '.join(roots)}" if roots else "Blocked because an upstream dependency did not pass.",
+                    }
                     if on_update:
                         on_update(n)
                     progressed = True
@@ -195,8 +222,15 @@ def execute_dag(
 
     for n in nodes:
         if n.get("status") in ("pending", "running"):
-            n["status"] = "stopped" if (cancel_event and cancel_event.is_set()) else "blocked"
-            n["result"] = {"status": n["status"]}
+            st = "stopped" if (cancel_event and cancel_event.is_set()) else "blocked"
+            res_obj: dict[str, Any] = {"status": st}
+            if st == "blocked":
+                roots = _failed_roots(n, by_id)
+                if roots:
+                    res_obj["blocked_by"] = roots
+                    res_obj["error"] = f"depends on {', '.join(roots)}"
+            n["status"] = st
+            n["result"] = res_obj
             if on_update:
                 on_update(n)
     return nodes
@@ -322,3 +356,351 @@ def retry_node(cwd: str, plan_id: str, node_id: str, tier: str = "reasoning", in
     _save(cwd, plan)
     threading.Thread(target=_run_waves, args=(root, plan_id), daemon=True).start()
     return plan
+
+
+_SUITE_RE = re.compile(
+    r"^(?:(?:[^\s]*python(?:3?(?:\.\d+)?)?(?:\.exe)?)\s+-m\s+(?:unittest(?:\s+discover)?|pytest|compileall)|pytest(?:\s+-|\s+tests?(?:[/\\])?$|\s*$)|(?:npm|pnpm|yarn)\s+(?:run\s+)?test\b|cargo\s+test\b|go\s+test\b|dotnet\s+test\b|tsc\b)",
+    re.I,
+)
+_PY_IMPORT_RE = re.compile(r"^\s*(?:from|import)\s+([A-Za-z_][\w.]*)", re.M)
+_FILE_TOK_RE = re.compile(r"[\w./\\-]+\.[A-Za-z0-9]{1,8}")
+
+
+def _norm_rel(path: str) -> str:
+    txt = str(path or "").strip().replace("\\", "/")
+    while txt.startswith("./"):
+        txt = txt[2:]
+    return txt.strip("/")
+
+
+def topo_order_items(items: list[dict]) -> list[dict]:
+    """Return items ordered so upstream depends_on entries precede dependents (preserves input ties)."""
+    by_id: dict[str, tuple[int, dict]] = {}
+    order: list[str] = []
+    for idx, it in enumerate(items):
+        iid = str(it.get("id") or it.get("agent_id") or f"__{idx}")
+        if iid not in by_id:
+            by_id[iid] = (idx, it)
+            order.append(iid)
+    visiting: set[str] = set()
+    visited: set[str] = set()
+    out: list[dict] = []
+
+    def _visit(iid: str) -> None:
+        if iid in visited or iid in visiting or iid not in by_id:
+            return
+        visiting.add(iid)
+        _, item = by_id[iid]
+        for dep in item.get("depends_on") or []:
+            dkey = str(dep or "").strip()
+            if dkey in by_id and dkey != iid:
+                _visit(dkey)
+        visiting.discard(iid)
+        visited.add(iid)
+        out.append(item)
+
+    for iid in order:
+        _visit(iid)
+    return out
+
+
+def _scan_python_imports(path: Path) -> set[str]:
+    mods: set[str] = set()
+    try:
+        src = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return mods
+    try:
+        tree = ast.parse(src, filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    mods.add(alias.name)
+                    mods.add(alias.name.split(".", 1)[0])
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                mods.add(node.module)
+                mods.add(node.module.split(".", 1)[0])
+        return mods
+    except SyntaxError:
+        for m in _PY_IMPORT_RE.finditer(src):
+            mod = m.group(1)
+            mods.add(mod)
+            mods.add(mod.split(".", 1)[0])
+        return mods
+
+
+def _imports_from_inline_code(code: str) -> set[str]:
+    mods: set[str] = set()
+    for m in _PY_IMPORT_RE.finditer(code or ""):
+        mod = m.group(1)
+        mods.add(mod)
+        mods.add(mod.split(".", 1)[0])
+    try:
+        tree = ast.parse(code or "")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    mods.add(a.name)
+                    mods.add(a.name.split(".", 1)[0])
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                mods.add(node.module)
+                mods.add(node.module.split(".", 1)[0])
+    except SyntaxError:
+        pass
+    return mods
+
+
+def _py_mod_names_for_path(rel: str) -> set[str]:
+    nr = _norm_rel(rel)
+    if not nr.endswith(".py"):
+        return set()
+    stem_path = nr[:-3]
+    parts = [p for p in stem_path.split("/") if p]
+    if not parts:
+        return set()
+    names = {".".join(parts), parts[-1]}
+    if parts[-1] == "__init__" and len(parts) > 1:
+        names.add(".".join(parts[:-1]))
+        names.add(parts[-2])
+    return names
+
+
+def _tokens_for_cmd(cmd: str) -> list[str]:
+    try:
+        toks = shlex.split(cmd, posix=False)
+    except ValueError:
+        toks = cmd.split()
+    out: list[str] = []
+    for t in toks:
+        s = t.strip().strip("\"'")
+        if s:
+            out.append(s)
+    return out
+
+
+def _cmd_mentions_other_file(cmd: str, own_files: list[str], target_files: list[str], cwd: Path | None = None) -> tuple[list[str], bool]:
+    """Return (matched_target_files, is_repo_wide_suite) referenced directly or via Python imports."""
+    norm_targets = [_norm_rel(p) for p in target_files if _norm_rel(p)]
+    if not cmd.strip():
+        return [], False
+    matched: list[str] = []
+    is_suite = False
+    base_counts: dict[str, int] = {}
+    for p in norm_targets:
+        bn = p.rsplit("/", 1)[-1]
+        base_counts[bn] = base_counts.get(bn, 0) + 1
+
+    def _add(p: str) -> None:
+        if p and p not in matched:
+            matched.append(p)
+
+    root_res = cwd.resolve() if cwd else None
+    lines = safety.split_verify_lines(cmd)
+    imported_mods: set[str] = set()
+    for line in lines:
+        if _SUITE_RE.match(line.strip()):
+            is_suite = True
+        toks = _tokens_for_cmd(line)
+        i = 0
+        while i < len(toks):
+            tok = toks[i]
+            if tok == "-c" and i + 1 < len(toks):
+                code = toks[i + 1]
+                imported_mods.update(_imports_from_inline_code(code))
+                for fm in _FILE_TOK_RE.findall(code):
+                    nfm = _norm_rel(fm)
+                    for tgt in norm_targets:
+                        if nfm == tgt or (nfm == tgt.rsplit("/", 1)[-1] and base_counts.get(nfm, 0) == 1):
+                            _add(tgt)
+                i += 2
+                continue
+            nt = _norm_rel(tok)
+            for tgt in norm_targets:
+                if nt == tgt or (nt == tgt.rsplit("/", 1)[-1] and base_counts.get(nt, 0) == 1):
+                    _add(tgt)
+                elif nt.endswith(".py") and root_res:
+                    fp = (root_res / nt).resolve()
+                    if fp.is_relative_to(root_res) and fp.is_file():
+                        imported_mods.update(_scan_python_imports(fp))
+            if root_res and tok == "unittest" and i + 1 < len(toks):
+                mod_arg = toks[i + 1].strip()
+                if mod_arg and not mod_arg.startswith("-"):
+                    cand_rel = mod_arg.replace(".", "/") + ".py"
+                    fp = (root_res / cand_rel).resolve()
+                    if fp.is_relative_to(root_res) and fp.is_file():
+                        imported_mods.update(_scan_python_imports(fp))
+            i += 1
+        # Check unittest module names like `unittest test_calc` matching target `test_calc.py` or on disk
+        if "-m" in toks:
+            for t in toks:
+                if "." in t and not t.startswith("-"):
+                    mod_file = t.replace(".", "/") + ".py"
+                    for tgt in norm_targets:
+                        if tgt == mod_file or tgt.endswith("/" + mod_file):
+                            _add(tgt)
+
+    if root_res and imported_mods:
+        pass
+    elif root_res and not imported_mods:
+        # Also inspect existing own test files when running a suite verify command
+        if is_suite:
+            for of in own_files:
+                nof = _norm_rel(of)
+                if nof.endswith(".py"):
+                    fp = (root_res / nof).resolve()
+                    if fp.is_relative_to(root_res) and fp.is_file():
+                        imported_mods.update(_scan_python_imports(fp))
+
+    if imported_mods:
+        for tgt in norm_targets:
+            if _py_mod_names_for_path(tgt) & imported_mods:
+                _add(tgt)
+
+    return matched, is_suite
+
+
+def is_isolated_verify(
+    verify_cmd: str,
+    own_files: list[str],
+    other_rows: list[dict],
+    cwd: str | Path | None = None,
+) -> tuple[bool, list[dict]]:
+    """Determine if a verify command runs solely against own files vs cross-section files/tests."""
+    cmd = str(verify_cmd or "").strip()
+    if not cmd:
+        return True, []
+    root = Path(cwd).resolve() if cwd else None
+    refs: list[dict] = []
+    any_suite = False
+    for other in other_rows:
+        oid = str(other.get("agent_id") or other.get("id") or "")
+        oname = str(other.get("name") or oid or "other")
+        ofiles = [str(f) for f in (other.get("target_files") or other.get("files") or []) if f]
+        matched, is_suite = _cmd_mentions_other_file(cmd, own_files, ofiles, cwd=root)
+        if is_suite:
+            any_suite = True
+        if matched:
+            refs.append({"dep_id": oid, "dep_name": oname, "files": matched, "reason": "verify references other section files"})
+    return (not refs and not any_suite), refs
+
+
+def detect_plan_verify_dependencies(
+    rows: list[dict],
+    agents: list[dict] | None = None,
+    cwd: str | Path | None = None,
+    auto_link: bool = False,
+) -> list[dict]:
+    """Detect verify/import cross-section dependencies, emit warnings, and optionally populate depends_on."""
+    name_map = {str(a.get("id")): str(a.get("name") or a.get("id")) for a in (agents or []) if a.get("id")}
+    root = Path(cwd).resolve() if cwd else None
+    row_by_id: dict[str, dict] = {}
+    for r in rows:
+        rid = str(r.get("agent_id") or r.get("id") or "")
+        if rid:
+            row_by_id[rid] = r
+
+    def _reaches(start: str, goal: str) -> bool:
+        seen: set[str] = set()
+        stack = [start]
+        while stack:
+            cur = stack.pop()
+            if cur == goal:
+                return True
+            if cur in seen:
+                continue
+            seen.add(cur)
+            rnode = row_by_id.get(cur)
+            if rnode:
+                stack.extend(str(d) for d in (rnode.get("depends_on") or []) if d)
+        return False
+
+    warnings_out: list[dict] = []
+    for r in rows:
+        rid = str(r.get("agent_id") or r.get("id") or "")
+        if not rid:
+            continue
+        rname = name_map.get(rid) or rid
+        vcmd = str(r.get("verify_cmd") or "").strip()
+        own_files = [str(f) for f in (r.get("target_files") or []) if f]
+        other_rows = [o for o in rows if str(o.get("agent_id") or o.get("id") or "") != rid]
+        sub_txt = str(r.get("subtask") or "")
+        sub_mods = _imports_from_inline_code(sub_txt)
+
+        for other in other_rows:
+            did = str(other.get("agent_id") or other.get("id") or "")
+            if not did:
+                continue
+            dname = name_map.get(did) or did
+            ofiles = [_norm_rel(str(f)) for f in (other.get("target_files") or []) if _norm_rel(str(f))]
+            if not ofiles:
+                continue
+            matched, _ = _cmd_mentions_other_file(vcmd, own_files, ofiles, cwd=root)
+            edit_refs: list[str] = list(matched)
+            for of in ofiles:
+                bn = of.rsplit("/", 1)[-1]
+                if (of in sub_txt or (bn and re.search(rf"(?<![\w./\\-]){re.escape(bn)}(?![\w.-])", sub_txt))) and of not in edit_refs:
+                    edit_refs.append(of)
+                elif _py_mod_names_for_path(of) & sub_mods and of not in edit_refs:
+                    edit_refs.append(of)
+
+            deps = [str(d) for d in (r.get("depends_on") or []) if d]
+            already_dep = _reaches(rid, did)
+            if auto_link and edit_refs and not already_dep and not _reaches(did, rid):
+                deps.append(did)
+                r["depends_on"] = deps
+                already_dep = True
+
+            if matched:
+                msg = (
+                    f"{rname}'s verify runs against files owned by {dname} ({', '.join(matched)}); "
+                    + (f"runs after {dname} and re-verifies on integrated result." if already_dep else f"recommend running {rname} after {dname}.")
+                )
+                warnings_out.append({
+                    "agent_id": rid,
+                    "agent_name": rname,
+                    "dep_id": did,
+                    "dep_name": dname,
+                    "files": matched,
+                    "command": vcmd,
+                    "already_dependent": already_dep,
+                    "message": msg,
+                })
+    return warnings_out
+
+
+def annotate_plan_rows(
+    rows: list[dict],
+    agents: list[dict] | None = None,
+    approved_cmds: list[str] | None = None,
+    cwd: str | Path | None = None,
+    cfg: dict | None = None,
+) -> list[dict]:
+    """Annotate plan rows with verify approval status and return cross-section verify warnings."""
+    extra = (cfg if cfg is not None else runner.load_config()).get("verify_allowlist")
+    for r in rows:
+        chk = safety.check_verify_command(str(r.get("verify_cmd") or ""), approved_cmds=approved_cmds, extra_allowlist=extra)
+        r["verify_needs_approval"] = bool(chk.get("needs_approval"))
+        r["verify_reason"] = chk.get("reason") or ""
+    return detect_plan_verify_dependencies(rows, agents=agents, cwd=cwd, auto_link=False)
+
+
+def collect_dep_inputs(
+    agents: list[dict],
+    snapshots_by_id: dict[str, dict],
+    deps: list[str],
+) -> tuple[list[str], list[dict]]:
+    """Gather upstream committed branches and fallback snapshots for dependent sandboxes."""
+    by_id = {str(a.get("id")): a for a in agents if a.get("id")}
+    branches: list[str] = []
+    snaps: list[dict] = []
+    for did in deps:
+        dep_ag = by_id.get(str(did))
+        if not dep_ag:
+            continue
+        br = str(dep_ag.get("branch") or "").strip()
+        if br and br not in branches:
+            branches.append(br)
+        sn = snapshots_by_id.get(str(did))
+        if isinstance(sn, dict) and sn:
+            snaps.append(dict(sn))
+    return branches, snaps

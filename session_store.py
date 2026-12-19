@@ -943,16 +943,11 @@ class SessionStore:
             snap["retry_config"] = failover.get_retry_config()
             snap["cooldowns"] = failover.all_cooldowns()
             if snap["brain"].get("plan") and snap["brain"]["plan"].get("rows"):
-                self._annotate_plan_rows(snap["brain"]["plan"]["rows"], snap.get("approved_verify_cmds"))
+                snap["brain"]["plan"]["verify_warnings"] = self._annotate_plan_rows(snap["brain"]["plan"]["rows"], snap.get("approved_verify_cmds"))
             return snap
 
-    def _annotate_plan_rows(self, rows: list[dict], approved_cmds: list[str] | None = None) -> None:
-        cfg = runner.load_config()
-        extra = cfg.get("verify_allowlist")
-        for r in rows:
-            chk = safety.check_verify_command(str(r.get("verify_cmd") or ""), approved_cmds=approved_cmds, extra_allowlist=extra)
-            r["verify_needs_approval"] = bool(chk.get("needs_approval"))
-            r["verify_reason"] = chk.get("reason") or ""
+    def _annotate_plan_rows(self, rows: list[dict], approved_cmds: list[str] | None = None) -> list[dict]:
+        return plan_engine.annotate_plan_rows(rows, self._state["agents"], approved_cmds=approved_cmds, cwd=self.cwd, cfg=runner.load_config())
 
     def _add_message(
         self,
@@ -1565,6 +1560,7 @@ class SessionStore:
                     r["depends_on"] = [agent_a if d == agent_b else d for d in (r.get("depends_on") or []) if d != r.get("agent_id")]
             else:
                 raise ValueError(f"Unknown overlap fix: {kind}")
+            plan["verify_warnings"] = self._annotate_plan_rows(rows, self._state.get("approved_verify_cmds"))
             plan_snap = json.loads(json.dumps(plan))
             self._persist()
         self._emit("plan.updated", {"plan": plan_snap})
@@ -1647,14 +1643,8 @@ class SessionStore:
             else:
                 rows = res.get("rows") or []
                 is_fb = bool(res.get("is_fallback"))
-                self._annotate_plan_rows(rows, self._state.get("approved_verify_cmds"))
-                self._state["brain"]["plan"] = {
-                    "rows": rows,
-                    "approved": False,
-                    "is_fallback": is_fb,
-                    "fallback_reason": str(res.get("fallback_reason") or ""),
-                    "omitted_tests_reason": str(res.get("omitted_tests_reason") or ""),
-                }
+                vw = self._annotate_plan_rows(rows, self._state.get("approved_verify_cmds"))
+                self._state["brain"]["plan"] = {"rows": rows, "approved": False, "is_fallback": is_fb, "fallback_reason": str(res.get("fallback_reason") or ""), "omitted_tests_reason": str(res.get("omitted_tests_reason") or ""), "verify_warnings": vw}
                 self._state["brain"]["stage"] = "Plan"
                 if is_fb:
                     redact.sync_state_degraded(self._state, [{"source": "planner", "message": str(res.get("fallback_reason") or "Local fallback plan used")}])
@@ -2265,6 +2255,7 @@ class SessionStore:
                                 sm = (sib.get("model_used") or "").strip() or (sib.get("model") or "").strip()
                                 if sm and sm != "Auto":
                                     race_excl.add(sm)
+                    dep_branches, dep_snaps = plan_engine.collect_dep_inputs(self._state["agents"], self._agent_snapshots, list(a.get("depends_on") or []) if comp_mode != "race" else [])
 
                 spec = base_spec
                 if extra_feedback.strip():
@@ -2272,7 +2263,7 @@ class SessionStore:
                 if ctx_paths:
                     spec = f"{spec}\n\nAttached context paths: {', '.join(ctx_paths)}"
 
-                sb = sandbox.Sandbox.create(self.cwd, run_id, agent_id, base_commit=base_commit, repo_root=repo_root)
+                sb = sandbox.Sandbox.create(self.cwd, run_id, agent_id, base_commit=base_commit, repo_root=repo_root, dep_branches=dep_branches, dep_snapshots=dep_snaps)
                 if use_partial_this and prev_partial.get("count", 0) > 0:
                     applied = sandbox.apply_partial_work(self.cwd, sb.agent_cwd, prev_partial.get("run_id") or run_id, agent_id)
                     if applied.get("applied") or applied.get("deleted"):
@@ -2693,11 +2684,13 @@ class SessionStore:
 
             def _on_dag_update(node: dict) -> None:
                 if node.get("status") == "blocked":
-                    err_txt = (node.get("result") or {}).get("error") or "Blocked because an upstream agent did not pass."
+                    nres = node.get("result") or {}
+                    err_txt = nres.get("error") or "Blocked because an upstream agent did not pass."
                     with self._lock:
                         ag = next((x for x in self._state["agents"] if x["id"] == node["id"]), None)
                         if ag:
                             ag["status"] = "blocked"
+                            ag["blocked_by"] = list(nres.get("blocked_by") or [])
                             ag["verify_error"] = err_txt
                             self._persist()
                             ag_snap = _strip_transient_agent(ag)
