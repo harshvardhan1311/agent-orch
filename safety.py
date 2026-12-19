@@ -1,8 +1,8 @@
 """Safety guards: verify_cmd allow-list (shell=False), restricted env, PID persistence/Job Object, and instance lock."""
 
+import base64
 from contextlib import contextmanager
 import ctypes
-from contextlib import contextmanager
 import ctypes.wintypes as wintypes
 from enum import StrEnum
 import hashlib
@@ -18,6 +18,7 @@ import threading
 import time
 import uuid
 
+import fs_utils
 import redact
 
 _SHELL_META_RE = re.compile(r"([&|><;`^%()]|\$\()")
@@ -929,8 +930,25 @@ def has_server_lock(cwd: str | Path) -> bool:
 # ---------------- P0-1: Verified OpenCode Permissions & Metadata Tripwire ----------------
 
 DEFAULT_TRIPWIRE_PATHS: tuple[str, ...] = ("~/.ssh", "~/.gitconfig", "~/.npmrc", "~/.aws", "~/.config/gh", "../.env")
+OPENCODE_INJECT_MARKER = fs_utils.OPENCODE_INJECT_MARKER
 _OPENCODE_CFG_LOCK = threading.Lock()
 _OPENCODE_CFG_ACTIVE: dict[Path, dict] = {}
+
+
+def is_opencode_injected_path(path: str | Path) -> bool:
+    """True if path points to a temporary agent-orch injected .opencode/opencode.jsonc file."""
+    p = Path(path)
+    if p.name != "opencode.jsonc" or p.parent.name != ".opencode":
+        return False
+    try:
+        rp = p.resolve()
+        if rp in _OPENCODE_CFG_ACTIVE:
+            return True
+        if rp.is_file():
+            return fs_utils.is_opencode_injected_content(rp.read_bytes())
+    except OSError:
+        return False
+    return False
 
 
 def _safe_home_dir() -> Path | None:
@@ -966,22 +984,31 @@ def restricted_opencode_permissions(cwd: str | Path) -> dict:
 
 
 @contextmanager
-def opencode_worker_permissions(cwd: str | Path, cfg: dict | None = None):
-    """Temporarily apply verified .opencode/opencode.jsonc permissions in cwd and restore cleanly in finally."""
+def opencode_worker_permissions(cwd: str | Path, cfg: dict | None = None, state_root: str | Path | None = None):
+    """Temporarily merge & apply verified .opencode/opencode.jsonc permissions in cwd with crash ledger restore."""
     if not bool((cfg or {}).get("opencode_permission_restrict", True)):
         yield False
         return
     root = Path(cwd).resolve()
     oc_dir, cfg_file = root / ".opencode", root / ".opencode" / "opencode.jsonc"
-    policy = json.dumps(restricted_opencode_permissions(root), indent=2) + "\n"
+    ledger_fp = fs_utils.inject_ledger_path(Path(state_root).resolve() if state_root else root)
     with _OPENCODE_CFG_LOCK:
         entry = _OPENCODE_CFG_ACTIVE.get(cfg_file)
         if entry is None:
             existed_file = cfg_file.is_file()
-            entry = {"count": 0, "existed_dir": oc_dir.exists(), "existed_file": existed_file, "orig_bytes": cfg_file.read_bytes() if existed_file else None}
+            orig_bytes = cfg_file.read_bytes() if existed_file else None
+            entry = {"count": 0, "existed_dir": oc_dir.exists(), "existed_file": existed_file, "orig_bytes": orig_bytes, "ledger_fp": ledger_fp}
             _OPENCODE_CFG_ACTIVE[cfg_file] = entry
         entry["count"] += 1
         if entry["count"] == 1:
+            policy = fs_utils.build_injected_opencode_jsonc(entry["orig_bytes"], restricted_opencode_permissions(root))
+            rec = {
+                "cfg_path": str(cfg_file), "oc_dir": str(oc_dir), "pid": os.getpid(),
+                "create_time": (_win_process_create_time(os.getpid()) or 0) if os.name == "nt" else 0,
+                "existed_dir": entry["existed_dir"], "existed_file": entry["existed_file"],
+                "orig_b64": base64.b64encode(entry["orig_bytes"]).decode("ascii") if entry["orig_bytes"] is not None else None,
+            }
+            fs_utils.update_inject_ledger(ledger_fp, lambda d: d.__setitem__(str(cfg_file), rec))
             oc_dir.mkdir(parents=True, exist_ok=True)
             cfg_file.write_text(policy, encoding="utf-8")
     try:
@@ -998,13 +1025,51 @@ def opencode_worker_permissions(cwd: str | Path, cfg: dict | None = None):
                             cfg_file.write_bytes(entry["orig_bytes"])
                         elif cfg_file.exists():
                             cfg_file.unlink()
-                        if not entry["existed_dir"] and oc_dir.is_dir():
-                            try:
-                                next(oc_dir.iterdir())
-                            except StopIteration:
-                                oc_dir.rmdir()
+                        if not entry["existed_dir"] and oc_dir.is_dir() and not any(oc_dir.iterdir()):
+                            oc_dir.rmdir()
                     except OSError:
                         pass
+                    fs_utils.update_inject_ledger(entry["ledger_fp"], lambda d: d.pop(str(cfg_file), None))
+
+
+def recover_injected_opencode_configs(cwd: str | Path) -> int:
+    """Restore or remove stale injected .opencode/opencode.jsonc files left by a crashed process."""
+    ledger_fp = fs_utils.inject_ledger_path(cwd)
+    if not ledger_fp.is_file():
+        return 0
+    recovered = [0]
+
+    def _clean(data: dict) -> dict:
+        for key, rec in list(data.items()):
+            pid = int((rec or {}).get("pid") or 0)
+            cfg_fp = Path(str((rec or {}).get("cfg_path") or key))
+            if pid == os.getpid() and cfg_fp in _OPENCODE_CFG_ACTIVE:
+                continue
+            ctime = int((rec or {}).get("create_time") or 0)
+            alive = pid > 0 and _process_alive(pid)
+            if alive and os.name == "nt" and ctime > 0:
+                cur_c = _win_process_create_time(pid)
+                alive = cur_c is None or cur_c == ctime
+            if alive:
+                continue
+            oc_dir = Path(str((rec or {}).get("oc_dir") or cfg_fp.parent))
+            try:
+                if rec.get("existed_file") and rec.get("orig_b64") is not None:
+                    cfg_fp.parent.mkdir(parents=True, exist_ok=True)
+                    cfg_fp.write_bytes(base64.b64decode(rec["orig_b64"]))
+                    recovered[0] += 1
+                elif cfg_fp.is_file() and fs_utils.is_opencode_injected_content(cfg_fp.read_bytes()):
+                    cfg_fp.unlink()
+                    recovered[0] += 1
+                if not rec.get("existed_dir") and oc_dir.is_dir() and not any(oc_dir.iterdir()):
+                    oc_dir.rmdir()
+            except OSError:
+                continue
+            data.pop(key, None)
+        return data
+
+    fs_utils.update_inject_ledger(ledger_fp, _clean)
+    return recovered[0]
 
 
 def resolve_tripwire_targets(workspace_root: str | Path, cfg: dict | None = None) -> list[tuple[str, Path]]:

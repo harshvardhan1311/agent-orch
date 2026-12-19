@@ -8,6 +8,8 @@ import re
 import shutil
 import string
 import subprocess
+import threading
+import time
 import uuid
 
 import yaml
@@ -557,3 +559,84 @@ def remove_recent_project(app_root: Path, path_str: str) -> list[dict]:
     target = str(Path(path_str).resolve())
     existing = [item["path"] for item in load_recent_projects(app_root) if item["path"] != target]
     return save_recent_projects(app_root, existing)
+
+
+OPENCODE_INJECT_MARKER = "?:\\**"
+_INJECT_LEDGER_LOCK = threading.Lock()
+
+
+def parse_jsonc_dict(raw: bytes | str | None) -> dict | None:
+    """Parse JSON or JSONC (line/block comments and trailing commas) into a dict, returning None if invalid."""
+    if not raw:
+        return None
+    txt = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    stripped = re.sub(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/', lambda m: m.group(0) if m.group(0).startswith('"') else "", txt)
+    stripped = re.sub(r",(\s*[}\]])", r"\1", stripped)
+    try:
+        obj = json.loads(stripped)
+        return obj if isinstance(obj, dict) else None
+    except ValueError:
+        return None
+
+
+def is_opencode_injected_content(raw: bytes | str | None) -> bool:
+    """True when text/bytes carry agent-orch's injected restricted_opencode_permissions rules."""
+    obj = parse_jsonc_dict(raw)
+    if not obj:
+        return False
+    perms = obj.get("permissions")
+    if not isinstance(perms, list):
+        return False
+    has_ext = any(isinstance(r, dict) and r.get("action") == "read" and r.get("resource") == OPENCODE_INJECT_MARKER and r.get("effect") == "deny" for r in perms)
+    has_browser = any(isinstance(r, dict) and r.get("action") == "browser" and r.get("resource") == "*" and r.get("effect") == "deny" for r in perms)
+    return bool(has_ext and has_browser)
+
+
+def build_injected_opencode_jsonc(orig_bytes: bytes | None, policy_obj: dict) -> str:
+    """Merge pre-existing .opencode/opencode.jsonc user config with agent-orch security overrides (valid JSON)."""
+    merged = dict(parse_jsonc_dict(orig_bytes) or {})
+    if merged:
+        merged.setdefault("$schema", policy_obj.get("$schema", "https://opencode.ai/config.json"))
+        existing_p = merged.get("permissions")
+        base_rules = list(existing_p) if isinstance(existing_p, list) else []
+        merged["permissions"] = base_rules + list(policy_obj["permissions"])
+    else:
+        merged = policy_obj
+    return json.dumps(merged, indent=2) + "\n"
+
+
+def inject_ledger_path(root: str | Path) -> Path:
+    return Path(root).resolve() / ".agent-orch" / "opencode_injections.json"
+
+
+def update_inject_ledger(ledger_path: Path, updater) -> dict:
+    """Atomically read, mutate, and persist the crash-recovery OpenCode injection ledger."""
+    with _INJECT_LEDGER_LOCK:
+        data: dict = {}
+        if ledger_path.is_file():
+            try:
+                loaded = json.loads(ledger_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = {}
+        res = updater(data)
+        if data:
+            ledger_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = ledger_path.with_suffix(f".{uuid.uuid4().hex[:6]}.tmp")
+            tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            for attempt in range(4):
+                try:
+                    tmp.replace(ledger_path)
+                    break
+                except PermissionError:
+                    if attempt >= 3:
+                        tmp.unlink(missing_ok=True)
+                        raise
+                    time.sleep(0.03 * (attempt + 1))
+        elif ledger_path.exists():
+            try:
+                ledger_path.unlink()
+            except OSError:
+                pass
+        return res if isinstance(res, dict) else data

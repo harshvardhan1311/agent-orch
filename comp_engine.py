@@ -473,7 +473,7 @@ def integrate_split(
                         continue
                     code, raw_p = parts[0], parts[-1]
                     rel = Path(raw_p).as_posix().removeprefix(prefix)
-                    if any(rel == s or rel.startswith(f"{s}/") for s in sandbox.SKIP_COPY) or ".egg-info/" in rel:
+                    if any(rel == s or rel.startswith(f"{s}/") for s in sandbox.SKIP_COPY) or ".egg-info/" in rel or safety.is_opencode_injected_path(int_sb.agent_cwd / rel):
                         continue
                     if rel in conflicted_paths:
                         continue
@@ -490,7 +490,7 @@ def integrate_split(
                 metrics = int_sb.finalize(max_diff=24000)
                 integrated_diff = metrics.get("diff_preview") or ""
                 for rel, val in (metrics.get("snapshots") or {}).items():
-                    if rel in conflicted_paths:
+                    if rel in conflicted_paths or safety.is_opencode_injected_path(int_sb.agent_cwd / rel):
                         continue
                     if val is None:
                         staged.append({"path": rel, "content": "", "deleted": True, "size": 0})

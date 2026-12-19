@@ -293,7 +293,7 @@ def _collect_git_detailed(
             continue
         code = line[:2]
         rel = Path(line[3:].split(" -> ")[-1].strip().strip('"')).as_posix().removeprefix(prefix)
-        if any(seg in SKIP_DIRS or seg.endswith(".egg-info") for seg in Path(rel).parts) or rel.endswith(".pyc"):
+        if any(seg in SKIP_DIRS or seg.endswith(".egg-info") for seg in Path(rel).parts) or rel.endswith(".pyc") or safety.is_opencode_injected_path(cwd_res / rel):
             continue
         changed.append(rel)
         if line.startswith("??"):
@@ -928,7 +928,7 @@ def run_worker(
                 except (OSError, ValueError):
                     pass
 
-            with safety.opencode_worker_permissions(cwd_path, cfg):
+            with safety.opencode_worker_permissions(cwd_path, cfg, state_root=log_base):
                 proc = subprocess.Popen(
                     cmd,
                     cwd=cwd_path,

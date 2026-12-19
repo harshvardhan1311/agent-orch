@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Callable
 import uuid
 
+import fs_utils
+import safety
 import sandbox
 
 
@@ -48,8 +50,10 @@ def detect_apply_conflicts(
     has_baseline = bool((repo_root and base_commit) or (base_manifest is not None and len(base_manifest) > 0) or (base_hashes is not None and len(base_hashes) > 0))
     conflicts: list[dict] = []
     for item in staged:
+        if _is_injected_opencode_target(item, root):
+            continue
         rel = Path(str(item.get("path") or "")).as_posix().lstrip("/")
-        if not rel or rel.startswith(".."):
+        if not rel or rel.startswith("..") or _is_injected_opencode_target(item, root):
             continue
         dest = (root / rel).resolve()
         if not dest.is_relative_to(root):
@@ -86,6 +90,18 @@ def detect_apply_conflicts(
     return conflicts
 
 
+def _is_injected_opencode_target(item: dict, cwd: Path | None = None) -> bool:
+    rel = Path(str(item.get("path") or "")).as_posix().lstrip("/")
+    if rel != ".opencode/opencode.jsonc":
+        return False
+    if fs_utils.is_opencode_injected_content(str(item.get("content") or "")):
+        return True
+    src = item.get("src_path")
+    if src and safety.is_opencode_injected_path(str(src)):
+        return True
+    return bool(cwd and safety.is_opencode_injected_path(cwd / rel))
+
+
 def apply_files(
     cwd: Path,
     staged: list[dict],
@@ -103,7 +119,7 @@ def apply_files(
     _allowed_overwrites = {Path(str(x)).as_posix().lstrip("/") for x in (overwrite_files or [])}
     for item in staged:
         rel = Path(str(item.get("path") or "")).as_posix().lstrip("/")
-        if not rel or rel.startswith(".."):
+        if not rel or rel.startswith("..") or _is_injected_opencode_target(item, root):
             continue
         dest = (root / rel).resolve()
         if not dest.is_relative_to(root):
@@ -159,7 +175,7 @@ def resolve_staged(
     comp = state.get("comp_result") or {}
     if comp.get("staged_error"):
         raise ValueError(str(comp["staged_error"]))
-    staged = comp.get("staged_files") or []
+    staged = [s for s in (comp.get("staged_files") or []) if not _is_injected_opencode_target(s)]
     if state.get("comp_mode") == "race":
         winner_id = comp.get("winner_id")
         if winner_id:
@@ -167,13 +183,13 @@ def resolve_staged(
             if p_err:
                 raise ValueError(p_err)
             if persisted:
-                return persisted
+                return [s for s in persisted if not _is_injected_opencode_target(s, cwd)]
         cand = next((c for c in comp.get("candidates") or [] if c["agent_id"] == winner_id), None)
         if not cand:
             raise ValueError("No winning Race candidate selected")
         if not staged and cand.get("race_workdir") and Path(cand["race_workdir"]).is_dir():
             staged = collect_staged_files_fn(Path(cand["race_workdir"]), cand.get("files") or [])
-    return staged
+    return [s for s in staged if not _is_injected_opencode_target(s, cwd)]
 
 
 def build_apply_preview(
@@ -293,7 +309,7 @@ def sync_comp_output_state(
     state["output"]["diff"] = comp.get("diff") or ""
     if include_verify_log:
         state["output"]["verify_log"] = comp.get("verify_log") or ""
-    staged = comp.get("staged_files") or []
+    staged = [s for s in (comp.get("staged_files") or []) if not _is_injected_opencode_target(s)]
     staged_unverified = bool(comp.get("staged_unverified", False))
     state["output"]["staged_unverified"] = staged_unverified
     state["output"]["staged_files"] = [

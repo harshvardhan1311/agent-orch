@@ -57,6 +57,13 @@ _EXCLUDE_PATHSPECS = [
 ]
 
 
+def _add_excludes(root: Path) -> list[str]:
+    excl = list(_EXCLUDE_PATHSPECS)
+    if safety.is_opencode_injected_path(root / ".opencode" / "opencode.jsonc"):
+        excl.append(":(exclude).opencode/opencode.jsonc")
+    return excl
+
+
 def _rmtree_win(path: Path) -> None:
     """Remove a directory tree safely on Windows even when git object files are read-only."""
     if not path.exists():
@@ -188,7 +195,7 @@ def snapshot_dirty_tree(cwd: str | Path, run_id: str) -> tuple[str, Path] | None
             has_head = _has_head(git_bin, repo_root)
             if has_head:
                 _git(git_bin, ["read-tree", "HEAD"], repo_root, env=env)
-            add_res = _git(git_bin, ["add", "-A", "--", ".", *_EXCLUDE_PATHSPECS], repo_root, env=env)
+            add_res = _git(git_bin, ["add", "-A", "--", ".", *_add_excludes(repo_root)], repo_root, env=env)
             if add_res.returncode != 0:
                 _git(git_bin, ["add", "-A"], repo_root, env=env)
             tree_res = _git(git_bin, ["write-tree"], repo_root, env=env)
@@ -254,6 +261,8 @@ def capture_manifest(root_dir: str | Path, *, max_bytes: int = MAX_MANIFEST_FILE
             if fn.endswith(".pyc"):
                 continue
             fp = cur_path / fn
+            if fn == "opencode.jsonc" and rel_dir.as_posix() == ".opencode" and safety.is_opencode_injected_path(fp):
+                continue
             try:
                 if fp.is_symlink() and not fp.resolve().is_relative_to(root_res):
                     continue
@@ -580,8 +589,9 @@ class Sandbox:
             git_bin = shutil.which("git")
             if git_bin and self.worktree_root.exists():
                 with _repo_lock(self.repo_root):
-                    _git(git_bin, ["add", "-A", "--", ".", *_EXCLUDE_PATHSPECS], self.worktree_root)
-                    st = _git(git_bin, ["status", "--porcelain", "-uall", "--", ".", *_EXCLUDE_PATHSPECS], self.worktree_root)
+                    excl = _add_excludes(self.worktree_root)
+                    _git(git_bin, ["add", "-A", "--", ".", *excl], self.worktree_root)
+                    st = _git(git_bin, ["status", "--porcelain", "-uall", "--", ".", *excl], self.worktree_root)
                     if st.stdout.strip():
                         _git(
                             git_bin,
@@ -606,7 +616,7 @@ class Sandbox:
                             continue
                         code, raw_p = parts[0], parts[-1]
                         rel = Path(raw_p).as_posix().removeprefix(prefix)
-                        if any(rel == s or rel.startswith(f"{s}/") for s in SKIP_COPY) or ".egg-info/" in rel:
+                        if any(rel == s or rel.startswith(f"{s}/") for s in SKIP_COPY) or ".egg-info/" in rel or safety.is_opencode_injected_path(self.agent_cwd / rel):
                             continue
                         changed.append(rel)
                         if code.startswith("D"):

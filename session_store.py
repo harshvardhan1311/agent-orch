@@ -207,6 +207,7 @@ class SessionStore:
             safety.acquire_server_lock(self.cwd)
             self._owns_lock = True
             safety.kill_stale_pids(self.cwd)
+            safety.recover_injected_opencode_configs(self.cwd)
             sandbox.cleanup_orphaned_worktrees(self.cwd, require_lock=True)
         self._state = self._load_or_init()
 
