@@ -1,0 +1,292 @@
+AGENT-ORCH ARCHITECTURE & IMPLEMENTATION Q&A (READ-ONLY AUDIT)
+Generated: 2026-12-12 | Repo HEAD: 328726e927307aea95de9eed03984d06a6117b2f | Branch: main
+Scope: Answers verified directly from code, config, and real ORCH_FAKE=1 runs; nothing modified.
+
+================================================================================
+A. MAP OF THE PROJECT
+================================================================================
+
+1. File tree (excluding .git, .venv, .orch, node_modules, __pycache__) with line counts & purpose:
+  .gitignore (11)                             Git excludes (.venv/, .orch/, .agent-orch/, _eval_sandbox/, etc.)
+  ORCHESTRATOR_RULES.md (19)                  Master-worker delegation rules for MCP tools
+  README.md (50)                              Install, CLI/UI/MCP commands, config.yaml, safety, test docs
+  REPORT.txt (431)                            Prior engineering audit report, traceability, scores, and risks
+  config.yaml (37)                            Runtime defaults (opencode_bin, timeouts, tiers, presets)
+  pyproject.toml (40)                         PEP 621 deps, [dev] pytest extra, orch script, 11 py-modules
+  brain_adapter.py (594)                      BrainAdapter ABC, secret redaction, Standalone & Antigravity clients
+  cli.py (100)                                Typer CLI entry point (workers, models, run, ui, mcp-config)
+  comp_engine.py (704)                        Split merge/conflict resolver, Race scorer, comp_report builder
+  fs_utils.py (533)                           Safe workspace browser/tree, secret/binary filter, git init, uploads
+  model_config.py (155)                       opencode models discovery, 600s cache, Auto routing, tier save
+  plan_engine.py (265)                        Unified DAG wave executor (execute_dag) & MCP plan persistence
+  runner.py (493)                             OpenCode/ORCH_FAKE=1 worker + run_prompt, taskkill, scoped diff, verify
+  sandbox.py (431)                            Unified Sandbox (git temp-index snapshot worktrees & temp-copy fallback)
+  server.py (151)                             FastMCP stdio server (5 tools) + MCP heartbeat writer
+  session_store.py (1504)                     Thread-safe (RLock) session/pipeline state machine & SSE broadcaster
+  ui_server.py (489)                          127.0.0.1 Starlette + SSE server, Origin/Host checks, 34 /api/* routes
+  ui_static/app.js (1997)                     Zero-framework UI state store, SSE client, modals, DOM renderer
+  ui_static/comp.js (328)                     DOM helpers, SVG status chips, Split/Race Verdict & diff renderer
+  ui_static/index.html (339)                  5-pane Mission Control shell, 5 modals, toast, composer/@ menu
+  ui_static/styles.css (1684)                 Dark/light tokens, 5-pane CSS grid, <1000px drawer, <900px mobile
+  tests/test_app_contracts.py (208)           5 ASGI/contract tests (Origin, secret redact, Split/Race under FAKE)
+  tests/test_e2e_orch.py (472)                9 ORCH_FAKE=1 E2E tests across Parts A-G API & worktree lifecycles
+  tests/test_unit_core.py (198)               6 unit tests (runner diff/kill, DAG waves/cycles, models, sandbox, MCP)
+  tests/ui_layout_check.py (372)              Headless Chrome CDP checker across 4 desktop viewports x 3 modes
+  docs/audit_logs/01_fresh_venv_install.txt (316)  Saved fresh venv pip install & UI boot log
+  docs/audit_logs/01_fresh_venv_pytest.txt (64)    Saved fresh venv pytest run log (20 passed in 130.74s)
+  docs/audit_logs/02_cli_mcp_ui_smoke.txt (7)      Saved CLI/MCP stdio/mock-LS smoke log
+  docs/audit_logs/03_ui_layout_check.txt (28)      Saved CDP layout check output (12/12 views OK)
+  docs/audit_logs/04_code_audit.txt (19)           Saved static AST/security/worktree audit log
+  docs/screenshots/ui_*_{empty,demo,demo_race}.png 12 PNGs at 1920/1440/1280/1024 + untracked duplicate copy PNG
+  ui_static/{first_line,first_line_zws,flow_part1,flow_test,test}.js (1-15)  Untracked broken OrchFlow stubs
+  workflow_explorer.html (468), workflow_flow.jsx (437), workflow-react/*     Untracked React flow explorer
+  (Plus ignored .agent-orch/: session.json, recent_projects.json, mcp_heartbeat.json, logs/, plans/, race/)
+
+2. Entry points & startup:
+- CLI: `pyproject.toml:24-25` registers `orch = "cli:app"` -> `cli.py:10,99-100` (subcommands `workers`, `models`, `run`, `ui`, `mcp-config`), also runnable as `python cli.py`.
+- Web server: `orch ui` (`cli.py:72-81`) lazy-imports `ui_server` (`cli.py:78`) -> `ui_server.launch_ui()` (`ui_server.py:482-489`), finding a free `127.0.0.1` port (`7860..7959`), starting `uvicorn.run`, and opening Edge/Chrome `--app=`.
+- MCP stdio server: `server.py:14,150-151` creates `FastMCP("agent-orch")` and calls `mcp.run(transport="stdio")` via `python server.py` (snippet printed by `orch mcp-config`, `cli.py:84-96`).
+
+3. Module dependency graph & circular imports:
+  cli           -> model_config, runner, [lazy in ui(): ui_server]
+  server        -> plan_engine, runner
+  ui_server     -> brain_adapter, fs_utils, model_config, session_store
+  session_store -> brain_adapter, comp_engine, fs_utils, model_config, plan_engine, runner, sandbox
+  brain_adapter -> fs_utils, model_config, runner
+  comp_engine   -> runner, sandbox
+  fs_utils      -> [lazy in validate_directory(): sandbox]
+  plan_engine   -> runner | model_config -> runner | sandbox -> runner | runner -> (leaf: stdlib + yaml)
+  Circular imports: None (AST import scan verified; `sandbox` does not import `fs_utils`).
+
+4. Dead, duplicated or experimental files:
+- Untracked broken JS stubs (`ui_static/first_line.js`, `first_line_zws.js` [contains literal `\u200F`], `flow_part1.js`, `flow_test.js`, `test.js`) define incomplete `window.OrchFlow` snippets and are unreferenced by `ui_static/index.html`.
+- Untracked `workflow_explorer.html` (468L), `workflow_flow.jsx` (437L), `workflow-react/` (Vite + `@xyflow/react` + `dist/`), and `docs/screenshots/ui_1024x768_demo_race copy.png` are unreferenced by runtime code.
+- `.agent-orch/race/{0b6ceda3,6887b98b}/` hold stale pre-Sandbox full copies (including deleted `ui_store.py`). In active code, `_SECRET_RE` is duplicated in `brain_adapter.py:16` and `comp_engine.py:12` (latter omits `ANTIGRAVITY_CSRF_TOKEN`), and `comp_engine.compare_split` (`L509-535`) is only called by `get_demo_state` (`session_store.py:338`).
+
+================================================================================
+B. RUNTIME AND STATE
+================================================================================
+
+5. Process and thread topology of `orch ui`:
+- ONE Python server process (`uvicorn.run`, single-worker asyncio loop, `ui_server.py:489`), plus an optional detached Edge/Chrome child process spawned via `threading.Timer(0.8, _open_app_window)` -> `subprocess.Popen` (`ui_server.py:467-488`).
+- Background threads inside Python: `_plan_worker` (`session_store.py:916`), `_execute_agents` (`L994,1418`), `_run_brain_review_sequence` (`L1333`), `ThreadPoolExecutor(min(4, N))` (`plan_engine.py:100`), `_watch_cancel` per agent (`session_store.py:1065`), and 2 `pump` threads per live subprocess (`runner.py:437-441`).
+- Ephemeral/worker OS subprocesses: `git` (`sandbox.py:57`, `runner.py:99`, `fs_utils.py:483`), `opencode` (`runner.py:262,432`), `shell=True` `verify_cmd` (`runner.py:476`, `comp_engine.py:174`), and `taskkill /F /T /PID` on cancel/timeout (`runner.py:217`).
+
+6. Where state lives:
+What                         | Where                                        | When written                          | When deleted
+-----------------------------|----------------------------------------------|---------------------------------------|--------------------------------------------
+Live UI/pipeline dict        | RAM: `SessionStore._state`                   | Init + every mutation (`_persist`)    | Overwritten per run / lost on exit
+Undo stack/snaps/sandboxes   | RAM: `_undo_stack`/`_agent_snapshots`/etc.   | `remove_agent`, `_run_one_agent`      | Cleared on finish/approve; lost on restart
+Link TTL & model cache (RAM) | `AntigravityBrainAdapter._last_verified_ts`, `model_config._CACHED_MODELS` | Handshake / `discover_models` | Lost on restart
+Persisted session state      | `<cwd>/.agent-orch/session.json`             | Atomic `.tmp.replace` per mutation    | Never deleted (msgs<=60, logs<=2000 lines)
+Models cache & recent paths  | `<app_root>/.agent-orch/{models_cache,recent_projects}.json` | `discover_models` (600s TTL) / project switch | Never deleted (recent trimmed on UI remove)
+Logs, saved outputs, plans   | `<cwd>/.agent-orch/{logs/<id>.log, outputs/output-*.md, plans/<id>.json, mcp_heartbeat.json}` | Worker / save / MCP call | Never auto-deleted (logs rewrite per task_id)
+Worktrees, uploads, snap idx | `<cwd>/.orch/{work/<run>/<ag>, attachments/<sess>/<f>, tmp/snap_*.idx}` | Run / upload / snapshot | `.idx` unlinked in finally (`.orch/tmp/` dir stays!); `work/` deleted on finish/stop/remove/startup; `attachments/` never deleted
+Copy sandboxes & git refs    | `%TEMP%/orch_<run>_<ag>_*`; `<cwd>/.git` (`orch/<run>/<ag>` + commit-tree SHAs) | `Sandbox.create` / `snapshot_dirty_tree` | Copy dir on `cleanup()`; `orch/*` on Race/Split cleanup or startup; dangling SHAs via `git gc`
+
+7. Mid-run server restart or crash behavior:
+- On restart, `SessionStore.__init__` runs `sandbox.cleanup_orphaned_worktrees(self.cwd)` (`session_store.py:115`), deleting all `.orch/work/*` folders and `refs/heads/orch/*` git branches (`sandbox.py:412-431`).
+- `_load_or_init()` (`session_store.py:189-194`) rewrites active `run_state` (`Running`/`Planning`/`Comparing`/`Clarifying`) to `Idle` and marks `running` agents `stopped` (`"Interrupted by server restart"`).
+- Survives a hard crash: live `opencode` and `verify_cmd` OS subprocesses (no child PIDs are persisted to disk), `%TEMP%/orch_*` copy sandboxes, `.orch/tmp/`, `.orch/attachments/`, and unreferenced git snapshot commits; in-memory `_undo_stack` and `_agent_snapshots` are lost.
+
+8. Concurrency model & limits:
+- `SessionStore._lock` (`threading.RLock`, `session_store.py:103`) guards `_state`, `_active_adapter`, and `_listeners`; `plan_engine.LOCK` (`plan_engine.py:16`) and `model_config._LOCK` (`model_config.py:14`) guard plan files and `config.yaml`.
+- Each SSE client gets `asyncio.Queue(maxsize=256)` (`session_store.py:234`) fed via `loop.call_soon_threadsafe(q.put_nowait, ...)` (`L214`); any put error silently drops the event and removes the listener (`L215-218`).
+- Worker caps: `SessionStore` limits DAG wave concurrency to `max(1, min(4, len(dag_nodes)))` (`session_store.py:1160`), Race caps at 3 agents (`brain_adapter.py:149`), MCP defaults `max_parallel=3` (`server.py:98`), per-worker timeout is `180s` (`runner.py:406`), verify `60s` (`L476`), Brain `run_prompt` `45s` (`brain_adapter.py:214`), with NO global total-run timeout.
+
+9. Multiple browser tabs or concurrent projects:
+- Two tabs in one server share ONE singleton `SessionStore` (`ui_server.py:66`): they share state and SSE stream, so switching project or submitting in Tab 2 mutates `store.cwd` and overwrites `store._state` under Tab 1 (`session_store.py:424-431`).
+- Two projects CANNOT run concurrently in one `orch ui` instance. Running two `orch ui` processes on the SAME repo also collides: `cleanup_orphaned_worktrees()` deletes ALL `orch/*` branches and `.orch/work/*` dirs on startup (`sandbox.py:418-431`), and both overwrite `<cwd>/.agent-orch/session.json`.
+
+================================================================================
+C. THE MAIN FLOW
+================================================================================
+
+10. End-to-end trace under ORCH_FAKE=1 (`POST /api/task` -> `Output > Final`, verified in trace + session_store.py):
+- `ui_server.post_task` (`ui_server.py:133`) -> `SessionStore.submit_task` (`session_store.py:844`): emits `brain.message` (user) + `run.state` (`Clarifying`/`Clarify`), spawns `_plan_worker` (`L867-916`).
+- `_plan_worker` -> `adapter.plan_prompt` (`brain_adapter.py:130/528`): emits `brain.message` (brain) + `plan.proposed` + `run.state` (`Planning`/`Plan`, `L907-912`); user (or `auto_approve`) hits `POST /api/plan/approve` (`ui_server.py:142`) -> `approve_plan` (`L919`).
+- `approve_plan` -> `sandbox.snapshot_dirty_tree` (`sandbox.py:100`): emits `agent.update` (`pending`/`idle`) + `run.state` (`Running`/`Dispatch`), spawns `_execute_agents` (`L990-994`) -> `plan_engine.execute_dag` (`plan_engine.py:89`) -> `_run_one_agent` (`L997`): `Sandbox.create` -> `agent.update` (`running`) -> `_run_fake_worker` (`runner.py:277`) emits `agent.log` chunks -> `sb.finalize` + `sb.cleanup` -> `agent.update` (`pass`).
+- `_finish_pipeline` (`L1169`) -> `run.state` (`Comparing`) -> `comp_engine.integrate_split` (`comp_engine.py:191`) + `build_comp_report` (`L648`) -> emits `comp.result`, `brain.message` (`kind="comp_report"`), `run.state` (`Comparing` twice at `L1244,1262`) -> `_run_brain_review_sequence` (`L1249`) -> `_deterministic_review` (`brain_adapter.py:273`) -> emits `brain.message`, `output.ready`, `run.state` (`Done`/`Final`, `Final ready`).
+
+11. Plan JSON production, validation, repair, and invalid JSON handling:
+- UI Brain (`StandaloneBrainAdapter.plan_prompt`, `brain_adapter.py:203-270`) runs `runner.run_prompt()` (`45s`), strips ``` fences (`L215`), regex-extracts `[...]` (`re.S`, `L216`), `json.loads()`, clamps role `[:20]` / title `[:70]`, drops backward/non-int `depends_on`, sanitizes verify commands via `_windows_safe_verify()` (`L36-46`), and binds rows onto `agents[:len(agents)]`.
+- If JSON fails to parse, raises, or produces empty `parsed_rows`, it catches the error cleanly (`L246-270`) and falls back to 1-2 default sections (`Core Implementation`, `Validation & Tests`) with `note="(local planner fallback after error: ...)"`.
+- MCP (`plan_engine.decompose_prompt` / `_parse_nodes`, `plan_engine.py:65-86`) strips fences + `[...]`, filters `depends_on` to valid IDs without self-loops, requires `>= 2` nodes (`L73`), and falls back to a 1-node `reasoning` task (`L78,85-86`) on error; `execute_dag` marks cyclic/unknown-dep pending nodes `"blocked"` (`L110-136`).
+
+12. How agents & Brain get prompts (full templates + injected fields):
+- Worker prompt (`session_store.py:1010-1012` + `runner._build_prompt`, `runner.py:76-82`):
+  `Task: {subtask [+ '\n\nRetry feedback:\n' + feedback]}\n\nConstraints:\n- {scope}\n- Environment: {os_hint}\n- Do not make unrelated edits or refactors.\n- Complete runnable code only; no TODOs or placeholders.` (`scope` = `target_files` or minimal; `os_hint` = Windows or POSIX). Context paths append only in Race/Fake subtasks (`brain_adapter.py:151,197,265`), not guaranteed in live LLM `item["subtask"]`.
+- Brain Plan (`brain_adapter.py:204-212`):
+  `"Split this coding goal into 2-3 scoped subtasks forming a dependency DAG.\nWorkspace files:\n{files[:25]}\n[Attached context:\n{ctx_block}\n]Goal: {prompt}\nOS: Windows. Use Python checks like `{venv_py} -m py_compile <file>` or `{venv_py} -m unittest`; NEVER use grep, test -f, /tmp, or background '&'.\nReturn ONLY a JSON array of objects with keys: title, role, subtask, target_files (list), verify_cmd, depends_on (list of 0-based indices or empty)."`
+- Brain Review (`brain_adapter.py:358-362`):
+  `"You are the Brain reviewer in agent-orch. Review this compact comp_report and produce a concise user-facing summary.\ncomp_report:\n{json.dumps(comp_report, indent=2)}\n\nIf a specific agent should be retried, include one line `RETRY_AGENT: <agent_id> | <reason>` at the end."`
+- Conflict Resolve (`brain_adapter.py:404-410`): `"Resolve the merge conflict in `{path}` cleanly for goal: {prompt}\n--- BASE ---\n{base[:2000]}\n--- VERSION A ({agent_a_name}) ---\n{ver_a[:3000]}\n--- VERSION B ({agent_b_name}) ---\n{ver_b[:3000]}\nReturn ONLY the resolved file contents without markdown fences."`
+- MCP `plan_engine.PROMPT_TMPL` (`plan_engine.py:17-25`): injects `files` (`repo_files` limit 35) and `prompt`, asking for 2-4 JSON nodes (`id`, `title`, `tier`, `task_spec`, `target_files`, `verify_cmd`, `depends_on`).
+
+13. How `comp_report` is built and how Brain reply becomes `Output > Final`:
+- `comp_engine.build_comp_report()` (`comp_engine.py:648-704`) packs 9 keys: `mode`, `overall`, `prompt` (`[:300]`), `summary` (`[:300]`), `winner_id`, `candidates` (`[:8]`, `files[:8]`), `conflicts` (`[:12]`), `risks` (`[:8]` x `[:160]`), and `diff_excerpt` (`[:max(400, max_chars//2)]` = 1600). `comp_engine._redact()` (`_SECRET_RE` only; no CSRF token) runs on `prompt`, `summary`, `risks`, `diff_excerpt` only; serialized JSON is not truncated overall so it can slightly exceed 3200 chars.
+- `SessionStore._run_brain_review_sequence()` (`session_store.py:1249-1324`) calls `adapter.review()`, sets `brain.stage="Final"`, `review_status="Final ready"`, stores `review_res["final_text"]` in `output["final_text"]` (`active_tab="final"`), posts the reaction message, and emits `output.ready` + `run.state`.
+
+14. Retries and loop prevention:
+- Manual/Banner retry: `POST /api/agent/{id}/retry` -> `SessionStore.retry_agent()` (`session_store.py:1392-1419`) runs `_execute_agents([agent_id], single_retry=True)` (does NOT re-run downstream DAG nodes) and re-invokes `_finish_pipeline()`.
+- Brain-requested + Auto-retry: `StandaloneBrainAdapter.review()` parses `RETRY_AGENT: <id> | <reason>` (`brain_adapter.py:369`, or `_deterministic_review` picks first failing candidate `L284-290`). `_run_brain_review_sequence` sets `banner_error` on non-PASS and auto-retries ONLY when `auto_retry=True` and `retry_counts[target_id] < max_retries` (`L1309-1314`).
+- Infinite loop guard: `max_retries` defaults to `2` (clamped `0..5` by `set_brain_config`, `L521`), incremented per auto-retry, and reset only on `submit_task()` (`L852`). Manual retries and MCP `plan_engine.retry_node()` (`plan_engine.py:243-265`) have no max-retry enforcement.
+
+================================================================================
+D. BRAIN, MODELS AND ANTIGRAVITY
+================================================================================
+
+15. Linked vs Standalone Brain, API calls, and verification against real host:
+- Standalone (`StandaloneBrainAdapter`, `brain_adapter.py:95-413`): fast-path classifier (`_classify_fast_path`) plus `opencode run -m <brain_model> --archived` (`45s` timeout) for DAG JSON planning, review, and conflict merges.
+- Linked (`AntigravityBrainAdapter`, `brain_adapter.py:416-594`): POSTs JSON to `http://$ANTIGRAVITY_LS_ADDRESS/product.v1.ConversationService/{ListConversations,CreateConversation,GetConversation}` (`L432`) with headers `Content-Type: application/json`, `Connect-Protocol-Version: 1`, `x-antigravity-csrf-token: $ANTIGRAVITY_CSRF_TOKEN` (`L434`) and optional `projectId: $ANTIGRAVITY_PROJECT_ID` (`L519,567`). However, `plan_prompt()` delegates directly to `_standalone` (`L538`), and `review()` sends `comp_report` to `CreateConversation`, calls `GetConversation` once (`L569-575`), ignores the reply, and ALWAYS returns `_standalone._deterministic_review(...)` (`L576`)!
+- Host verification: **UNVERIFIED against the real Antigravity desktop host** (`02_cli_mcp_ui_smoke.txt:7` and `REPORT.txt:340-341` only tested against a local mock `127.0.0.1` HTTP server and `ORCH_FAKE_LINK`). Launch `orch ui` inside an Antigravity-integrated shell and trigger review + Handoff to verify the real host.
+
+16. Mid-run Antigravity link drop behavior:
+- `AntigravityBrainAdapter.check_link(allow_cached=True)` caches handshake status for `LINK_TTL_SEC = 60.0s` (`brain_adapter.py:22,445`); a mid-run drop isn't detected until `CreateConversation` fails (`3.0s` timeout, `L569-587`), which resets `_last_verified_ts = 0.0`, re-checks link, falls back cleanly to `_standalone.review()`, and returns `link_warning` (never fails review).
+- User sees topbar chip flip to `Standalone` and `#brain-fallback-banner` appear via `run.state` (`ui_static/app.js:758-762`) while the pipeline reaches `Final`. If link drops on manual `handoff_to_antigravity()`, `force_unlink=True` is set (`session_store.py:548`), a fallback banner message is posted, and `#handoff-modal` opens with the copyable summary (`app.js:1880-1884`).
+
+17. Model discovery, caching, and "Auto" routing rules:
+- `model_config.discover_models()` (`model_config.py:57-94`) checks RAM `_CACHED_MODELS`, then `<app_root>/.agent-orch/models_cache.json` (`_CACHE_TTL_SEC = 600s`, `L16,33-45`). Under `ORCH_FAKE=1` returns `config.yaml` presets (`L69-73`); otherwise runs `opencode models` (`timeout=20s`, `L78-85`), keeping lines with `/`, falling back to `_preset_models` in `list_models()` (`L106`).
+- `resolve_auto_model(role, task_spec, index)` (`model_config.py:118-134`): (1) if `f"{role} {task_spec}".lower()` matches any of `("arch", "reason", "complex", "bug", "security", "concurren", "comp", "review", "brain")`, picks `tiers.reasoning` -> `tiers.brain` -> `presets.reasoning[0]`; (2) else if `index > 0` and `presets.fast`, strips IDs containing `"-free"` or `"3.8-flash"` (`L131`) and picks `pool[index % len(pool)]`; (3) else picks `tiers.fast` -> `presets.fast[0]` -> `tiers.reasoning` -> `""`.
+
+18. OpenCode invocation & provider key exposure:
+- Workers (`runner.py:411-435`): `subprocess.Popen([opencode_bin, "run", "-m", model, "--auto", "--archived"] (+ ["--server", attach_url] if set), cwd=sb.agent_cwd, stdin=PIPE, stdout=PIPE, stderr=PIPE)` inheriting full `os.environ`, prompt via `stdin`, `timeout_sec=180` (`L406`). Brain/planner (`runner.run_prompt`, `L259-271`) uses `subprocess.run([binary, "run", "-m", model, "--archived"] ...)` without `--auto` (`45s`/`90s`).
+- Keys: agent-orch never reads provider API keys directly (relying on inherited `os.environ` in child processes), ONLY `ANTIGRAVITY_{LS_ADDRESS,CSRF_TOKEN,PROJECT_ID}`. However, raw worker stdout/stderr is NOT passed through `redact_secrets()` before writing `<cwd>/.agent-orch/logs/<id>.log` (`runner.py:422`) or emitting `agent.log` SSE (`session_store.py:1054`).
+
+19. Worker output parsing vs `RETRY_AGENT:` and model format noncompliance:
+- Worker file changes, deleted files, diffs, and `out_of_scope_files` are NOT parsed from model stdout—they come strictly from git worktree/status diffs in `Sandbox.finalize()` (`sandbox.py:251-359`) and `runner._collect_git()` (`L165-212`), while verify status comes from subprocess exit code (`runner.py:476`).
+- `RETRY_AGENT: <agent_id> | <reason>` is parsed ONLY on Brain review text (`brain_adapter.py:369`). If the Brain ignores this marker, `retry_agent_id` is `None` (though on non-PASS `SessionStore` still targets `comp["failing_agents"][0]`, `session_store.py:1296-1298`); if planner JSON is malformed, `plan_prompt()` falls back cleanly to 1-2 default sections (`brain_adapter.py:249-270`).
+
+================================================================================
+E. SPLIT, RACE AND SANDBOXES
+================================================================================
+
+20. Split dirty snapshotting, worktrees, branch merging, conflicts, and verify failure:
+- `snapshot_dirty_tree()` (`sandbox.py:100-142`) writes a temporary `GIT_INDEX_FILE` under `.orch/tmp/` (`git read-tree HEAD` + `git add -A` minus `_EXCLUDE_PATHSPECS` + `git write-tree` + `commit-tree`), capturing dirty+untracked state without touching real `.git/index` or `HEAD`. Each passing/running agent works in `.orch/work/<run>/<agent>` on `orch/<run>/<agent>`, commits in `finalize()`, and immediately removes the worktree dir (`session_store.py:1094`).
+- `comp_engine.integrate_split()` (`comp_engine.py:191-360`) checks out an `"int"` worktree from `base_commit` and runs `git merge --no-commit --no-ff <branch>` per passing agent (or `_merge_3way_text()` in copy mode). On conflict, extracts `:1:`/`:2:`/`:3:` + conflict markers into `conflicts[]`, resets conflicted files via `git checkout --ours` to keep merging, skips integration verify (`L347-350`), and sets `overall="NEEDS ATTENTION"` (or `"FAIL"` if any agent failed, `L419-424`).
+- When all merges succeed cleanly but `verify_cmd` fails (`int_verify_ok=False`), `overall="FAIL"` (`L419-420`) with `summary="Integrated verification failed (exit N)"`, yet `comp["staged_files"]` STILL retains the failed integrated file contents (`L359,450`).
+
+21. Race mode inputs & scoring formula:
+- Up to 3 candidates (`agents[:3]`, `brain_adapter.py:149`) receive the identical user `prompt` + context path list (`L162`) and start from ONE shared `snapshot_dirty_tree()` base commit/manifest created once in `approve_plan()` (`session_store.py:982-988`).
+- Score formula (`comp_engine.compare_race()`, `comp_engine.py:579`):
+  `score = (100.0 if v_ok else 0.0) - (15.0 * len(oos)) + (5.0 if files else -10.0) + max(0.0, 10.0 - dur / 5.0)`
+  Sorted descending by `(round(score, 1), -round(dur, 2))` (`L609`). Diff line counts are shown in notes/UI (`L582`) and `comp_report` but carry ZERO weight in `score`.
+
+22. Effects of "Apply to workspace":
+- `SessionStore.apply_output(confirmed=True)` (`session_store.py:1452-1479`) calls `comp_engine.apply_files(self.cwd, staged)` (`comp_engine.py:118-137`), writing each staged file via `dest.write_text(..., encoding="utf-8")` and unlinking deleted files (blocking only if `conflicts` has unresolved items `L1458` or `staged` is empty).
+- It creates NO git commits and does NOT touch `.git/index`. Notice it does NOT check `comp["overall"] == "PASS"` (failed-verify integrated files can still be applied!) and **WILL silently clobber uncommitted user edits** made in `self.cwd` after snapshot time.
+
+23. Cleanup triggers & verification of leftovers:
+- Stop (`session_store.py:1421-1450`), remove-agent (`L643-733`), Race finish (`L1204`), Split finish (`comp_engine.py:358,502`), and startup (`L115,426`) kill active trees (`taskkill /F /T`), remove worktrees, and delete `orch/<run>/*` branches via `Sandbox.cleanup()` / `cleanup_run()` / `cleanup_orphaned_worktrees()`.
+- Verified via live `ORCH_FAKE=1` trace and post-pytest `git worktree list` / `git branch -a`: zero stray worktrees or `orch/*` branches remain in `C:\Users\harsh\agent-orch`. However: `snapshot_dirty_tree()` leaves empty `.orch/tmp/` behind, 60+ `orch_*` temp folders remain in `%TEMP%` (test `tearDown` uses `shutil.rmtree(..., ignore_errors=True)` instead of `_rmtree_win` on read-only `.git` objects), and orphan OS `opencode` cleanup after a hard server crash is UNVERIFIED without killing a live worker run.
+
+24. Non-git and Windows failure modes:
+- Non-git copy fallback (`sandbox.py:145-185,307-345`): skips files `> 524,288` bytes when scanning manifests (`L161,180`), making large-file edits invisible to diffs/staging; uses Python `SequenceMatcher` 3-way merge (`comp_engine.py:68-115`) without rename/mode tracking.
+- Windows long paths, locked/read-only files, CRLF: git invokes `-c core.longpaths=true` (`sandbox.py:58`), but Python `Path`/`shutil` lacks `\\?\` prefix so worktree paths >260 chars fail; `remove_agent`/`stop` sleep only `0.15-0.2s` before `sb.cleanup` while `run_worker` polls cancel every `0.2s` (`runner.py:468`), risking locked-file delete failures despite `_rmtree_win` chmod retries (`sandbox.py:30-50`); `apply_files()` opens text with default `newline=None` (`comp_engine.py:135`), rewriting `\n` to `\r\n`, and mixed CRLF/LF breaks line-level `_merge_3way_text`.
+
+================================================================================
+F. SECURITY AND SAFETY
+================================================================================
+
+25. HTTP route inventory (`ui_server.py:414-450`; total = 37 routes: 3 UI/static + 34 `/api/*`):
+Note: All 34 `/api/*` routes call `_check_origin()` (`L29-46`: Host in `127.0.0.1|localhost|[::1]`, Origin None OR localhost with matching port, else 403; POST routes use `_json_body(max_bytes=1MB)`, except `/api/context/upload` `1MB`, `_check_origin` skips static `/`, `/favicon.ico`, `/static/{name}`):
+- Static/UI (`GET /`, `/favicon.ico`, `/static/{name}`): reads `ui_static/`; `Path(...).name` strips dirs; NO Origin check.
+- State/SSE (`GET /api/state`, `GET /api/events`): reads `_state` / streams SSE queues; `_check_origin`.
+- Models (`GET /api/models`, `POST /api/models`): reads `model_config` / writes `tiers` to `config.yaml`; `_check_origin` + JSON.
+- Task/Plan (`POST /api/task`, `/api/plan/approve`, `/api/plan/fix-overlap`): validates prompt/plan/agents, spawns threads, creates git snapshots/worktrees & `opencode` procs; `_json_body`.
+- Agents (`POST /api/agent/add`, `DELETE /api/agents/{id}`, `POST /api/agents/restore`, `/api/agents/{id}/restore`, `/api/agent/{id}/{rename,scope,retry,model,subtask}`, `GET /api/agent/{id}/log`): mutates agents/plan/scope (`resolve_safe_path`), kills procs + worktrees on DELETE, reads log file; `_check_origin` + `_json_body` + ValueError/PermissionError 400/403/404.
+- Comp/Output/Stop/Brain (`POST /api/comp/{mode,resolve}`, `/api/output/{apply,save}`, `/api/stop`, `/api/brain/{config,resend}`): merges/applies staged files to `cwd` (`confirmed=True`), saves `.agent-orch/outputs/`, kills procs/worktrees, writes `config.yaml` model, or calls Antigravity LS; `_json_body`.
+- Project/FS/Context (`POST /api/project{,/init-git,/remove-recent}`, `GET /api/fs/{browse,validate,tree,read}`, `POST /api/context/{attach,detach,upload}`): `validate_directory`/`browse_directory`, runs `git init` in dir, reads `128KB` redacted text, attaches paths, or writes `.orch/attachments/<sess>/` (base64 validated, `<=512KB` upload); `_check_origin` + `resolve_safe_path` 400/403/404.
+
+26. Exact filesystem read/write limits (`fs_utils.py`, `ui_server.py`, `comp_engine.py`, `session_store.py`):
+- Workspace reads pass through `resolve_safe_path()` (`fs_utils.py:108-140`): rejects empty/NUL/`..`/absolute/`C:` paths (`L112-118`), resolves every symlink segment asserting `.is_relative_to(root)` (`L120-130`), blocks `SKIP_DIRS` (`.git`, `.orch`, `.agent-orch`, `.venv`, `venv`, `node_modules`, `dist`, `build`, `target`, `__pycache__`, `.pytest_cache`, `*.egg-info`) except `.orch/attachments/` when permitted (`L133-137`), blocks `EXCLUDED_PATTERNS` (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `id_dsa`, `id_ecdsa`, `.npmrc`, `.pypirc`, `.netrc`, `credentials.json`, `secrets.*`, `L36-58,138-139`), and caps reads at `131,072` bytes (`L60`). Intentional exception: `/api/fs/browse` and `/api/fs/validate` expose folder structure anywhere readable on local drives (`L397-470`).
+- Writes triggered by API/UI: `<cwd>/.agent-orch/*`, `<app_root>/.agent-orch/{recent_projects,models_cache}.json`, `<app_root>/config.yaml` (`set_tiers`), `<cwd>/.orch/{work,tmp}/`, `<cwd>/.orch/attachments/<sess>/<safe_name>` (non-binary <=512KB, `L353-381`), `<chosen_dir>/.git/` (`git init`, `L473-486`), and workspace files on confirmed `POST /api/output/apply` (`comp_engine.apply_files`).
+
+27. Can model/file contents trigger shell commands beyond `verify_cmd`? `verify_cmd` trust model:
+- Workspace context files are read strictly as text (`fs_utils.py:316`), redacted, and pasted into prompts (never executed by agent-orch). However, Brain LLM JSON (`brain_adapter.py:243`, `plan_engine.py:55`) supplies `verify_cmd`, AND live workers run with `opencode run ... --auto` (`runner.py:411`) giving OpenCode its own tool autonomy inside the sandbox worktree.
+- `verify_cmd` trust model: untrusted model output (Brain JSON) or caller input (`dispatch_worker`/`cli run`) flows directly into `subprocess.run(verify_cmd, shell=True, timeout=60)` in both `runner.py:476` and `comp_engine.py:174`. `_windows_safe_verify()` (`brain_adapter.py:36-46`) only rewrites Unix `grep`/`test -f`/`/tmp`/`&` patterns, NOT malicious `cmd.exe` commands injected via prompt/files.
+
+28. Secrets exposure & redaction rules:
+- `brain_adapter.redact_secrets()` (`L25-33`) masks `_SECRET_RE` (`AIza...`, `sk-...`, `nvapi-...`, `Bearer ...`) + `$ANTIGRAVITY_CSRF_TOKEN` (`len>6`). `comp_engine._redact()` (`L15-16`) masks `_SECRET_RE` only. Patterns like GitHub `ghp_`/`github_pat_`, AWS `AKIA`, or `.env` key=value pairs are NOT matched.
+- Coverage gaps: worker `<cwd>/.agent-orch/logs/<id>.log` (`runner.py:422`), `agent.log` SSE + `session.json` `agent.logs` (`session_store.py:1049-1054`), `agent.diff`, `comp_result["diff"]`, `verify_error` / `output["verify_log"]`, and live DOM screenshots are **NOT redacted**. Only `brain.messages`, `fs/read`, `read_context_snippets`, `comp_report` text fields (`prompt`/`summary`/`risks`/`diff_excerpt`), `handoff` summary, and error strings pass through redaction.
+
+================================================================================
+G. UI
+================================================================================
+
+29. Frontend files, sizes, and state management:
+- `ui_static/index.html` (339L, 18,917 bytes): 5-pane CSS Grid shell, topbar, 5 modals (`apply`, `confirm`, `dir-modal`, `fs-picker-modal`, `handoff-modal`), single `#toast`.
+- `ui_static/styles.css` (1,684L, 30,192 bytes): Dark/light variables, 5-pane layout + drag splitters, `<1000px` Brain slide-over drawer (`L1106`), `<900px` mobile switcher (`L1146`).
+- `ui_static/app.js` (1,997L, 77,426 bytes) + `ui_static/comp.js` (328L, 13,594 bytes): Zero-framework vanilla JS (`window.OrchComp` DOM/SVG/Verdict helpers + single mutable `app.state` store updated by REST calls & `EventSource`, calling granular renderers `renderTopbar`, `renderBrainPane`, `renderAgents`, `renderOutput`, `renderContextTray`).
+
+30. SSE disconnect & page refresh recovery; `GET /api/state` payload:
+- Disconnect (`app.js:1583-1604`): `es.onerror` closes `EventSource`, shows `#sse-chip`, reconnects with exponential backoff (`1s..10s`), and on `es.onopen` hides `#sse-chip` and re-fetches full state via `loadState(false)` (`GET /api/state`), compensating for missed events or server listener drops (`session_store.py:217`).
+- Page refresh: `boot()` (`L1989`) calls `GET /api/state?refresh=1` -> `SessionStore.get_state()` (`session_store.py:384-398`), returning persisted `.agent-orch/session.json` (`run_id`, `project_name`, `cwd`, `is_git_repo`, `run_state`, `comp_mode`, `auto_approve`, `auto_retry`, `max_retries`, `retry_counts`, `brain` [stage, messages, plan, context, link], `agents` [live elapsed `duration_sec` recomputed], `comp_result`, `comp_report`, `output`, `attention_pane`, `banner_error`) + `projects`, `models`, `undo_available`.
+
+31. UI states never exercised by an automated click test:
+- `tests/ui_layout_check.py` performs ZERO clicks, typing, or `<1000px` widths (only static navigation to `/`, `/?demo=1`, `/?demo=race` at `1920/1440/1280/1024`).
+- Click-untested states: `#dir-modal` browse/validate/init-git/remove-recent, `#fs-picker-modal` tree/search/scope chips, `@` autocomplete keyboard menu, OS drag-and-drop upload (`btoa` spread), inline agent rename / add / remove / confirm-modal / `#toast-undo-btn`, plan row editing / overlap fixes / Approve & run, conflict `Inspect`/`Keep A`/`Keep B`/`Ask Brain` / Race winner pick / `#apply-modal` confirm, Handoff fallback modal / Resend review, theme toggle, splitter drag, and `<1000px` drawer (`Ctrl+B`) + `<900px` mobile tabs.
+
+================================================================================
+H. TESTS AND CONFIG
+================================================================================
+
+32. Test suite coverage, gaps, and measured runtimes:
+- `tests/test_unit_core.py` (198L, 6 tests; standalone measured `5.98s` with 1 FAIL — `L126` calls `unittest.mock.patch` without importing `unittest.mock`, passing only when `test_app_contracts.py` imports `mock` first!): covers `runner` scoped diff/kill, `execute_dag` waves/cycles, `model_config` (`ORCH_FAKE=1`), `sandbox` git+copy, `server.mcp` tool schemas. Misses live `opencode` pump, `discover_models` CLI, `comp_engine` edge cases.
+- `tests/test_app_contracts.py` (208L, 5 tests; measured `32.13s`, 5 passed): `_check_origin`, secret redaction, trivial/ambiguous `submit_task`, missing env link fallback, Split single-agent retry, Race apply (`ORCH_FAKE=1`). Misses UI JS, multi-agent conflicts.
+- `tests/test_e2e_orch.py` (472L, 9 tests; measured `104.32s`, 8 passed / 1 flaky FAIL `test_01`: `'Comparing' != 'Done'` when `_wait_until(timeout=12.0)` timed out under load!): tests all Part A-G ASGI flows under `ORCH_FAKE=1`; combined fresh-venv pytest ran `130.74s` (`docs/audit_logs/01_fresh_venv_pytest.txt`). Misses browser clicks & live models.
+- `tests/ui_layout_check.py` (372L, 12 Chrome CDP layout checks; runtime **UNVERIFIED** — `03_ui_layout_check.txt` logged 12 OK lines without timing; run `python tests/ui_layout_check.py <tmp_dir>` to measure): misses interactive clicks, modals, `<1000px` drawer, `<900px` mobile.
+
+33. `ORCH_FAKE=1` only vs real-model execution:
+- Under current codebase, ALL Brain decomposition, Race/Split E2E flows, conflict resolution (`resolve_conflict`), and Brain review (`ORCH_FAKE=1` tests + `02_cli_mcp_ui_smoke.txt` mock LS server) were verified ONLY in fake/mock mode. Note `.agent-orch/logs/7abaafb7.log` shows historical real `opencode` runs predating the Parts A-G rewrite, and `orch workers` / `orch models` ran against local config/cache without `ORCH_FAKE`.
+- End-to-end `ORCH_FAKE=0` real-model runs (plan JSON reliability, worker execution, live `RETRY_AGENT:` review parsing, and real Antigravity LS host calls) remain **UNVERIFIED**; verify by unsetting `ORCH_FAKE` in a temp git repo and running `orch ui` + one Split and one Race task.
+
+34. Every `config.yaml` key and environment variable read:
+Config (`config.yaml:1-37` + `runner.py`/`model_config.py`; note `load_config()` returns raw YAML without fallback defaults if keys omitted, except per-caller `.get()`):
+  opencode_bin   default 'opencode'               Executable name/path (`runner.py:256,374`, `model_config.py:74`)
+  attach_url     default ''                       Optional `--server <url>` for `opencode run` (`runner.py:260,412`)
+  timeout_sec    default 180                      Worker timeout sec (`runner.py:406`; `server.py:111` waits 2x)
+  max_diff_chars default 5000                     Worker diff capture char cap (`runner.py:472`, `session_store.py:1090`)
+  tiers          brain/fast/reasoning model IDs   Default models + saved by `orch models` / UI (`model_config.py:137-155`)
+  model_presets  brain(6)/fast(11)/reasoning(8)   Fallback model list & `Auto` routing pools (`model_config.py:23-30,123-134`)
+Environment variables read across Python sources:
+  ORCH_FAKE               '1' -> deterministic fake workers, Brain, models, link (`runner.py:234,396`, `brain_adapter.py:175,345,390,463`, `model_config.py:69`)
+  ORCH_FAKE_DELAY         default '0.06's -> fake worker sleep duration (`runner.py:288`)
+  ORCH_FAKE_FAIL          '1' -> force fake worker `'fail'` status (`runner.py:316`)
+  ORCH_FAKE_PROMPT_FAIL   '1' -> force fake `run_prompt()` exception (`runner.py:235`)
+  ORCH_FAKE_BRAIN_FAIL    '1' -> force fake Brain review failure (`brain_adapter.py:346`)
+  ORCH_FAKE_REVIEW_DELAY  default '0.02's -> fake Brain review sleep (`brain_adapter.py:348`)
+  ORCH_FAKE_LINK          'ok'/'fail' -> mock Antigravity handshake result (`brain_adapter.py:464-470,515`)
+  ORCH_FAKE_HANDOFF       'fail' -> simulate Antigravity handoff failure (`brain_adapter.py:513`)
+  ANTIGRAVITY_LS_ADDRESS  host:port for Connect-RPC `ConversationService` (`brain_adapter.py:427`)
+  ANTIGRAVITY_CSRF_TOKEN  `x-antigravity-csrf-token` header + redacted if len>6 (`brain_adapter.py:30,428`)
+  ANTIGRAVITY_PROJECT_ID  optional `projectId` sent in `CreateConversation` (`brain_adapter.py:519,567`)
+  (Also `GIT_INDEX_FILE` set for temp snapshot `git` env in `sandbox.py:116`, and parent `os.environ` passed to `opencode`/`git`.)
+
+35. Reproducing a fresh install on clean Windows step by step (`README.md`, `pyproject.toml`, `docs/audit_logs/01_fresh_venv_*`):
+- 1) Install prerequisites on `PATH`: Python `>=3.10`, `git`, Chrome or Edge, and OpenCode CLI (`opencode` configured with provider API auth for live runs).
+- 2) Clone & create venv: `python -m venv .venv`, `.\.venv\Scripts\python.exe -m pip install -e .[dev]` (pulls `mcp`, `typer`, `pyyaml`, `starlette`, `uvicorn`, `sse-starlette`, `pytest`).
+- 3) Smoke verify deterministically (`$env:ORCH_FAKE="1"`): `.\.venv\Scripts\orch.exe workers`, `.\.venv\Scripts\pytest.exe` (note: run whole suite, not `test_unit_core.py` alone!), `.\.venv\Scripts\python.exe tests\ui_layout_check.py`.
+- 4) Live launch: unset `ORCH_FAKE`, verify `orch workers` shows `opencode_path`, then run `.\.venv\Scripts\orch.exe ui --cwd <project>`.
+
+================================================================================
+I. KNOWN WEAK SPOTS
+================================================================================
+
+36. 10 places trusted LEAST (verified in code/runs):
+1. `AntigravityBrainAdapter.review` (`brain_adapter.py:560-580`): Posts `comp_report` to `CreateConversation`, ignores Antigravity's reply, and always returns `_standalone._deterministic_review()`.
+2. `ui_static/app.js:1745` OS drop uploader: `btoa(String.fromCharCode(...new Uint8Array(buf)))` explodes JS call stack (`RangeError`) well below the server's `512KB` cap and mishandles multi-byte UTF-8.
+3. `apply_output()` missing verification gate & clobber guard (`session_store.py:1452-1479`, `comp_engine.py:118-137`): Allows applying `FAIL`/`int_verify_ok=False` code (only blocks unresolved conflicts), silently overwrites concurrent user edits, and writes Windows CRLF (`newline=None`).
+4. Unredacted worker logging & diff surfaces (`runner.py:422`, `session_store.py:1049-1054,1113`): Raw stdout/stderr goes unredacted to `.agent-orch/logs/`, `agent.log` SSE, `session.json`, and `comp_result["diff"]`; `_SECRET_RE` misses GitHub/AWS/`.env` secrets.
+5. Untrusted `verify_cmd` -> `shell=True` (`brain_adapter.py:243`, `runner.py:476`, `comp_engine.py:174`): LLM-supplied `verify_cmd` runs under `cmd.exe`; `_windows_safe_verify` only catches simple POSIX words (`grep`/`/tmp`), not shell injection.
+6. Test suite isolation & flakiness (`tests/test_unit_core.py:126`, `tests/test_e2e_orch.py:72-79`, `tearDown`): Standalone `test_unit_core.py` fails on missing `import unittest.mock`; E2E `_wait_until(12s)` flaked `test_01` (`'Comparing' != 'Done'`); `tearDown` leaves 60+ `orch_*` temp folders in `%TEMP%`.
+7. Singleton `SessionStore` & multi-tab/process hazards (`ui_server.py:66`, `session_store.py:424-432`, `sandbox.py:412-431`): Tab 2 switching projects breaks Tab 1; two servers on one repo wipe each other's `orch/*` branches and overwrite `session.json`; killed worker PIDs aren't tracked across crashes.
+8. Kill-vs-cleanup race & conflict continuation (`session_store.py:724-729,1443-1448`, `comp_engine.py:265-271`): Cleanup sleeps only `0.15-0.2s` while `run_worker` polls cancel every `0.2s` (risking locked `.git` files on Windows); Split `--ours` silently picks branch A when committing conflicts before merging branch C.
+9. Silent SSE queue drop (`session_store.py:208-218,234`): `asyncio.Queue(maxsize=256)` overflow under rapid logs silently discards the event and evicts the client listener until reconnect.
+10. Frontend untested interactive flows & layout mismatches (`ui_static/styles.css:955,1106`, `app.js:1274,1364`): Zero click tests exist; `#toast` sits inside pane a3 (`left:18px;bottom:84px`); drawer hides at `<1000px` rather than `<1100px`; `NEEDS ATTENTION` shrinks to `ATTN`; `.orch/tmp/` empty dir stays behind on disk.
+
+37. Previous `REPORT.txt` claims that are only PARTLY done in reality:
+- "0 secrets leak / Part B FS Security Done" (`REPORT.txt:355,370`): Worker `.agent-orch/logs/*.log`, `agent.log` SSE, `session.json` logs, `agent.diff`, and `comp_result["diff"]` are completely unredacted (`runner.py:422`, `session_store.py:1054`), and `_SECRET_RE` misses `ghp_`/`AKIA`/`.env` key-values.
+- "Part D: Link TTL + Handoff + Resend Done" (`REPORT.txt:376`): Linked `AntigravityBrainAdapter.review()` does NOT use any Antigravity response (`brain_adapter.py:576`), merely firing `CreateConversation` and returning local `_deterministic_review`.
+- "Part A/F UX Polish & Part C Sandbox Done" (`REPORT.txt:367,371,378`): Single `#toast` overlaps Agent 3's pane (`styles.css:956-958`) without hover-pause or stacking; `_undo_stack` is volatile RAM-only with no backend 8s TTL; drawer breaks `<1000px` (`L1106`) instead of `<1100px`; `snapshot_dirty_tree` leaks empty `.orch/tmp/`; Race `apply_output` relies on `<=256KB` RAM `_agent_snapshots` once `cleanup_run` deletes `race_workdir` (`session_store.py:1204,1461`).
+- "Part G: E2E/Unit 20/20 passed Done" (`REPORT.txt:379,389`): `test_unit_core.py` fails standalone (`AttributeError: unittest.mock` at `L126`), `test_e2e_orch.py` `test_01` has a 12s `_wait_until` race (`task-630` failed `'Comparing' != 'Done'`), `tearDown` leaks `orch_*` in `%TEMP%`, and browser drag-drop overflows stack via `...new Uint8Array(buf)` (`app.js:1745`).
