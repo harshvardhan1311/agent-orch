@@ -144,7 +144,7 @@ class AgentOrchContractTests(unittest.TestCase):
                 self.assertEqual(resolved["comp_result"]["overall"], "PASS")
                 self.assertEqual(resolved["run_state"], "Done")
 
-            # Store 2: FAIL -> Error
+            # Store 2: FAIL -> Needs attention (not Error; Error is reserved for system failures)
             store2 = self._new_store()
             store2.set_brain_config(mode="standalone")
 
@@ -179,7 +179,14 @@ class AgentOrchContractTests(unittest.TestCase):
                 store2.approve_plan()
                 cur_fail = store2.wait_for(lambda s: s["comp_result"] is not None and s["brain"]["stage"] == "Final", timeout=15.0)
                 self.assertEqual(cur_fail["comp_result"]["overall"], "FAIL")
-                self.assertEqual(cur_fail["run_state"], "Error")
+                self.assertEqual(cur_fail["run_state"], "Needs attention")
+
+            # System failure (e.g. Brain review failure) still sets Error
+            with store2._lock:
+                store2._state["brain"]["active_prompt"] = "[FAKE_BRAIN_FAIL] Fail review"
+            cur_sys = store2.resend_brain_review()
+            cur_sys = store2.wait_for(lambda s: s["run_state"] == "Error" and bool(s["brain"].get("review_error")), timeout=15.0)
+            self.assertEqual(cur_sys["run_state"], "Error")
 
     def test_origin_and_secret_safety(self) -> None:
         import redact
@@ -329,8 +336,8 @@ class AgentOrchContractTests(unittest.TestCase):
                         ],
                     }
                 store.approve_plan()
-                cur = store.wait_for(lambda s: s["run_state"] in ("Done", "Error") and s["brain"]["stage"] == "Final", timeout=15.0)
-                self.assertEqual(cur["run_state"], "Error")
+                cur = store.wait_for(lambda s: s["run_state"] in ("Done", "Needs attention", "Error") and s["brain"]["stage"] == "Final", timeout=15.0)
+                self.assertEqual(cur["run_state"], "Needs attention")
                 self.assertEqual(cur["comp_result"]["overall"], "FAIL")
                 a1_task_before = cur["agents"][0]["task_id"]
 

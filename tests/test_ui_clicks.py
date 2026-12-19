@@ -840,6 +840,54 @@ class UIClickTests(unittest.TestCase):
                 ov_file.unlink()
             sandbox._rmtree_win(ws2)
 
+    def test_e_run_state_chip_needs_attention_vs_system_error_click(self) -> None:
+        """Top-bar chip shows 'Needs attention' for agent/comp failures and 'Error' (clickable reason) only for system failures."""
+        self.cdp.send("Emulation.setDeviceMetricsOverride", {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+        self.cdp.send("Page.navigate", {"url": f"http://127.0.0.1:{self.port}/#token={self.auth_token}"})
+        self.cdp.wait_js("document.body && document.body.dataset.hydrated === 'live'")
+
+        # 1. Agent/comp FAIL -> 'Needs attention'
+        with self.store._lock:
+            self.store._state["agents"][0]["status"] = "fail"
+            self.store._state["comp_result"] = {"mode": "split", "overall": "FAIL", "summary": "1 failing agent(s); inspect verdict or retry."}
+            self.store._state["brain"]["review_error"] = ""
+            self.store._state["banner_error"] = {"agent_id": "agent-1", "agent_name": "Agent 1", "reason": "Verify failed"}
+            self.store._state["run_state"] = "Needs attention"
+            self.store._persist()
+            ag0_snap = dict(self.store._state["agents"][0])
+            comp_snap = dict(self.store._state["comp_result"])
+        self.store._emit("agent.update", {"agent": ag0_snap})
+        self.store._emit("comp.result", {"comp_result": comp_snap, "comp_report": None, "output_tab": "verdict"})
+        self.store._emit_run_state()
+        self.cdp.wait_js("document.getElementById('run-state-text')?.textContent === 'Needs attention'")
+        self.assertEqual(self.cdp.eval_js("document.getElementById('run-state-chip')?.getAttribute('data-kind')"), "warn")
+
+        # Legacy persisted 'Error' state on comp FAIL without system review_error also renders as 'Needs attention'
+        with self.store._lock:
+            self.store._state["run_state"] = "Error"
+            self.store._persist()
+        self.store._emit_run_state()
+        self.cdp.wait_js("document.getElementById('run-state-text')?.textContent === 'Needs attention'")
+
+        # 2. System failure -> 'Error' and clicking the chip reveals the reason toast
+        with self.store._lock:
+            self.store._state["agents"][0]["status"] = "idle"
+            self.store._state["comp_result"] = None
+            self.store._state["banner_error"] = {"agent_id": "", "agent_name": "System error", "reason": "Simulated Brain subprocess crash"}
+            self.store._state["brain"]["review_error"] = "Simulated Brain subprocess crash"
+            self.store._state["run_state"] = "Error"
+            self.store._persist()
+            ag0_idle = dict(self.store._state["agents"][0])
+        self.store._emit("agent.update", {"agent": ag0_idle})
+        self.store._emit("comp.result", {"comp_result": None, "comp_report": None, "output_tab": "final"})
+        self.store._emit_run_state()
+        self.cdp.wait_js("document.getElementById('run-state-text')?.textContent === 'Error'")
+        self.assertEqual(self.cdp.eval_js("document.getElementById('run-state-chip')?.getAttribute('data-kind')"), "fail")
+
+        self.cdp.eval_js("document.getElementById('run-state-chip').click()")
+        self.cdp.wait_js("(document.getElementById('toast-container')?.textContent || '').includes('Simulated Brain subprocess crash')")
+        self._assert_no_console_errors()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -480,6 +480,7 @@ class SessionStore:
                 "brain_link": dict(self._state["brain"]["link"]),
                 "is_git_repo": self._state.get("is_git_repo", False),
                 "callback_errors": int(self._state.get("callback_errors") or 0),
+                "banner_error": dict(self._state["banner_error"]) if self._state.get("banner_error") else None,
                 "degraded": list(self._state.get("degraded") or []), "degraded_count": int(self._state.get("degraded_count") or 0),
             }
         self._emit("run.state", payload)
@@ -2810,6 +2811,8 @@ class SessionStore:
                     self._state["controller_tab_id"] = ""
                     self._state["run_state"] = "Idle" if self._closed else "Error"
                     self._state["brain"]["review_status"] = "Workspace directory unavailable during finish."
+                    if not self._closed:
+                        self._state["banner_error"] = {"agent_id": "", "agent_name": "System error", "reason": redact.redact_secrets(str(exc)) or "Workspace directory unavailable during finish."}
                 self._emit_run_state()
                 return
             raise
@@ -2958,7 +2961,7 @@ class SessionStore:
                 target_ag = next((a for a in self._state["agents"] if a["id"] == target_id), None)
                 target_name = (target_ag or {}).get("name") or first.get("name") or "Agent"
                 reason_txt = retry_reason or first.get("reason") or comp.get("summary") or "Needs attention"
-                self._state["run_state"] = safety.RunState.NEEDS_ATTENTION if overall == safety.CompOverall.NEEDS_ATTENTION else safety.RunState.ERROR
+                self._state["run_state"] = safety.RunState.NEEDS_ATTENTION
                 self._state["controller_tab_id"] = ""
                 self._state["banner_error"] = {
                     "agent_id": target_id,

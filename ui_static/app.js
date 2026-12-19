@@ -796,9 +796,10 @@
     if (runChip && runTxt) {
       const hasAgentFail = (st.agents || []).some((a) => ['fail', 'error', 'timeout', 'blocked'].includes(a.status));
       const hasConflict = Boolean((st.comp_result?.conflicts || []).some((c) => !c.resolution)) || st.comp_result?.overall === 'NEEDS ATTENTION';
+      const hasCompFail = Boolean(hasConflict || st.comp_result?.overall === 'FAIL' || st.comp_result?.tamper_detected || st.comp_result?.tripwire_detected);
       const revErr = String(st.brain?.review_error || '').trim();
-      const sysBannerErr = Boolean(st.banner_error && !st.banner_error.agent_id && !hasConflict && !hasAgentFail);
-      const sysError = Boolean(revErr || sysBannerErr || (st.run_state === 'Error' && !hasAgentFail && !hasConflict && !st.banner_error?.agent_id));
+      const sysBannerErr = Boolean(st.banner_error && !st.banner_error.agent_id && !hasCompFail && !hasAgentFail);
+      const sysError = Boolean(revErr || sysBannerErr || (st.run_state === 'Error' && !hasAgentFail && !hasCompFail && !st.banner_error?.agent_id));
       let label = st.run_state || 'Idle';
       let kind = C.statusKind(label);
       let reason = '';
@@ -806,13 +807,14 @@
         label = 'Error';
         kind = 'fail';
         reason = revErr || st.banner_error?.reason || 'System failure occurred.';
-      } else if (st.run_state === 'Needs attention' || (st.run_state === 'Error' && (hasAgentFail || hasConflict))) {
+      } else if (st.run_state === 'Needs attention' || (st.run_state === 'Error' && (hasAgentFail || hasCompFail))) {
         label = 'Needs attention';
         kind = 'warn';
         reason = st.banner_error?.reason || st.comp_result?.summary || 'One or more workers or conflicts need attention.';
       }
       app.runStatusReason = reason;
       runChip.setAttribute('data-kind', kind);
+      runChip.setAttribute('aria-label', reason ? `${label}: ${reason}` : `Run status: ${label}`);
       const oldIcon = runChip.querySelector('svg');
       if (oldIcon) oldIcon.replaceWith(C.statusIcon(kind));
       runTxt.textContent = label;
@@ -2844,6 +2846,7 @@
       if (d.brain_stage) app.state.brain.stage = d.brain_stage;
       if (d.review_status !== undefined) app.state.brain.review_status = d.review_status;
       if (d.review_error !== undefined) app.state.brain.review_error = d.review_error;
+      if (d.banner_error !== undefined) app.state.banner_error = d.banner_error;
       if (d.brain_link) app.state.brain.link = d.brain_link;
       if (d.is_git_repo !== undefined) app.state.is_git_repo = d.is_git_repo;
       if (d.callback_errors !== undefined) app.state.callback_errors = d.callback_errors;
