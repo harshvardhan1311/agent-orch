@@ -1,10 +1,37 @@
 """Centralized secret redaction across logs, diffs, SSE payloads, Brain messages, and API errors."""
 
+import logging
 import os
 from pathlib import Path
 import re
+import threading
 from typing import Any
 import yaml
+
+_LOG = logging.getLogger("agent_orch.redact")
+_CFG_LOCK = threading.Lock()
+_SEEN_CFG_ERRS: set[str] = set()
+_REDACT_DEGRADED: str = ""
+
+DEFAULT_SECRET_ENV_NAMES: tuple[str, ...] = (
+    "ANTIGRAVITY_CSRF_TOKEN",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_GENERATIVE_AI_API_KEY",
+    "NVIDIA_API_KEY",
+    "MINIMAX_API_KEY",
+    "OPENROUTER_API_KEY",
+    "OPENCODE_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "HF_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+)
 
 _TOKEN_RE = re.compile(
     r"("
@@ -31,27 +58,99 @@ _ASSIGN_RE = re.compile(
 )
 
 
-_CFG_CACHE: tuple[int, int, tuple[str, ...]] = (-1, -1, ())
+_CFG_CACHE: tuple[int, int, tuple[str, ...]] = (-1, -1, DEFAULT_SECRET_ENV_NAMES)
+
+
+def _conservative_mask(raw: str) -> str:
+    secrets = []
+    for k in DEFAULT_SECRET_ENV_NAMES:
+        v = os.environ.get(k, "").strip()
+        if len(v) > 4:
+            secrets.append(v)
+    return _mask_with_secrets(raw, secrets)
+
+
+def _config_file_path() -> Path:
+    return Path(__file__).resolve().parent / "config.yaml"
+
+
+def _record_cfg_degraded(reason: str) -> None:
+    global _REDACT_DEGRADED
+    safe = _conservative_mask(reason)[:240]
+    _REDACT_DEGRADED = safe
+    if safe not in _SEEN_CFG_ERRS:
+        _SEEN_CFG_ERRS.add(safe)
+        _LOG.warning("Secret redaction config failed; using conservative defaults (fail-closed): %s", safe)
+
+
+def redaction_degraded_warning() -> str:
+    """Return active redacted warning if redaction config failed to load, else empty string."""
+    _passthrough_env_names()
+    with _CFG_LOCK:
+        return _REDACT_DEGRADED
+
+
+def merge_degraded_items(existing: list | None, additions: list | None) -> tuple[list[dict], int]:
+    """Normalize, redact, and deduplicate {source, message} degraded entries."""
+    out: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for raw in list(existing or []) + list(additions or []):
+        if isinstance(raw, dict):
+            src = str(raw.get("source") or "system").strip() or "system"
+            msg = redact_secrets(str(raw.get("message") or raw.get("reason") or "")).strip()
+        else:
+            src = "system"
+            msg = redact_secrets(str(raw or "")).strip()
+        if not msg:
+            continue
+        key = (src, msg)
+        if key not in seen:
+            seen.add(key)
+            out.append({"source": src, "message": msg[:240]})
+    return out[-30:], len(out[-30:])
+
+
+def sync_state_degraded(state: dict, extra: list | None = None) -> tuple[list[dict], int]:
+    """Update state['degraded'] and state['degraded_count'] including any active redaction degradation."""
+    add = list(extra or [])
+    if rw := redaction_degraded_warning():
+        add.append({"source": "redact", "message": rw})
+    items, count = merge_degraded_items(state.get("degraded"), add)
+    state["degraded"] = items
+    state["degraded_count"] = count
+    return items, count
 
 
 def _passthrough_env_names() -> tuple[str, ...]:
-    global _CFG_CACHE
-    cfg_path = Path(__file__).resolve().parent / "config.yaml"
-    try:
-        st = cfg_path.stat()
-        mtime, size = st.st_mtime_ns, st.st_size
-    except OSError:
-        return ()
-    if _CFG_CACHE[0] == mtime and _CFG_CACHE[1] == size:
-        return _CFG_CACHE[2]
-    names: list[str] = []
-    try:
-        cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
-        names = [str(name) for name in (cfg.get("env_passthrough") or []) if name]
-    except Exception:
-        names = []
-    _CFG_CACHE = (mtime, size, tuple(names))
-    return _CFG_CACHE[2]
+    global _CFG_CACHE, _REDACT_DEGRADED
+    cfg_path = _config_file_path()
+    with _CFG_LOCK:
+        try:
+            st = cfg_path.stat()
+            mtime, size = st.st_mtime_ns, st.st_size
+        except OSError as exc:
+            _record_cfg_degraded(f"Cannot stat config.yaml ({type(exc).__name__}: {exc})")
+            return DEFAULT_SECRET_ENV_NAMES
+        if _CFG_CACHE[0] == mtime and _CFG_CACHE[1] == size and not _REDACT_DEGRADED:
+            return _CFG_CACHE[2]
+        try:
+            cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+            if cfg is None:
+                cfg = {}
+            if not isinstance(cfg, dict):
+                raise ValueError(f"config.yaml root must be a mapping, got {type(cfg).__name__}")
+            merged = list(DEFAULT_SECRET_ENV_NAMES)
+            for name in cfg.get("env_passthrough") or []:
+                s = str(name or "").strip()
+                if s and s not in merged:
+                    merged.append(s)
+            _REDACT_DEGRADED = ""
+            _CFG_CACHE = (mtime, size, tuple(merged))
+            return _CFG_CACHE[2]
+        except Exception as exc:
+            _record_cfg_degraded(f"Unreadable or corrupt config.yaml ({type(exc).__name__}: {exc})")
+            _CFG_CACHE = (mtime, size, DEFAULT_SECRET_ENV_NAMES)
+            return DEFAULT_SECRET_ENV_NAMES
 
 
 def _passthrough_env_values() -> list[str]:

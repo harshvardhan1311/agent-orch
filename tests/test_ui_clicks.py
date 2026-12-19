@@ -807,6 +807,20 @@ class UIClickTests(unittest.TestCase):
             self.assertEqual(self.cdp.eval_js("document.getElementById('project-select').value"), str(self.ws))
             self.assertEqual(self.cdp.eval_js("document.querySelectorAll('[data-agent-id]').length"), 3)
             self.cdp.screenshot(shot_dir / "03_malformed_response_toast.png")
+
+            # Verify #degraded-chip becomes visible when state has degraded_count > 0
+            with self.store._lock:
+                self.store._state["degraded"] = [{"source": "redact", "message": "Test degraded chip"}]
+                self.store._state["degraded_count"] = 1
+                self.store._persist()
+            self.store._emit_run_state()
+            self.cdp.wait_js("!document.getElementById('degraded-chip').hidden && document.getElementById('degraded-chip').textContent.includes('Degraded (1)')")
+            with self.store._lock:
+                self.store._state["degraded"] = []
+                self.store._state["degraded_count"] = 0
+                self.store._persist()
+            self.store._emit_run_state()
+            self.cdp.wait_js("document.getElementById('degraded-chip').hidden")
             self._assert_no_console_errors()
         finally:
             try:

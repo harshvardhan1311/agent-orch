@@ -757,6 +757,12 @@ def run_worker(
         skipped_files=None,
         notes=None,
     ) -> dict:
+        deg_list: list[dict] = []
+        if rw := redact.redaction_degraded_warning():
+            deg_list.append({"source": "redact", "message": rw})
+        if int(cb_errors[0]) > 0:
+            deg_list.append({"source": "worker_callback", "message": f"{int(cb_errors[0])} worker callback error(s)"})
+        deg_items, deg_count = redact.merge_degraded_items([], deg_list)
         return {
             "task_id": task_id,
             "tier": tier,
@@ -780,6 +786,8 @@ def run_worker(
             "timeout_limit": t_limit,
             "idle_limit": idle_limit,
             "callback_errors": int(cb_errors[0]),
+            "degraded": deg_items,
+            "degraded_count": deg_count,
         }
 
     if not cwd_path.is_dir():

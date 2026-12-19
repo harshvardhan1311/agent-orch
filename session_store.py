@@ -313,7 +313,7 @@ class SessionStore:
             "retry_counts": {},
             "run_retry_count": 0,
             "attempt_group": 1,
-            "callback_errors": 0,
+            "callback_errors": 0, "degraded": [], "degraded_count": 0,
             "applied_runs": [],
             "approved_verify_cmds": [],
             "run_base_commit": "",
@@ -421,6 +421,7 @@ class SessionStore:
         next_seq = max(int(self._state.get("state_seq") or 0), int(getattr(self, "_seq_floor", 0) or 0)) + 1
         self._state["state_seq"] = next_seq
         self._seq_floor = next_seq
+        redact.sync_state_degraded(self._state)
         fp = self._state_file()
         fp.parent.mkdir(parents=True, exist_ok=True)
         tmp = fp.with_suffix(f".{uuid.uuid4().hex[:6]}.tmp")
@@ -479,6 +480,7 @@ class SessionStore:
                 "brain_link": dict(self._state["brain"]["link"]),
                 "is_git_repo": self._state.get("is_git_repo", False),
                 "callback_errors": int(self._state.get("callback_errors") or 0),
+                "degraded": list(self._state.get("degraded") or []), "degraded_count": int(self._state.get("degraded_count") or 0),
             }
         self._emit("run.state", payload)
 
@@ -877,7 +879,7 @@ class SessionStore:
             "auto_approve": False,
             "auto_retry": False,
             "max_retries": safety.runtime_limits(runner.load_config())["max_retries"],
-            "callback_errors": 0,
+            "callback_errors": 0, "degraded": [], "degraded_count": 0,
             "optimizer_mode": "auto",
             "optimizer_model": "auto",
             "timeout_defaults": failover.resolve_timeouts(),
@@ -1664,6 +1666,8 @@ class SessionStore:
                     "omitted_tests_reason": str(res.get("omitted_tests_reason") or ""),
                 }
                 self._state["brain"]["stage"] = "Plan"
+                if is_fb:
+                    redact.sync_state_degraded(self._state, [{"source": "planner", "message": str(res.get("fallback_reason") or "Local fallback plan used")}])
                 self._state["brain"]["review_status"] = "Fallback plan ready (review before running)" if is_fb else "Plan ready"
                 self._state["run_state"] = "Planning"
                 self._state["attention_pane"] = "brain"
@@ -1707,11 +1711,7 @@ class SessionStore:
             self._persist()
         self._emit_run_state()
         resp = self.get_state()
-        self._start_thread(
-            target=self._run_planner_worker,
-            args=(prompt, run_id_guard, adapter, comp_mode, agents_snap, brain_model, ctx_snap, opt_hints),
-            name="planner-retry",
-        )
+        self._start_thread(target=self._run_planner_worker, args=(prompt, run_id_guard, adapter, comp_mode, agents_snap, brain_model, ctx_snap, opt_hints), name="planner-retry")
         return resp
 
     def submit_task(
@@ -1744,6 +1744,7 @@ class SessionStore:
             self._state["run_started_at"] = time.time()
             self._total_timeout_reason = ""
             self._state["retry_counts"] = {}
+            self._state["degraded"] = []; self._state["degraded_count"] = 0; redact.sync_state_degraded(self._state)
             self._state["run_state"] = "Clarifying"
             self._state["banner_error"] = None
             self._state["attention_pane"] = "brain"
@@ -1833,6 +1834,7 @@ class SessionStore:
                         if opt_res.get("questions"):
                             opt_res["question_round_used"] = True
                             self._state["brain"]["optimizer"] = opt_res
+                            redact.sync_state_degraded(self._state, opt_res.get("degraded"))
                             self._state["brain"]["active_prompt"] = opt_res.get("effective_prompt") or safe_orig
                             self._state["brain"]["stage"] = "Clarify"
                             self._state["brain"]["review_status"] = "Clarifying questions ready"
@@ -1842,6 +1844,7 @@ class SessionStore:
                         else:
                             paused = False
                             self._state["brain"]["optimizer"] = opt_res
+                            redact.sync_state_degraded(self._state, opt_res.get("degraded"))
                             self._state["brain"]["active_prompt"] = opt_res.get("effective_prompt") or safe_orig
                             self._state["brain"]["review_status"] = "Planning..."
                             self._persist()
@@ -2069,6 +2072,7 @@ class SessionStore:
             self._state["run_started_at"] = time.time()
             self._state["run_retry_count"] = 0
             self._state["retry_counts"] = {}
+            self._state["degraded"] = []; self._state["degraded_count"] = 0; redact.sync_state_degraded(self._state)
             self._state["attempt_group"] = 1
             run_id = self._state["run_id"]
 
@@ -2567,6 +2571,7 @@ class SessionStore:
                         cb_err_delta = int(receipt.get("callback_errors") or 0)
                         if cb_err_delta:
                             self._state["callback_errors"] = int(self._state.get("callback_errors") or 0) + cb_err_delta
+                        redact.sync_state_degraded(self._state, receipt.get("degraded"))
                         hist = list(a.get("attempt_history") or [])
                         hist.append(attempt_entry)
                         a.update({
@@ -2859,6 +2864,9 @@ class SessionStore:
             comp_report["risks"] = risks[:12]
 
         with self._lock:
+            deg_items, deg_cnt = redact.sync_state_degraded(self._state)
+            comp_report["degraded"] = deg_items
+            comp_report["degraded_count"] = deg_cnt
             row_map = {r["agent_id"]: r for r in (comp.get("rows") or comp.get("candidates") or [])}
             updated_agents: list[dict] = []
             for a in self._state["agents"]:
@@ -3214,11 +3222,7 @@ class SessionStore:
         self._emit("agent.update", {"agent": ag_snap})
         self._emit_run_state()
         resp = self.get_state()
-        self._start_thread(
-            target=self._execute_agents,
-            args=([agent_id], True, t_ovr, model_override, use_partial),
-            name="retry-agent",
-        )
+        self._start_thread(target=self._execute_agents, args=([agent_id], True, t_ovr, model_override, use_partial), name="retry-agent")
         return resp
 
     def stop(self, agent_id: str | None = None) -> dict:

@@ -22,7 +22,9 @@ if str(ROOT) not in sys.path:
 import cli
 import failover
 import model_config
+import optimizer
 import plan_engine
+import redact
 import runner
 import safety
 import sandbox
@@ -704,6 +706,74 @@ class CoreUnitTests(unittest.TestCase):
             self.assertIn("Python 3.11 or newer", proc.stderr)
             self.assertIn("3.10.12", proc.stderr)
             self.assertNotIn("StrEnum", proc.stderr)
+
+    def test_e_fail_visible_degraded_redaction_optimizer_and_plan_engine(self) -> None:
+        # 1. redact.py fails CLOSED on corrupt config.yaml, logs once per error, flags degraded + runner receipt
+        corrupt_cfg = self.tmp / "corrupt_config.yaml"
+        corrupt_cfg.write_text("tiers:\n  fast: [unclosed\n", encoding="utf-8")
+        old_cache = redact._CFG_CACHE
+        old_deg = redact._REDACT_DEGRADED
+        old_seen = set(redact._SEEN_CFG_ERRS)
+        try:
+            redact._CFG_CACHE = (-1, -1, redact.DEFAULT_SECRET_ENV_NAMES)
+            redact._REDACT_DEGRADED = ""
+            redact._SEEN_CFG_ERRS.clear()
+            with unittest.mock.patch.object(redact, "_config_file_path", return_value=corrupt_cfg), unittest.mock.patch.dict(
+                os.environ, {"OPENAI_API_KEY": "openai-live-failclosed-987654", "ORCH_FAKE": "1"}
+            ):
+                with self.assertLogs("agent_orch.redact", level="WARNING") as cm_red:
+                    masked1 = redact.redact_secrets("Secret openai-live-failclosed-987654 and sk-proj-FailClosedKey123456")
+                    masked2 = redact.redact_secrets("Again openai-live-failclosed-987654")
+                self.assertEqual(len(cm_red.output), 1)
+                self.assertNotIn("openai-live-failclosed-987654", masked1)
+                self.assertNotIn("sk-proj-FailClosedKey123456", masked1)
+                self.assertIn("[REDACTED]", masked2)
+                self.assertTrue(redact.redaction_degraded_warning())
+
+                rec = runner.run_worker("Write [FAKE_WRITE=ok.py:VAL=1\n]", str(self.tmp), target_files=["ok.py"], context=safety.WorkerContext())
+                self.assertGreaterEqual(rec["degraded_count"], 1)
+                self.assertTrue(any(d["source"] == "redact" for d in rec["degraded"]))
+        finally:
+            redact._CFG_CACHE = old_cache
+            redact._REDACT_DEGRADED = old_deg
+            redact._SEEN_CFG_ERRS.clear()
+            redact._SEEN_CFG_ERRS.update(old_seen)
+
+        # 2. optimizer.py:477 logs redacted warning once & returns degraded entry
+        parsed_opt = {"optimized_prompt": "Edit app.py safely", "target_files": ["bad/path.py"], "unresolved": [], "dropped": [], "verbatim": []}
+        optimizer._SEEN_FIDELITY_ERRS.clear()
+        with unittest.mock.patch("fs_utils.resolve_safe_path", side_effect=PermissionError("symlink escape sk-SecretOpt1234567890")):
+            with self.assertLogs("agent_orch.optimizer", level="WARNING") as cm_opt:
+                _, _, p1 = optimizer.verify_fidelity("Edit bad/path.py safely", dict(parsed_opt), self.tmp)
+                _, _, p2 = optimizer.verify_fidelity("Edit bad/path.py safely", dict(parsed_opt), self.tmp)
+        self.assertEqual(len(cm_opt.output), 1)
+        self.assertNotIn("sk-SecretOpt1234567890", cm_opt.output[0])
+        self.assertTrue(p1["degraded"] and p1["degraded"][0]["source"] == "optimizer")
+        self.assertTrue(p2["degraded"])
+
+        # 3. plan_engine.py:98 logs redacted warning once & records degraded[] on plan
+        plan_engine._SEEN_PLAN_ERRS.clear()
+        with unittest.mock.patch("runner.run_prompt", side_effect=RuntimeError("outage Bearer plan_secret_token_999")):
+            with self.assertLogs("agent_orch.plan_engine", level="WARNING") as cm_pl:
+                nodes1 = plan_engine.decompose_prompt("Fix app cleanly", str(self.tmp))
+                nodes2 = plan_engine.decompose_prompt("Fix app cleanly", str(self.tmp))
+        self.assertEqual(len(cm_pl.output), 1)
+        self.assertNotIn("plan_secret_token_999", cm_pl.output[0])
+        self.assertIn("degraded_reason", nodes1[0])
+        self.assertNotIn("plan_secret_token_999", nodes2[0]["degraded_reason"])
+
+        ws_plan = self.tmp / "plan_deg"
+        ws_plan.mkdir()
+        (ws_plan / "a.py").write_text("X=1\n", encoding="utf-8")
+        with unittest.mock.patch("plan_engine.decompose_prompt", return_value=nodes1), unittest.mock.patch.dict(os.environ, {"ORCH_FAKE": "1"}):
+            p = plan_engine.submit_plan(str(ws_plan), vague_prompt="Split this task")
+            for _ in range(100):
+                cur_p = plan_engine.get_plan(str(ws_plan), p["plan_id"])
+                if cur_p and cur_p.get("status") in ("pass", "fail"):
+                    break
+                time.sleep(0.05)
+        self.assertGreaterEqual(cur_p["degraded_count"], 1)
+        self.assertTrue(any(d["source"] == "plan_engine" for d in cur_p["degraded"]))
 
 
 if __name__ == "__main__":

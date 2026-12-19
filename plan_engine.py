@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
+import logging
 from pathlib import Path
 import re
 import threading
@@ -10,8 +11,12 @@ import uuid
 from typing import Callable
 
 import failover
+import redact
 import runner
 import safety
+
+_LOG = logging.getLogger("agent_orch.plan_engine")
+_SEEN_PLAN_ERRS: set[str] = set()
 
 SLOTS = ("c", "b", "d")
 FAILED = {
@@ -94,8 +99,21 @@ def decompose_prompt(vague_prompt: str, cwd: str) -> list[dict]:
         model = cfg.get("tiers", {}).get("reasoning", "")
         files = "\n".join(runner.repo_files(cwd)) or "(empty workspace)"
         out = runner.run_prompt(PROMPT_TMPL.format(files=files, prompt=vague_prompt), cwd=cwd, model=model, timeout=90)
-        return _parse_nodes(out) or fb
-    except Exception:
+        parsed = _parse_nodes(out)
+        if not parsed:
+            safe_msg = redact.redact_secrets("Planner returned fewer than 2 valid sections; using single-task fallback.")
+            if safe_msg not in _SEEN_PLAN_ERRS:
+                _SEEN_PLAN_ERRS.add(safe_msg)
+                _LOG.warning("plan_engine.decompose_prompt: %s", safe_msg)
+            fb[0]["degraded_reason"] = safe_msg
+            return fb
+        return parsed
+    except Exception as exc:
+        safe_msg = redact.redact_secrets(f"Planner decompose fallback ({type(exc).__name__}: {exc})")
+        if safe_msg not in _SEEN_PLAN_ERRS:
+            _SEEN_PLAN_ERRS.add(safe_msg)
+            _LOG.warning("plan_engine.decompose_prompt failed: %s", safe_msg)
+        fb[0]["degraded_reason"] = safe_msg
         return fb
 
 
@@ -202,8 +220,16 @@ def _run_waves(cwd: str, plan_id: str, vague_prompt: str = "") -> None:
     plan = _load(cwd, plan_id)
     if not plan:
         return
+    deg_notes: list[dict] = list(plan.get("degraded") or [])
     if vague_prompt and plan.get("status") == "planning":
-        plan["nodes"] = [_node(n, i, runtime=True) for i, n in enumerate(decompose_prompt(vague_prompt, cwd))]
+        raw_nodes = decompose_prompt(vague_prompt, cwd)
+        for rn in raw_nodes:
+            if rn.get("degraded_reason"):
+                deg_notes.append({"source": "plan_engine", "message": rn["degraded_reason"]})
+        plan["nodes"] = [_node(n, i, runtime=True) for i, n in enumerate(raw_nodes)]
+    if r_warn := redact.redaction_degraded_warning():
+        deg_notes.append({"source": "redact", "message": r_warn})
+    plan["degraded"], plan["degraded_count"] = redact.merge_degraded_items([], deg_notes)
     nodes = plan["nodes"]
     plan["status"] = "running"
     _save(cwd, plan)
@@ -216,6 +242,13 @@ def _run_waves(cwd: str, plan_id: str, vague_prompt: str = "") -> None:
         on_update=lambda _n: _save(cwd, plan),
     )
 
+    for n in nodes:
+        res = n.get("result") or {}
+        for d in res.get("degraded") or []:
+            deg_notes.append(d)
+    if r_warn := redact.redaction_degraded_warning():
+        deg_notes.append({"source": "redact", "message": r_warn})
+    plan["degraded"], plan["degraded_count"] = redact.merge_degraded_items(plan.get("degraded"), deg_notes)
     plan["status"] = "pass" if nodes and all(n.get("status") == "pass" for n in nodes) else "fail"
     _save(cwd, plan)
 
@@ -232,6 +265,8 @@ def submit_plan(cwd: str, nodes: list[dict] | None = None, vague_prompt: str = "
         "max_parallel": eff_parallel,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "nodes": [_node(n, i, runtime=True) for i, n in enumerate(nodes or [])],
+        "degraded": [],
+        "degraded_count": 0,
         "status": "planning" if vague_prompt and not nodes else "running",
     }
     _save(root, plan)

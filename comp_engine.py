@@ -850,6 +850,7 @@ def build_comp_report(
     win_id = comp_result.get("winner_id")
     sel_cand = next((c for c in candidates if c.get("agent_id") == win_id), None)
     acc_clean = [_redact(str(c).strip())[:220] for c in (acceptance_criteria or [])[:8] if str(c).strip()]
+    deg_items, deg_count = redact.merge_degraded_items([], comp_result.get("degraded"))
     report = {
         "mode": mode,
         "overall": overall,
@@ -862,6 +863,8 @@ def build_comp_report(
         "conflicts": conflicts[:12],
         "acceptance_criteria": acc_clean,
         "risks": [_redact(rk)[:160] for rk in risks[:8]],
+        "degraded": deg_items,
+        "degraded_count": deg_count,
         "diff_excerpt": diff_excerpt,
     }
     return redact.redact_obj(report)

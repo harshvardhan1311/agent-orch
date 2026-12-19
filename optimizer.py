@@ -3,6 +3,7 @@
 from collections.abc import Callable
 import difflib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -13,6 +14,9 @@ import failover
 import fs_utils
 import model_config
 import redact
+
+_LOG = logging.getLogger("agent_orch.optimizer")
+_SEEN_FIDELITY_ERRS: set[str] = set()
 import runner
 
 _PROMPT_FILE = Path(__file__).resolve().parent / "prompts" / "optimizer_system.md"
@@ -460,6 +464,7 @@ def verify_fidelity(original_prompt: str, parsed: dict, cwd: str | Path, context
     root = Path(cwd).resolve()
     safe_targets: list[str] = []
     unresolved = list(parsed.get("unresolved") or [])
+    degraded = list(parsed.get("degraded") or [])
     for rel in parsed.get("target_files") or []:
         clean = str(rel or "").replace("\\", "/").strip()
         if not clean or fs_utils.is_excluded_secret(clean):
@@ -474,10 +479,17 @@ def verify_fidelity(original_prompt: str, parsed: dict, cwd: str | Path, context
                 note = f"target_file not found: {clean}"
                 if note not in unresolved:
                     unresolved.append(note)
-        except Exception:
+        except Exception as exc:
+            safe_msg = redact.redact_secrets(f"target_file validation skipped ({clean}): {type(exc).__name__}: {exc}")
+            err_key = f"{clean}:{type(exc).__name__}:{safe_msg}"
+            if err_key not in _SEEN_FIDELITY_ERRS:
+                _SEEN_FIDELITY_ERRS.add(err_key)
+                _LOG.warning("Optimizer %s", safe_msg)
+            degraded.append({"source": "optimizer", "message": safe_msg})
             continue
     parsed["target_files"] = safe_targets
     parsed["unresolved"] = unresolved
+    parsed["degraded"] = degraded
 
     opt_text = str(parsed.get("optimized_prompt") or "")
     opt_norm = _ws_norm(opt_text)
@@ -826,10 +838,15 @@ def optimize_prompt(
     else:
         effective = opt_text
 
+    if redact_warn := redact.redaction_degraded_warning():
+        parsed.setdefault("degraded", []).append({"source": "redact", "message": redact_warn})
+    deg_items, deg_count = redact.merge_degraded_items([], parsed.get("degraded"))
     st = empty_optimizer_state(mode=eff_mode)
     st.update({
         "status": status,
         "reason": reason,
+        "degraded": deg_items,
+        "degraded_count": deg_count,
         "model": eff_model,
         "engine": f"Optimizer (model {eff_model})",
         "original_tokens": orig_tok,

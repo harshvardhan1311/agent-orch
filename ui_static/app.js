@@ -829,6 +829,22 @@
       }
     }
 
+    const degChip = $('degraded-chip');
+    if (degChip) {
+      const degList = Array.isArray(st.degraded) ? st.degraded : [];
+      const degCnt = Number(st.degraded_count ?? degList.length);
+      if (degCnt > 0) {
+        degChip.hidden = false;
+        degChip.textContent = `Degraded (${degCnt})`;
+        degChip.title = degList.map((d) => `[${d.source || 'system'}] ${d.message || ''}`).join('\n') || `${degCnt} degraded fallback(s) recorded`;
+        degChip.classList.add('is-clickable');
+      } else {
+        degChip.hidden = true;
+        degChip.textContent = '';
+        degChip.classList.remove('is-clickable');
+      }
+    }
+
     const link = (st.brain && st.brain.link) || {};
     const linkChip = $('brain-link-chip');
     const linkTxt = $('brain-link-text');
@@ -2793,6 +2809,8 @@
       if (d.brain_link) app.state.brain.link = d.brain_link;
       if (d.is_git_repo !== undefined) app.state.is_git_repo = d.is_git_repo;
       if (d.callback_errors !== undefined) app.state.callback_errors = d.callback_errors;
+      if (d.degraded !== undefined) app.state.degraded = d.degraded;
+      if (d.degraded_count !== undefined) app.state.degraded_count = d.degraded_count;
       if (app.state.run_state === 'Comparing') app.outputTab = 'verdict';
       renderTopbar();
       renderBrainPane();
@@ -3115,6 +3133,10 @@
         e.preventDefault();
         toast(app.runStatusReason, { duration: 8000 });
       }
+    });
+    $('degraded-chip')?.addEventListener('click', () => {
+      const list = Array.isArray(app.state?.degraded) ? app.state.degraded : [];
+      if (list.length) toast(list.map((d) => `[${d.source}] ${d.message}`).join(' | '), { duration: 8000 });
     });
 
     const settingsBtn = $('brain-settings-btn');
