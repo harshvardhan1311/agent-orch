@@ -1,6 +1,7 @@
 """Unified workspace isolation Sandbox for Split and Race modes (git worktrees + copy fallback)."""
 
 import difflib
+import hashlib
 import json
 import logging
 import os
@@ -32,6 +33,15 @@ import safety
 
 _LOG = logging.getLogger("agent_orch.sandbox")
 
+MAX_MANIFEST_FILE_BYTES = 524288  # 512 KB cap per file for manifest snapshot/diff
+BINARY_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".bmp", ".svgz",
+    ".pdf", ".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".rar",
+    ".exe", ".dll", ".pyd", ".so", ".dylib", ".pyc", ".pyo",
+    ".woff", ".woff2", ".ttf", ".eot", ".otf",
+    ".mp3", ".mp4", ".wav", ".ogg", ".avi", ".mov",
+    ".bin", ".dat", ".db", ".sqlite", ".sqlite3",
+}
 SKIP_COPY = {".git", ".orch", ".agent-orch", ".venv", "__pycache__", "node_modules", ".pytest_cache", "dist", "agent_orch.egg-info"}
 _EXCLUDE_PATHSPECS = [
     ":(exclude).orch",
@@ -89,14 +99,50 @@ def _git(git_bin: str, args: list[str], cwd: Path, env: dict | None = None) -> s
     )
 
 
+def _safe_home_dir() -> Path | None:
+    try:
+        return Path.home().resolve()
+    except (OSError, RuntimeError):
+        return None
+
+
+def home_git_warning(home: Path | None = None) -> str:
+    """Return a clear one-line warning (manual rename, never delete) if home folder is a git repo."""
+    home_dir = home.resolve() if home is not None else _safe_home_dir()
+    if home_dir is None:
+        return ""
+    git_dir = home_dir / ".git"
+    if not git_dir.exists():
+        return ""
+    if os.name == "nt":
+        fix_cmd = f'ren "{git_dir}" .git.backup'
+    else:
+        fix_cmd = f'mv "{git_dir}" "{home_dir / ".git.backup"}"'
+    return redact.redact_secrets(
+        f"Home directory {home_dir} contains a .git folder; child projects without their own .git will use manifest receipts instead. "
+        f"One-line manual fix (rename, do NOT delete): {fix_cmd}"
+    )
+
+
+def warn_if_home_git_repo(logger: logging.Logger | None = None) -> str:
+    """Log startup warning if Path.home()/.git exists; never modifies or deletes it."""
+    msg = home_git_warning()
+    if msg:
+        (logger or _LOG).warning("%s", msg)
+    return msg
+
+
 def git_repo_root(cwd: str | Path) -> Path | None:
     """Return the resolved git repository root if cwd belongs to a project git repo, else None.
 
-    Ignores accidental ancestor .git directories on the user's home directory or temp root
-    when cwd is a separate directory (prevents snapshotting %USERPROFILE%).
+    Rejects cwd == Path.home() as well as accidental ancestor .git directories on the user's
+    home directory or temp root when cwd is a nested project directory.
     """
     p = Path(cwd).resolve()
     if not p.is_dir():
+        return None
+    home = _safe_home_dir()
+    if home is not None and p == home:
         return None
     if (p / ".git").exists():
         return p
@@ -109,9 +155,8 @@ def git_repo_root(cwd: str | Path) -> Path | None:
         return None
     top_path = Path(top).resolve()
     if top_path != p:
-        home = Path.home().resolve()
         tmp_root = Path(tempfile.gettempdir()).resolve()
-        if top_path == home or tmp_root.is_relative_to(top_path):
+        if (home is not None and top_path == home) or tmp_root.is_relative_to(top_path):
             return None
     return top_path
 
@@ -169,6 +214,198 @@ def snapshot_dirty_tree(cwd: str | Path, run_id: str) -> tuple[str, Path] | None
                 pass
 
 
+def _is_binary_path(fp: Path) -> bool:
+    if fp.suffix.lower() in BINARY_EXTS:
+        return True
+    try:
+        with fp.open("rb") as fh:
+            chunk = fh.read(2048)
+        return b"\x00" in chunk
+    except OSError:
+        return True
+
+
+def capture_manifest(root_dir: str | Path, *, max_bytes: int = MAX_MANIFEST_FILE_BYTES) -> dict[str, dict]:
+    """Capture a safe file manifest {rel_posix: metadata + bounded text bytes}, honoring skip dirs and binary/size caps."""
+    out: dict[str, dict] = {}
+    root_res = Path(root_dir).resolve()
+    if not root_res.is_dir():
+        return out
+    for root, dirs, files in os.walk(root_res):
+        cur_path = Path(root)
+        try:
+            rel_dir = cur_path.relative_to(root_res)
+        except ValueError:
+            dirs[:] = []
+            continue
+        safe_dirs: list[str] = []
+        for d in sorted(dirs, key=str.lower):
+            if d in SKIP_COPY or d.endswith(".egg-info"):
+                continue
+            dp = cur_path / d
+            try:
+                if dp.is_symlink() and not dp.resolve().is_relative_to(root_res):
+                    continue
+            except OSError:
+                continue
+            safe_dirs.append(d)
+        dirs[:] = safe_dirs
+        for fn in sorted(files, key=str.lower):
+            if fn.endswith(".pyc"):
+                continue
+            fp = cur_path / fn
+            try:
+                if fp.is_symlink() and not fp.resolve().is_relative_to(root_res):
+                    continue
+                st = fp.stat()
+            except OSError:
+                continue
+            rel = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
+            sz = int(st.st_size)
+            mtime_ns = int(st.st_mtime_ns)
+            too_large = sz > max_bytes
+            binary = _is_binary_path(fp) if not too_large else (fp.suffix.lower() in BINARY_EXTS)
+            if too_large or binary:
+                out[rel] = {
+                    "size": sz,
+                    "mtime_ns": mtime_ns,
+                    "sha256": None,
+                    "binary": bool(binary),
+                    "too_large": bool(too_large),
+                    "bytes": None,
+                }
+                continue
+            try:
+                raw_b = fp.read_bytes()
+            except OSError:
+                continue
+            out[rel] = {
+                "size": len(raw_b),
+                "mtime_ns": mtime_ns,
+                "sha256": hashlib.sha256(raw_b).hexdigest(),
+                "binary": False,
+                "too_large": False,
+                "bytes": raw_b,
+            }
+    return out
+
+
+def diff_manifests(
+    before: dict[str, dict],
+    after: dict[str, dict],
+    *,
+    target_files: list[str] | None = None,
+    max_diff: int = 5000,
+    max_bytes: int = MAX_MANIFEST_FILE_BYTES,
+    is_path_allowed=None,
+) -> dict:
+    """Compare two capture_manifest snapshots into a worker receipt / sandbox finalize dictionary."""
+    allowed = {Path(p).as_posix() for p in (target_files or []) if p}
+    allow_fn = is_path_allowed or runner._is_path_allowed
+    all_paths = sorted(set((before or {}).keys()) | set((after or {}).keys()))
+
+    created: list[str] = []
+    modified: list[str] = []
+    deleted: list[str] = []
+    files_changed: list[str] = []
+    skipped_files: list[str] = []
+    notes: list[str] = []
+    stat_lines: list[str] = []
+    diff_chunks: list[str] = []
+    snapshots: dict[str, str | None] = {}
+
+    for rel in all_paths:
+        b = (before or {}).get(rel)
+        a = (after or {}).get(rel)
+        if b is None and a is not None:
+            if a.get("too_large") or a.get("binary"):
+                reason = "binary" if a.get("binary") else f">{max_bytes} bytes ({a.get('size', 0)}B)"
+                skipped_files.append(f"{rel} ({reason})")
+                notes.append(f"Skipped {rel} ({reason}); content omitted from manifest diff.")
+                stat_lines.append(f" {rel} | skipped ({reason})")
+                diff_chunks.append(f"diff --manifest a/{rel} b/{rel}\nnew file\n# Skipped {reason}: {rel}\n")
+                continue
+            created.append(rel)
+            files_changed.append(rel)
+            new_b = a.get("bytes") or b""
+            snapshots[rel] = new_b.decode("utf-8", errors="replace")
+            new_lines = snapshots[rel].splitlines(keepends=True)
+            udiff = "".join(difflib.unified_diff([], new_lines, fromfile="/dev/null", tofile=f"b/{rel}"))
+            stat_lines.append(f" {rel} | +{len(new_lines)} (new)")
+            if udiff:
+                diff_chunks.append(udiff)
+            else:
+                diff_chunks.append(f"diff --manifest a/{rel} b/{rel}\nnew empty file\n")
+        elif b is not None and a is None:
+            deleted.append(rel)
+            files_changed.append(rel)
+            snapshots[rel] = None
+            if b.get("too_large") or b.get("binary") or b.get("bytes") is None:
+                reason = "binary" if b.get("binary") else f">{max_bytes} bytes"
+                stat_lines.append(f" {rel} | deleted ({reason})")
+                diff_chunks.append(f"diff --manifest a/{rel} b/{rel}\ndeleted file\n# Previously skipped ({reason})\n")
+            else:
+                old_b = b.get("bytes") or b""
+                old_lines = old_b.decode("utf-8", errors="replace").splitlines(keepends=True)
+                udiff = "".join(difflib.unified_diff(old_lines, [], fromfile=f"a/{rel}", tofile="/dev/null"))
+                stat_lines.append(f" {rel} | -{len(old_lines)} (deleted)")
+                if udiff:
+                    diff_chunks.append(udiff)
+        elif b is not None and a is not None:
+            if b.get("sha256") is not None and a.get("sha256") is not None:
+                same = b.get("sha256") == a.get("sha256") and b.get("size") == a.get("size")
+            else:
+                same = (
+                    b.get("size") == a.get("size")
+                    and b.get("mtime_ns") == a.get("mtime_ns")
+                    and b.get("sha256") == a.get("sha256")
+                    and bool(b.get("binary")) == bool(a.get("binary"))
+                    and bool(b.get("too_large")) == bool(a.get("too_large"))
+                )
+            if same:
+                continue
+            if a.get("too_large") or a.get("binary"):
+                reason = "binary" if a.get("binary") else f">{max_bytes} bytes ({a.get('size', 0)}B)"
+                skipped_files.append(f"{rel} ({reason})")
+                notes.append(f"Skipped {rel} ({reason}); content omitted from manifest diff.")
+                stat_lines.append(f" {rel} | skipped ({reason})")
+                diff_chunks.append(f"diff --manifest a/{rel} b/{rel}\n# Skipped {reason}: {rel}\n")
+                continue
+            modified.append(rel)
+            files_changed.append(rel)
+            new_b = a.get("bytes") or b""
+            snapshots[rel] = new_b.decode("utf-8", errors="replace")
+            old_b = b.get("bytes")
+            old_lines = old_b.decode("utf-8", errors="replace").splitlines(keepends=True) if old_b is not None else []
+            new_lines = snapshots[rel].splitlines(keepends=True)
+            udiff = "".join(difflib.unified_diff(old_lines, new_lines, fromfile=f"a/{rel}", tofile=f"b/{rel}"))
+            added_n = sum(1 for ln in udiff.splitlines() if ln.startswith("+") and not ln.startswith("+++"))
+            removed_n = sum(1 for ln in udiff.splitlines() if ln.startswith("-") and not ln.startswith("---"))
+            stat_lines.append(f" {rel} | +{added_n}/-{removed_n}")
+            if udiff:
+                diff_chunks.append(udiff)
+
+    diff_full = "\n".join(diff_chunks)
+    added_lines, removed_lines = count_diff_lines(diff_full)
+    oos = [f for f in files_changed if allowed and not allow_fn(f, allowed)]
+    return {
+        "method": "manifest",
+        "created": created[:200],
+        "modified": modified[:200],
+        "deleted": deleted[:200],
+        "files_changed": files_changed[:200],
+        "deleted_files": deleted[:200],
+        "out_of_scope_files": oos,
+        "diff_stat": redact.redact_secrets("\n".join(stat_lines[:40])),
+        "diff_preview": redact.redact_secrets(diff_full)[:max_diff],
+        "lines_added": added_lines,
+        "lines_deleted": removed_lines,
+        "snapshots": snapshots,
+        "skipped_files": [redact.redact_secrets(s) for s in skipped_files[:50]],
+        "notes": [redact.redact_secrets(n) for n in notes[:20]],
+    }
+
+
 def _copy_workspace_files(src: Path, dst: Path) -> dict[str, bytes]:
     """Copy non-ignored files from src to dst and return a baseline {rel_posix: bytes} manifest."""
     manifest: dict[str, bytes] = {}
@@ -180,12 +417,17 @@ def _copy_workspace_files(src: Path, dst: Path) -> dict[str, bytes]:
             if fn.endswith(".pyc"):
                 continue
             sp = Path(root) / fn
+            try:
+                if sp.is_symlink() and not sp.resolve().is_relative_to(src_res):
+                    continue
+            except OSError:
+                continue
             rel = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
             dp = dst / rel
             dp.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(sp, dp)
             try:
-                if sp.stat().st_size <= 524288:
+                shutil.copy2(sp, dp)
+                if sp.stat().st_size <= MAX_MANIFEST_FILE_BYTES and not _is_binary_path(sp):
                     manifest[rel] = sp.read_bytes()
             except OSError:
                 pass
@@ -193,22 +435,9 @@ def _copy_workspace_files(src: Path, dst: Path) -> dict[str, bytes]:
 
 
 def _scan_dir_files(root_dir: Path) -> dict[str, bytes]:
-    out: dict[str, bytes] = {}
-    root_res = root_dir.resolve()
-    for root, dirs, files in os.walk(root_res):
-        rel_dir = Path(root).relative_to(root_res)
-        dirs[:] = [d for d in dirs if d not in SKIP_COPY and not d.endswith(".egg-info")]
-        for fn in files:
-            if fn.endswith(".pyc"):
-                continue
-            fp = Path(root) / fn
-            rel = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
-            try:
-                if fp.stat().st_size <= 524288:
-                    out[rel] = fp.read_bytes()
-            except OSError:
-                pass
-    return out
+    """Return {rel_posix: bytes} for text files under MAX_MANIFEST_FILE_BYTES (reuses capture_manifest)."""
+    snap = capture_manifest(root_dir)
+    return {rel: meta["bytes"] for rel, meta in snap.items() if meta.get("bytes") is not None}
 
 
 class Sandbox:
@@ -226,6 +455,7 @@ class Sandbox:
         base_commit: str = "",
         repo_root: Path | None = None,
         base_manifest: dict[str, bytes] | None = None,
+        base_snap: dict[str, dict] | None = None,
     ) -> None:
         self.workspace_cwd = workspace_cwd
         self.run_id = run_id
@@ -237,6 +467,7 @@ class Sandbox:
         self.base_commit = base_commit
         self.repo_root = repo_root
         self.base_manifest = base_manifest or {}
+        self.base_snap = base_snap or {}
         self.head_commit = base_commit
 
     @classmethod
@@ -249,6 +480,9 @@ class Sandbox:
         repo_root: Path | None = None,
     ) -> "Sandbox":
         ws = Path(workspace_cwd).resolve()
+        home = _safe_home_dir()
+        if home is not None and ws == home:
+            raise ValueError(f"Refusing to use user home directory ({ws}) as a workspace; choose a project subfolder.")
         git_bin = shutil.which("git")
         if repo_root is None and git_bin:
             snap = snapshot_dirty_tree(ws, run_id)
@@ -277,7 +511,8 @@ class Sandbox:
 
         tmp_root = Path(tempfile.mkdtemp(prefix=f"orch_{run_id}_{agent_id}_")).resolve()
         manifest = _copy_workspace_files(ws, tmp_root)
-        return cls(ws, run_id, agent_id, "copy", tmp_root, tmp_root, base_manifest=manifest)
+        base_snap = capture_manifest(tmp_root)
+        return cls(ws, run_id, agent_id, "copy", tmp_root, tmp_root, base_manifest=manifest, base_snap=base_snap)
 
     def finalize(self, target_files: list[str] | None = None, max_diff: int = 5000) -> dict:
         """Commit/capture sandbox modifications relative to baseline and return change metrics."""
@@ -301,6 +536,8 @@ class Sandbox:
                     prefix = f"{rel_sub.as_posix()}/" if str(rel_sub) != "." else ""
 
                     names_res = _git(git_bin, ["diff", "--name-status", self.base_commit, self.head_commit], self.worktree_root)
+                    created: list[str] = []
+                    modified: list[str] = []
                     changed: list[str] = []
                     deleted: list[str] = []
                     for line in names_res.stdout.splitlines():
@@ -314,6 +551,10 @@ class Sandbox:
                         changed.append(rel)
                         if code.startswith("D"):
                             deleted.append(rel)
+                        elif code.startswith("A"):
+                            created.append(rel)
+                        else:
+                            modified.append(rel)
 
                     oos = [f for f in changed if allowed and not runner._is_path_allowed(f, allowed)]
                     diff_args = ["diff", self.base_commit, self.head_commit]
@@ -324,6 +565,10 @@ class Sandbox:
                     added_lines, removed_lines = count_diff_lines(diff_full)
                     snapshots = self._snapshot_files(changed, deleted)
                     return {
+                        "method": "git",
+                        "created": created,
+                        "modified": modified,
+                        "deleted": deleted,
                         "files_changed": changed,
                         "deleted_files": deleted,
                         "out_of_scope_files": oos,
@@ -334,46 +579,27 @@ class Sandbox:
                         "branch": self.branch,
                         "commit": self.head_commit,
                         "snapshots": snapshots,
+                        "skipped_files": [],
+                        "notes": [],
                     }
 
-        # Copy-sandbox diffing
-        after = _scan_dir_files(self.agent_cwd)
-        all_paths = sorted(set(self.base_manifest.keys()) | set(after.keys()))
-        changed = []
-        deleted = []
-        diff_chunks: list[str] = []
-        snapshots: dict[str, str | None] = {}
-        for rel in all_paths:
-            old_b = self.base_manifest.get(rel)
-            new_b = after.get(rel)
-            if old_b == new_b:
-                continue
-            changed.append(rel)
-            if new_b is None:
-                deleted.append(rel)
-                snapshots[rel] = None
-            else:
-                snapshots[rel] = new_b.decode("utf-8", errors="replace")
-            old_lines = (old_b.decode("utf-8", errors="replace").splitlines(keepends=True)) if old_b is not None else []
-            new_lines = (new_b.decode("utf-8", errors="replace").splitlines(keepends=True)) if new_b is not None else []
-            udiff = "".join(difflib.unified_diff(old_lines, new_lines, fromfile=f"a/{rel}", tofile=f"b/{rel}"))
-            if udiff:
-                diff_chunks.append(udiff)
-        diff_full = "\n".join(diff_chunks)
-        added_lines, removed_lines = count_diff_lines(diff_full)
-        oos = [f for f in changed if allowed and not runner._is_path_allowed(f, allowed)]
-        return {
-            "files_changed": changed,
-            "deleted_files": deleted,
-            "out_of_scope_files": oos,
-            "diff_stat": "\n".join(f" {f}" for f in changed[:20]),
-            "diff_preview": redact.redact_secrets(diff_full)[:max_diff],
-            "lines_added": added_lines,
-            "lines_deleted": removed_lines,
-            "branch": "",
-            "commit": "",
-            "snapshots": snapshots,
+        # Copy-sandbox diffing (reuses capture_manifest / diff_manifests)
+        before_snap = self.base_snap or {
+            k: {
+                "size": len(v),
+                "mtime_ns": 0,
+                "sha256": hashlib.sha256(v).hexdigest(),
+                "binary": b"\x00" in v[:2048],
+                "too_large": False,
+                "bytes": v,
+            }
+            for k, v in (self.base_manifest or {}).items()
         }
+        after_snap = capture_manifest(self.agent_cwd)
+        res = diff_manifests(before_snap, after_snap, target_files=target_files, max_diff=max_diff, is_path_allowed=runner._is_path_allowed)
+        res["branch"] = ""
+        res["commit"] = ""
+        return res
 
     def _snapshot_files(self, changed: list[str], deleted: list[str]) -> dict[str, str | None]:
         out: dict[str, str | None] = {}

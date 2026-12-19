@@ -195,9 +195,13 @@ class SessionStore:
         self._closed = False
         self._threads: set[threading.Thread] = set()
         self._seen_cb_errors: set[str] = set()
+        sandbox.warn_if_home_git_repo(_LOG)
         if not _ATEXIT_REGISTERED:
             atexit.register(safety.release_all_held_locks)
             _ATEXIT_REGISTERED = True
+        home_dir = sandbox._safe_home_dir()
+        if home_dir is not None and self.cwd == home_dir:
+            raise ValueError(f"Cannot use user home directory ({self.cwd}) as a workspace project; choose a subfolder.")
         if not safety.is_locked_by_other(self.cwd):
             safety.acquire_server_lock(self.cwd)
             self._owns_lock = True
@@ -991,6 +995,9 @@ class SessionStore:
         info = fs_utils.validate_directory(path_str)
         if not info["exists"] or not info["is_dir"] or not info["readable"]:
             raise ValueError(info.get("error") or "Selected workspace directory is invalid or unreadable")
+        home_dir = sandbox._safe_home_dir()
+        if info.get("is_home") or (home_dir is not None and Path(info["path"]).resolve() == home_dir):
+            raise ValueError(f"Cannot use user home directory ({info['path']}) as a workspace project; choose a subfolder.")
         target = Path(info["path"])
         other = safety.is_locked_by_other(target)
         if other:
@@ -2562,9 +2569,14 @@ class SessionStore:
                             "duration_sec": receipt.get("duration_sec", 0.0),
                             "callback_errors": int(a.get("callback_errors") or 0) + cb_err_delta,
                             "model_used": next_model if should_retry else used_m,
+                            "receipt_method": sb_metrics.get("method") or receipt.get("method") or "",
+                            "created_files": sb_metrics.get("created") or receipt.get("created") or [],
+                            "modified_files": sb_metrics.get("modified") or receipt.get("modified") or [],
                             "files_changed": files_changed,
                             "deleted_files": sb_metrics.get("deleted_files") or [],
                             "out_of_scope_files": oos_files,
+                            "skipped_files": sb_metrics.get("skipped_files") or receipt.get("skipped_files") or [],
+                            "receipt_notes": sb_metrics.get("notes") or receipt.get("notes") or [],
                             "diff": diff_prev,
                             "lines_added": added_ln,
                             "lines_deleted": removed_ln,
@@ -3257,12 +3269,7 @@ class SessionStore:
         return self.get_state()
 
     def _resolve_staged_locked(self) -> list[dict]:
-        return apply_service.resolve_staged(
-            self.cwd,
-            self._state,
-            comp_engine.load_race_staged,
-            comp_engine.collect_staged_files,
-        )
+        return apply_service.resolve_staged(self.cwd, self._state, comp_engine.load_race_staged, comp_engine.collect_staged_files)
 
     def get_apply_preview(self) -> dict:
         with self._lock:
@@ -3272,15 +3279,7 @@ class SessionStore:
             repo_r = self._run_repo_root or (sandbox.git_repo_root(self.cwd) if base_c else None)
             b_manifest = snapshot(self._run_base_manifest) if (not base_c and self._run_base_manifest) else None
             b_hashes = self._state.get("run_base_hashes") or None
-            return apply_service.build_apply_preview(
-                self.cwd,
-                self._state,
-                staged,
-                base_commit=base_c,
-                repo_root=repo_r,
-                base_manifest=b_manifest,
-                base_hashes=b_hashes,
-            )
+            return apply_service.build_apply_preview(self.cwd, self._state, staged, base_commit=base_c, repo_root=repo_r, base_manifest=b_manifest, base_hashes=b_hashes)
 
     def apply_output(
         self,
@@ -3297,16 +3296,8 @@ class SessionStore:
             b_manifest = snapshot(self._run_base_manifest) if (not base_c and self._run_base_manifest) else None
             b_hashes = self._state.get("run_base_hashes") or None
             applied, bak_rel = apply_service.apply_output(
-                self.cwd,
-                self._state,
-                staged,
-                confirmed=confirmed,
-                force_failed=force_failed,
-                overwrite_files=overwrite_files,
-                base_commit=base_c,
-                repo_root=repo_r,
-                base_manifest=b_manifest,
-                base_hashes=b_hashes,
+                self.cwd, self._state, staged, confirmed=confirmed, force_failed=force_failed,
+                overwrite_files=overwrite_files, base_commit=base_c, repo_root=repo_r, base_manifest=b_manifest, base_hashes=b_hashes,
             )
             self._persist()
             out_snap = json.loads(json.dumps(self._state["output"]))

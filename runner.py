@@ -191,8 +191,18 @@ def _git_cmd(git_bin: str, args: list[str], cwd: Path) -> subprocess.CompletedPr
     )
 
 
+def _safe_home_dir() -> Path | None:
+    try:
+        return Path.home().resolve()
+    except (OSError, RuntimeError):
+        return None
+
+
 def _safe_git_toplevel(git_bin: str, cwd: Path) -> Path | None:
     cwd_res = cwd.resolve()
+    home = _safe_home_dir()
+    if home is not None and cwd_res == home:
+        return None
     if (cwd_res / ".git").exists():
         return cwd_res
     p = _git_cmd(git_bin, ["rev-parse", "--show-toplevel"], cwd_res)
@@ -202,9 +212,8 @@ def _safe_git_toplevel(git_bin: str, cwd: Path) -> Path | None:
     top_path = Path(top_raw).resolve()
     if top_path != cwd_res:
         import tempfile
-        home = Path.home().resolve()
         tmp_root = Path(tempfile.gettempdir()).resolve()
-        if top_path == home or tmp_root.is_relative_to(top_path):
+        if (home is not None and top_path == home) or tmp_root.is_relative_to(top_path):
             return None
     return top_path
 
@@ -247,37 +256,69 @@ def _untracked_diff(cwd: Path, files: list[str], budget: int) -> str:
     return "\n".join(chunks)[:budget]
 
 
-def _collect_git(cwd: Path, target_files: list[str] | None, max_diff: int, baseline: set[str] | None = None) -> tuple[list[str], list[str], str, str]:
+def _collect_git_detailed(
+    cwd: Path,
+    target_files: list[str] | None,
+    max_diff: int,
+    baseline: set[str] | None = None,
+) -> dict:
     git_bin = shutil.which("git")
+    empty = {
+        "method": "",
+        "created": [],
+        "modified": [],
+        "deleted": [],
+        "files_changed": [],
+        "out_of_scope_files": [],
+        "diff_stat": "",
+        "diff_preview": "",
+        "skipped_files": [],
+        "notes": [],
+    }
     if not git_bin:
-        return [], [], "", ""
+        return empty
     cwd_res = cwd.resolve()
     top_path = _safe_git_toplevel(git_bin, cwd_res)
     if not top_path:
-        return [], [], "", ""
+        return empty
     prefix = f"{cwd_res.relative_to(top_path).as_posix()}/" if cwd_res != top_path and cwd_res.is_relative_to(top_path) else ""
     cmd = ["-c", "core.quotepath=false", "status", "--porcelain", "-uall", "--", ".", *_GIT_EXCLUDES]
     untracked: list[str] = []
     changed: list[str] = []
+    created: list[str] = []
+    modified: list[str] = []
+    deleted: list[str] = []
     for line in _git_cmd(git_bin, cmd, cwd_res).stdout.splitlines():
         if len(line) <= 3:
             continue
+        code = line[:2]
         rel = Path(line[3:].split(" -> ")[-1].strip().strip('"')).as_posix().removeprefix(prefix)
         if any(seg in SKIP_DIRS or seg.endswith(".egg-info") for seg in Path(rel).parts) or rel.endswith(".pyc"):
             continue
         changed.append(rel)
         if line.startswith("??"):
             untracked.append(rel)
+            created.append(rel)
+        elif "D" in code:
+            deleted.append(rel)
+        elif "A" in code:
+            created.append(rel)
+        else:
+            modified.append(rel)
 
     if baseline is not None:
-        changed = [f for f in changed if f not in baseline]
+        base_set = set(baseline)
+        changed = [f for f in changed if f not in base_set]
+        created = [f for f in created if f not in base_set]
+        modified = [f for f in modified if f not in base_set]
+        deleted = [f for f in deleted if f not in base_set]
 
     changed = changed[:200]
     allowed = {Path(p).as_posix() for p in (target_files or []) if p}
     oos = [f for f in changed if allowed and not _is_path_allowed(f, allowed)]
 
     if not changed:
-        return [], [], "", ""
+        return {**empty, "method": "git"}
 
     untracked_set = set(untracked)
     tracked_changed = [f for f in changed if f not in untracked_set]
@@ -285,16 +326,32 @@ def _collect_git(cwd: Path, target_files: list[str] | None, max_diff: int, basel
     diff = ""
     if tracked_changed:
         stat = _git_cmd(git_bin, ["diff", "--stat", "--", *tracked_changed], cwd_res).stdout.strip()
-        diff = _git_cmd(git_bin, ["diff", "--", *tracked_changed], cwd_res).stdout[:max_diff]
+        diff = redact.redact_secrets(_git_cmd(git_bin, ["diff", "--", *tracked_changed], cwd_res).stdout)[:max_diff]
 
     new_files = [f for f in changed if f in untracked_set]
     if new_files and len(diff) < max_diff:
-        new_diff = _untracked_diff(cwd_res, new_files, max_diff - len(diff))
+        new_diff = redact.redact_secrets(_untracked_diff(cwd_res, new_files, max(max_diff * 2, 10000)))
         if new_diff:
             diff = (diff + ("\n" if diff else "") + new_diff)[:max_diff]
     if new_files and not stat:
         stat = "\n".join(f" {f} | new file" for f in new_files[:20])
-    return changed, oos, redact.redact_secrets(stat), redact.redact_secrets(diff)[:max_diff]
+    return {
+        "method": "git",
+        "created": created[:200],
+        "modified": modified[:200],
+        "deleted": deleted[:200],
+        "files_changed": changed,
+        "out_of_scope_files": oos,
+        "diff_stat": redact.redact_secrets(stat),
+        "diff_preview": redact.redact_secrets(diff)[:max_diff],
+        "skipped_files": [],
+        "notes": [],
+    }
+
+
+def _collect_git(cwd: Path, target_files: list[str] | None, max_diff: int, baseline: set[str] | None = None) -> tuple[list[str], list[str], str, str]:
+    info = _collect_git_detailed(cwd, target_files, max_diff, baseline=baseline)
+    return info["files_changed"], info["out_of_scope_files"], info["diff_stat"], info["diff_preview"]
 
 
 def _kill_proc(proc: subprocess.Popen) -> None:
@@ -678,6 +735,7 @@ def run_worker(
         model = cfg.get("tiers", {}).get(tier, "") or cfg.get("tiers", {}).get("fast", "")
     opencode_bin = shutil.which(cfg.get("opencode_bin", "opencode"))
     start = time.monotonic()
+    cb_errors = [0]
 
     def receipt(
         status: str,
@@ -691,6 +749,13 @@ def run_worker(
         idle_timed_out: bool = False,
         t_limit: int = 0,
         idle_limit: int = 0,
+        *,
+        method: str = "",
+        created=None,
+        modified=None,
+        deleted=None,
+        skipped_files=None,
+        notes=None,
     ) -> dict:
         return {
             "task_id": task_id,
@@ -698,10 +763,16 @@ def run_worker(
             "model_used": model,
             "status": status,
             "duration_sec": round(time.monotonic() - start, 2),
+            "method": method,
+            "created": created or [],
+            "modified": modified or [],
+            "deleted": deleted or [],
             "files_changed": changed or [],
             "out_of_scope_files": oos or [],
             "diff_stat": redact.redact_secrets(stat),
             "diff_preview": redact.redact_secrets(diff),
+            "skipped_files": [redact.redact_secrets(s) for s in (skipped_files or [])],
+            "notes": [redact.redact_secrets(n) for n in (notes or [])],
             "verify_exit_code": v_code,
             "verify_error_tail": redact.redact_secrets(v_err),
             "log_path": log_file,
@@ -713,6 +784,9 @@ def run_worker(
 
     if not cwd_path.is_dir():
         return receipt("error", v_err=f"Directory not found: {cwd_path}")
+    home_dir = _safe_home_dir()
+    if home_dir is not None and cwd_path == home_dir:
+        return receipt("error", v_err=f"Refusing to run worker in user home directory ({cwd_path}); choose a project subfolder.")
     log_base = Path(log_root).resolve() if log_root else cwd_path
     log_path = log_base / ".agent-orch" / "logs" / f"{task_id}.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -725,14 +799,23 @@ def run_worker(
             log_callback(msg)
         return receipt("error", v_err=msg.strip(), log_file=str(log_path))
 
-    baseline = snapshot_git_status(cwd_path)
+    import sandbox
+    git_bin = shutil.which("git")
+    safe_root = _safe_git_toplevel(git_bin, cwd_path) if git_bin else None
+    if safe_root is not None:
+        receipt_method = "git"
+        baseline = snapshot_git_status(cwd_path)
+        base_manifest = None
+    else:
+        receipt_method = "manifest"
+        baseline = None
+        base_manifest = sandbox.capture_manifest(cwd_path)
     tier_map = cfg.get("timeouts") if isinstance(cfg.get("timeouts"), dict) else {}
     cfg_t = tier_map.get(tier, cfg.get("timeout_sec", 240))
     timeout = max(3, int(timeout_sec if (timeout_sec is not None and int(timeout_sec) > 0) else cfg_t))
     idle_cap = max(0, int(idle_timeout_sec if idle_timeout_sec is not None else cfg.get("idle_timeout_sec", 120)))
     fatal_err = ""
     idle_timed_out = False
-    cb_errors = [0]
 
     if is_fake:
         status, fatal_err, idle_timed_out = _run_fake_worker(
@@ -821,7 +904,27 @@ def run_worker(
             for t in threads:
                 t.join(timeout=2)
 
-    changed, oos, stat, diff = _collect_git(cwd_path, target_files, int(cfg.get("max_diff_chars", 5000)), baseline=baseline)
+    max_diff_chars = int(cfg.get("max_diff_chars", 5000))
+    if receipt_method == "git":
+        c_info = _collect_git_detailed(cwd_path, target_files, max_diff_chars, baseline=baseline)
+    else:
+        after_manifest = sandbox.capture_manifest(cwd_path)
+        c_info = sandbox.diff_manifests(
+            base_manifest or {},
+            after_manifest,
+            target_files=target_files,
+            max_diff=max_diff_chars,
+            is_path_allowed=_is_path_allowed,
+        )
+        if home_dir is not None and (home_dir / ".git").exists() and cwd_path.is_relative_to(home_dir):
+            c_info["notes"] = list(c_info.get("notes") or []) + [
+                "Manifest diff used: project has no standalone .git and ancestor home .git is ignored."
+            ]
+
+    changed = c_info["files_changed"]
+    oos = c_info["out_of_scope_files"]
+    stat = c_info["diff_stat"]
+    diff = c_info["diff_preview"]
     v_code, v_err = None, ""
     if not skip_verify and status == "pass" and verify_cmd.strip():
         v_code, v_out = safety.run_safe_verify(
@@ -851,6 +954,12 @@ def run_worker(
         idle_timed_out=idle_timed_out,
         t_limit=timeout,
         idle_limit=idle_cap,
+        method=c_info.get("method") or receipt_method,
+        created=c_info.get("created"),
+        modified=c_info.get("modified"),
+        deleted=c_info.get("deleted"),
+        skipped_files=c_info.get("skipped_files"),
+        notes=c_info.get("notes"),
     )
 
 

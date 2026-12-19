@@ -443,6 +443,10 @@ def validate_directory(path_str: str) -> dict:
         else:
             import sandbox
             is_git = sandbox.git_repo_root(resolved) is not None
+    try:
+        is_home = resolved == Path.home().resolve()
+    except (OSError, RuntimeError):
+        is_home = False
     return {
         "path": str(resolved),
         "name": resolved.name or str(resolved),
@@ -450,6 +454,7 @@ def validate_directory(path_str: str) -> dict:
         "is_dir": True,
         "readable": readable,
         "is_git_repo": is_git,
+        "is_home": is_home,
         "error": "" if readable else "Directory is not readable",
     }
 

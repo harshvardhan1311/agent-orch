@@ -562,6 +562,127 @@ class CoreUnitTests(unittest.TestCase):
         self.assertEqual(payload["run_id"], "r_new")
         self.assertEqual(payload["state_seq"], 42)
 
+    def test_b_home_git_manifest_receipt_pipeline_and_warnings(self) -> None:
+        fake_home = (self.tmp / "fake_home").resolve()
+        fake_home.mkdir(parents=True, exist_ok=True)
+        _git(["init"], fake_home)
+        _git(["config", "user.name", "FakeHome"], fake_home)
+        _git(["config", "user.email", "fake@local"], fake_home)
+        (fake_home / "home_marker.txt").write_text("do not track\n", encoding="utf-8")
+
+        nested_plain = fake_home / "Downloads" / "proj_plain"
+        nested_plain.mkdir(parents=True, exist_ok=True)
+        (nested_plain / "keep.py").write_text("VAL = 1\n", encoding="utf-8")
+        (nested_plain / "old_del.txt").write_text("remove me\n", encoding="utf-8")
+
+        nested_git = fake_home / "Projects" / "proj_own_git"
+        nested_git.mkdir(parents=True, exist_ok=True)
+        _git(["init"], nested_git)
+        _git(["config", "user.name", "Proj"], nested_git)
+        _git(["config", "user.email", "proj@local"], nested_git)
+        (nested_git / "mod.py").write_text("A = 1\n", encoding="utf-8")
+        _git(["add", "mod.py"], nested_git)
+        _git(["commit", "-m", "init"], nested_git)
+
+        # Keep another valid project outside home for SessionStore init + set_project test
+        other_ws = self.tmp / "other_ws"
+        other_ws.mkdir(parents=True, exist_ok=True)
+
+        with unittest.mock.patch("pathlib.Path.home", return_value=fake_home), unittest.mock.patch.dict(os.environ, {"ORCH_FAKE": "1"}):
+            # 1. cwd == fake_home rejected clearly across runner, sandbox, and SessionStore
+            home_rec = runner.run_worker("Do work", str(fake_home), context=safety.WorkerContext())
+            self.assertEqual(home_rec["status"], "error")
+            self.assertIn("home directory", home_rec["verify_error_tail"].lower())
+            with self.assertRaises(ValueError):
+                sandbox.Sandbox.create(fake_home, "r_home", "a1")
+            st_check = session_store.SessionStore(str(other_ws))
+            try:
+                with self.assertRaises(ValueError):
+                    st_check.set_project(str(fake_home))
+            finally:
+                st_check.close()
+
+            # 2. Nested project with NO .git under git-initialized fake home -> manifest method, README.md & OOS & secret redaction
+            rec1 = runner.run_worker(
+                "[FAKE_WRITE=README.md:Hello sk-proj-ManifestSecret1234567890] [FAKE_OOS=leak.py] Build readme",
+                str(nested_plain),
+                target_files=["README.md"],
+                context=safety.WorkerContext(),
+            )
+            self.assertEqual(rec1["status"], "pass")
+            self.assertEqual(rec1["method"], "manifest")
+            self.assertIn("README.md", rec1["created"])
+            self.assertIn("README.md", rec1["files_changed"])
+            self.assertIn("leak.py", rec1["files_changed"])
+            self.assertEqual(rec1["out_of_scope_files"], ["leak.py"])
+            self.assertIn("README.md", rec1["diff_stat"])
+            self.assertIn("[REDACTED]", rec1["diff_preview"])
+            self.assertNotIn("sk-proj-ManifestSecret1234567890", rec1["diff_preview"])
+            self.assertTrue(any("home .git" in n.lower() for n in rec1["notes"]))
+
+            # 3. Manifest modified, deleted, large (>512KB), binary (\x00), and skipped dir (.venv)
+            def _custom_manifest_work(*args, **kwargs):
+                (nested_plain / "keep.py").write_text("VAL = 2\n", encoding="utf-8")
+                (nested_plain / "old_del.txt").unlink()
+                (nested_plain / "blob.bin").write_bytes(b"PNG\x00\x01\x02\x03")
+                (nested_plain / "huge.txt").write_text("X" * (sandbox.MAX_MANIFEST_FILE_BYTES + 2048), encoding="utf-8")
+                ignored = nested_plain / ".venv"
+                ignored.mkdir(exist_ok=True)
+                (ignored / "ignore_me.py").write_text("NO = 1\n", encoding="utf-8")
+                return "pass", "", False
+
+            with unittest.mock.patch("runner._run_fake_worker", side_effect=_custom_manifest_work):
+                rec2 = runner.run_worker("Modify/delete/binary/large", str(nested_plain), target_files=["keep.py"], context=safety.WorkerContext())
+            self.assertEqual(rec2["method"], "manifest")
+            self.assertIn("keep.py", rec2["modified"])
+            self.assertIn("old_del.txt", rec2["deleted"])
+            self.assertNotIn("blob.bin", rec2["files_changed"])
+            self.assertNotIn("huge.txt", rec2["files_changed"])
+            self.assertNotIn(".venv/ignore_me.py", rec2["files_changed"])
+            self.assertTrue(any("blob.bin" in s and "binary" in s for s in rec2["skipped_files"]))
+            self.assertTrue(any("huge.txt" in s and "bytes" in s for s in rec2["skipped_files"]))
+            self.assertIn("skipped", rec2["diff_stat"].lower())
+            self.assertIn("Skipped", rec2["diff_preview"])
+
+            # 4. Nested project WITH its own .git inside fake home still uses method="git"
+            rec_git = runner.run_worker(
+                "[FAKE_WRITE=added.py:NEW=1\n] [FAKE_WRITE=mod.py:A=2\n]",
+                str(nested_git),
+                target_files=["added.py", "mod.py"],
+                context=safety.WorkerContext(),
+            )
+            self.assertEqual(rec_git["method"], "git")
+            self.assertIn("added.py", rec_git["created"])
+            self.assertIn("mod.py", rec_git["files_changed"])
+
+            # 5. Startup warning logs manual rename fix (never delete) + UI/Sandbox pipeline tracks README.md cleanly
+            with self.assertLogs("agent_orch.session_store", level="WARNING") as cm:
+                st = session_store.SessionStore(str(nested_plain))
+            try:
+                warn_txt = "\n".join(cm.output)
+                self.assertIn(".git", warn_txt)
+                self.assertTrue("ren " in warn_txt or "mv " in warn_txt)
+                self.assertNotIn("del ", warn_txt.lower())
+                self.assertFalse(st.get_state()["is_git_repo"])
+
+                with st._lock:
+                    st._state["agents"] = st._state["agents"][:1]
+                    st._persist()
+                st.submit_task("[FAKE_WRITE=docs_out.md:Docs body]")
+                st.wait_for(lambda s: s["brain"]["stage"] == "Plan" and len((s["brain"].get("plan") or {}).get("rows") or []) >= 1, timeout=15.0)
+                with st._lock:
+                    for row in st._state["brain"]["plan"]["rows"]:
+                        row["target_files"] = ["docs_out.md"]
+                        row["subtask"] = "[FAKE_WRITE=docs_out.md:Docs body]"
+                        row["verify_cmd"] = ""
+                    st._persist()
+                st.approve_plan()
+                done = st.wait_for(lambda s: s["run_state"] in ("Done", "Needs attention", "Error") and s["brain"]["stage"] == "Final", timeout=20.0)
+                self.assertEqual(done["agents"][0]["receipt_method"], "manifest")
+                self.assertIn("docs_out.md", done["agents"][0]["files_changed"])
+            finally:
+                st.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
