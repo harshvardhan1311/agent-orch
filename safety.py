@@ -820,7 +820,49 @@ def is_locked_by_other(cwd: str | Path) -> dict | None:
     return None
 
 
-def acquire_server_lock(cwd: str | Path, port: int = 0) -> dict:
+_USER_SID_CACHE: str | None = None
+
+
+def _get_user_sid() -> str | None:
+    global _USER_SID_CACHE
+    if _USER_SID_CACHE is not None:
+        return _USER_SID_CACHE or None
+    if os.name != "nt":
+        _USER_SID_CACHE = ""
+        return None
+    who = shutil.which("whoami") or r"C:\Windows\System32\whoami.exe"
+    try:
+        p = subprocess.run([who, "/user", "/fo", "csv", "/nh"], capture_output=True, text=True, timeout=5, creationflags=0x08000000)
+        if p.returncode == 0 and "," in p.stdout:
+            sid = p.stdout.strip().splitlines()[-1].strip().strip('"').split('","')[-1].strip('"')
+            if sid.startswith("S-"):
+                _USER_SID_CACHE = sid
+                return sid
+    except Exception:
+        pass
+    _USER_SID_CACHE = ""
+    return None
+
+
+def _restrict_file_user_only(fp: Path) -> None:
+    """Restrict server.lock permissions to current user (0o600 POSIX, user-only DACL on Windows)."""
+    if os.name != "nt":
+        try:
+            os.chmod(fp, 0o600)
+        except OSError:
+            pass
+        return
+    sid = _get_user_sid()
+    if not sid:
+        return
+    ic = shutil.which("icacls") or r"C:\Windows\System32\icacls.exe"
+    try:
+        subprocess.run([ic, str(fp), "/inheritance:r", "/grant:r", f"*{sid}:F"], capture_output=True, text=True, timeout=5, creationflags=0x08000000)
+    except Exception:
+        pass
+
+
+def acquire_server_lock(cwd: str | Path, port: int = 0, token: str = "") -> dict:
     """Acquire .agent-orch/server.lock for cwd; raise RuntimeError if another live server owns it."""
     root = Path(cwd).resolve()
     fp = lock_file_path(root)
@@ -831,17 +873,25 @@ def acquire_server_lock(cwd: str | Path, port: int = 0) -> dict:
                 f"Another agent-orch server is already running on {root} "
                 f"(pid={other.get('pid')}, port={other.get('port')}, started={other.get('started')})"
             )
+        cur_same = _read_live_lock(fp)
+        eff_port = int(port or 0) or (int(cur_same.get("port") or 0) if cur_same and int(cur_same.get("pid") or 0) == os.getpid() else 0)
+        eff_token = (token or "").strip() or (
+            str(cur_same.get("token") or "") if cur_same and int(cur_same.get("pid") or 0) == os.getpid() else ""
+        )
         fp.parent.mkdir(parents=True, exist_ok=True)
         ct = _win_process_create_time(os.getpid()) if os.name == "nt" else None
         payload = {
             "pid": os.getpid(),
-            "port": int(port or 0),
+            "port": eff_port,
             "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "create_time": ct,
         }
+        if eff_token:
+            payload["token"] = eff_token
         tmp = fp.with_suffix(f".{uuid.uuid4().hex[:6]}.tmp")
         tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         _atomic_replace(tmp, fp)
+        _restrict_file_user_only(fp)
         _HELD_LOCKS[root] = payload
         return payload
 
@@ -878,21 +928,12 @@ def has_server_lock(cwd: str | Path) -> bool:
 
 # ---------------- P0-1: Verified OpenCode Permissions & Metadata Tripwire ----------------
 
-DEFAULT_TRIPWIRE_PATHS: tuple[str, ...] = (
-    "~/.ssh",
-    "~/.gitconfig",
-    "~/.npmrc",
-    "~/.aws",
-    "~/.config/gh",
-    "../.env",
-)
-
+DEFAULT_TRIPWIRE_PATHS: tuple[str, ...] = ("~/.ssh", "~/.gitconfig", "~/.npmrc", "~/.aws", "~/.config/gh", "../.env")
 _OPENCODE_CFG_LOCK = threading.Lock()
 _OPENCODE_CFG_ACTIVE: dict[Path, dict] = {}
 
 
 def _safe_home_dir() -> Path | None:
-    """Resolve user home safely even when Windows profile env vars are stripped."""
     try:
         return Path.home().resolve()
     except (OSError, RuntimeError):
@@ -901,9 +942,7 @@ def _safe_home_dir() -> Path | None:
 
 def _drive_case_variants(ws_posix: str) -> list[str]:
     if len(ws_posix) >= 2 and ws_posix[1] == ":" and ws_posix[0].isalpha():
-        upper = ws_posix[0].upper() + ws_posix[1:]
-        lower = ws_posix[0].lower() + ws_posix[1:]
-        return [upper] if upper == lower else [upper, lower]
+        return list(dict.fromkeys([ws_posix[0].upper() + ws_posix[1:], ws_posix[0].lower() + ws_posix[1:]]))
     return [ws_posix]
 
 
@@ -911,78 +950,35 @@ def restricted_opencode_permissions(cwd: str | Path) -> dict:
     """Build verified OpenCode v2.5.0 permissions scoping built-in tools to cwd and blocking web/MCP/.env."""
     ws_posix = Path(cwd).resolve().as_posix().rstrip("/")
     variants = _drive_case_variants(ws_posix)
+    ext_denies = ("/*", "/**", "?:/*", "?:/**", "?:\\*", "?:\\**", "../*", "../**")
 
     def _scoped(action: str) -> list[dict]:
-        rules = [
-            {"action": action, "resource": "*", "effect": "allow"},
-            {"action": action, "resource": "**", "effect": "allow"},
-            {"action": action, "resource": "/*", "effect": "deny"},
-            {"action": action, "resource": "/**", "effect": "deny"},
-            {"action": action, "resource": "?:/*", "effect": "deny"},
-            {"action": action, "resource": "?:/**", "effect": "deny"},
-            {"action": action, "resource": "?:\\*", "effect": "deny"},
-            {"action": action, "resource": "?:\\**", "effect": "deny"},
-            {"action": action, "resource": "../*", "effect": "deny"},
-            {"action": action, "resource": "../**", "effect": "deny"},
-        ]
+        rules = [{"action": action, "resource": p, "effect": "allow"} for p in ("*", "**")]
+        rules.extend({"action": action, "resource": p, "effect": "deny"} for p in ext_denies)
         for base in variants:
-            rules.append({"action": action, "resource": f"{base}/*", "effect": "allow"})
-            rules.append({"action": action, "resource": f"{base}/**", "effect": "allow"})
+            rules.extend([{"action": action, "resource": f"{base}/*", "effect": "allow"}, {"action": action, "resource": f"{base}/**", "effect": "allow"}])
         return rules
 
-    secret_denies = [
-        {"action": "read", "resource": "*.env", "effect": "deny"},
-        {"action": "read", "resource": "*.env.*", "effect": "deny"},
-        {"action": "read", "resource": "**/.env", "effect": "deny"},
-        {"action": "read", "resource": "**/.env.*", "effect": "deny"},
-        {"action": "read", "resource": "*.pem", "effect": "deny"},
-        {"action": "read", "resource": "**/*.pem", "effect": "deny"},
-        {"action": "read", "resource": "*id_rsa*", "effect": "deny"},
-        {"action": "read", "resource": "**/*id_rsa*", "effect": "deny"},
-        {"action": "read", "resource": "*.env.example", "effect": "allow"},
-        {"action": "read", "resource": "**/.env.example", "effect": "allow"},
-    ]
-    return {
-        "$schema": "https://opencode.ai/config.json",
-        "permissions": (
-            _scoped("read")
-            + secret_denies
-            + _scoped("edit")
-            + _scoped("glob")
-            + _scoped("grep")
-            + [
-                {"action": "webfetch", "resource": "*", "effect": "deny"},
-                {"action": "websearch", "resource": "*", "effect": "deny"},
-                {"action": "mcp", "resource": "*", "effect": "deny"},
-                {"action": "browser", "resource": "*", "effect": "deny"},
-            ]
-        ),
-    }
+    secret_denies = [{"action": "read", "resource": p, "effect": "deny"} for p in ("*.env", "*.env.*", "**/.env", "**/.env.*", "*.pem", "**/*.pem", "*id_rsa*", "**/*id_rsa*")]
+    secret_denies.extend({"action": "read", "resource": p, "effect": "allow"} for p in ("*.env.example", "**/.env.example"))
+    extra = [{"action": a, "resource": "*", "effect": "deny"} for a in ("webfetch", "websearch", "mcp", "browser")]
+    return {"$schema": "https://opencode.ai/config.json", "permissions": _scoped("read") + secret_denies + _scoped("edit") + _scoped("glob") + _scoped("grep") + extra}
 
 
 @contextmanager
 def opencode_worker_permissions(cwd: str | Path, cfg: dict | None = None):
     """Temporarily apply verified .opencode/opencode.jsonc permissions in cwd and restore cleanly in finally."""
-    c = cfg or {}
-    if not bool(c.get("opencode_permission_restrict", True)):
+    if not bool((cfg or {}).get("opencode_permission_restrict", True)):
         yield False
         return
     root = Path(cwd).resolve()
-    oc_dir = root / ".opencode"
-    cfg_file = oc_dir / "opencode.jsonc"
+    oc_dir, cfg_file = root / ".opencode", root / ".opencode" / "opencode.jsonc"
     policy = json.dumps(restricted_opencode_permissions(root), indent=2) + "\n"
     with _OPENCODE_CFG_LOCK:
         entry = _OPENCODE_CFG_ACTIVE.get(cfg_file)
         if entry is None:
-            existed_dir = oc_dir.exists()
             existed_file = cfg_file.is_file()
-            orig_bytes = cfg_file.read_bytes() if existed_file else None
-            entry = {
-                "count": 0,
-                "existed_dir": existed_dir,
-                "existed_file": existed_file,
-                "orig_bytes": orig_bytes,
-            }
+            entry = {"count": 0, "existed_dir": oc_dir.exists(), "existed_file": existed_file, "orig_bytes": cfg_file.read_bytes() if existed_file else None}
             _OPENCODE_CFG_ACTIVE[cfg_file] = entry
         entry["count"] += 1
         if entry["count"] == 1:
@@ -1016,26 +1012,18 @@ def resolve_tripwire_targets(workspace_root: str | Path, cfg: dict | None = None
     c = cfg or {}
     raw_list = c.get("tripwire_paths")
     items = list(DEFAULT_TRIPWIRE_PATHS) if raw_list is None else [str(x).strip() for x in (raw_list or []) if str(x).strip()]
-    ws_root = Path(workspace_root).resolve()
-    home = _safe_home_dir()
+    ws_root, home = Path(workspace_root).resolve(), _safe_home_dir()
     resolved: list[tuple[str, Path]] = []
     seen_labels: set[str] = set()
     for raw in items:
         label = raw.replace("\\", "/")
-        norm = label
-        target: Path | None = None
-        if norm.startswith("~/") or norm == "~":
-            if home is None:
-                continue
-            rel = norm[2:] if len(norm) > 2 else ""
-            target = (home / rel).resolve() if rel else home
-        elif norm.upper().startswith("%USERPROFILE%/") or norm.upper() == "%USERPROFILE%":
-            if home is None:
-                continue
-            rel = norm[len("%USERPROFILE%/") :] if len(norm) > len("%USERPROFILE%") else ""
-            target = (home / rel).resolve() if rel else home
+        upper = label.upper()
+        if label.startswith("~/") or label == "~":
+            target = ((home / label[2:]).resolve() if len(label) > 2 else home) if home else None
+        elif upper.startswith("%USERPROFILE%/") or upper == "%USERPROFILE%":
+            target = ((home / label[14:]).resolve() if len(label) > 13 else home) if home else None
         else:
-            p = Path(norm)
+            p = Path(label)
             target = p.resolve() if p.is_absolute() else (ws_root / p).resolve()
         if target is None or label in seen_labels:
             continue
@@ -1051,20 +1039,12 @@ def _stat_tripwire_target(target: Path) -> dict:
     except OSError:
         return {"exists": False, "kind": "missing", "mtime_ns": 0, "size": 0, "entries": {}}
     is_dir = bool(os.path.isdir(target)) if not target.is_symlink() else False
-    snap: dict = {
-        "exists": True,
-        "kind": "dir" if is_dir else ("symlink" if target.is_symlink() else "file"),
-        "mtime_ns": int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))),
-        "size": 0 if is_dir else int(st.st_size),
-        "entries": {},
-    }
+    snap = {"exists": True, "kind": "dir" if is_dir else ("symlink" if target.is_symlink() else "file"), "mtime_ns": int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))), "size": 0 if is_dir else int(st.st_size), "entries": {}}
     if not is_dir:
         return snap
-
     entries: dict[str, tuple[str, int, int]] = {}
     queue: list[tuple[Path, int]] = [(target, 0)]
-    max_entries = 400
-    while queue and len(entries) < max_entries:
+    while queue and len(entries) < 400:
         cur_dir, depth = queue.pop(0)
         try:
             with os.scandir(cur_dir) as it:
@@ -1072,17 +1052,12 @@ def _stat_tripwire_target(target: Path) -> dict:
         except OSError:
             continue
         for ch in children:
-            if len(entries) >= max_entries:
+            if len(entries) >= 400:
                 break
             try:
                 cst = ch.stat(follow_symlinks=False)
-                rel = Path(ch.path).relative_to(target).as_posix()
                 ch_dir = ch.is_dir(follow_symlinks=False)
-                entries[rel] = (
-                    "dir" if ch_dir else "file",
-                    int(getattr(cst, "st_mtime_ns", int(cst.st_mtime * 1e9))),
-                    0 if ch_dir else int(cst.st_size),
-                )
+                entries[Path(ch.path).relative_to(target).as_posix()] = ("dir" if ch_dir else "file", int(getattr(cst, "st_mtime_ns", int(cst.st_mtime * 1e9))), 0 if ch_dir else int(cst.st_size))
                 if ch_dir and depth < 3:
                     queue.append((Path(ch.path), depth + 1))
             except OSError:
@@ -1093,82 +1068,49 @@ def _stat_tripwire_target(target: Path) -> dict:
 
 def capture_tripwire_snapshot(workspace_root: str | Path, cfg: dict | None = None) -> dict[str, dict]:
     """Snapshot outside-workspace sensitive path metadata (NEVER opens or hashes contents)."""
-    out: dict[str, dict] = {}
-    for label, target in resolve_tripwire_targets(workspace_root, cfg):
-        out[label] = _stat_tripwire_target(target)
-    return out
+    return {label: _stat_tripwire_target(target) for label, target in resolve_tripwire_targets(workspace_root, cfg)}
 
 
 def diff_tripwire_snapshots(before: dict | None, after: dict | None) -> list[dict]:
     """Compare metadata-only tripwire snapshots and report any created/modified/deleted path."""
-    b_map = before or {}
-    a_map = after or {}
+    b_map, a_map = before or {}, after or {}
+    empty = {"exists": False, "kind": "missing", "mtime_ns": 0, "size": 0, "entries": {}}
     events: list[dict] = []
-    for label in sorted(set(b_map.keys()) | set(a_map.keys())):
-        b = b_map.get(label) or {"exists": False, "kind": "missing", "mtime_ns": 0, "size": 0, "entries": {}}
-        a = a_map.get(label) or {"exists": False, "kind": "missing", "mtime_ns": 0, "size": 0, "entries": {}}
-        safe_label = redact.redact_secrets(label)
+    for label in sorted(set(b_map) | set(a_map)):
+        b, a, sl = b_map.get(label) or empty, a_map.get(label) or empty, redact.redact_secrets(label)
         if not b.get("exists") and a.get("exists"):
-            events.append({"path": safe_label, "event": "created", "detail": str(a.get("kind") or "file")})
+            events.append({"path": sl, "event": "created", "detail": str(a.get("kind") or "file")})
+        elif b.get("exists") and not a.get("exists"):
+            events.append({"path": sl, "event": "deleted", "detail": str(b.get("kind") or "file")})
+        elif not b.get("exists") and not a.get("exists"):
             continue
-        if b.get("exists") and not a.get("exists"):
-            events.append({"path": safe_label, "event": "deleted", "detail": str(b.get("kind") or "file")})
-            continue
-        if not b.get("exists") and not a.get("exists"):
-            continue
-        if b.get("kind") != a.get("kind"):
-            events.append({"path": safe_label, "event": "modified", "detail": f"{b.get('kind')}->{a.get('kind')}"})
-            continue
-        if a.get("kind") == "dir":
-            be = b.get("entries") or {}
-            ae = a.get("entries") or {}
-            changed_children = [k for k in sorted(set(be.keys()) | set(ae.keys())) if be.get(k) != ae.get(k)]
-            if changed_children:
-                child_preview = ", ".join(redact.redact_secrets(c) for c in changed_children[:4])
-                events.append({"path": safe_label, "event": "modified", "detail": child_preview})
+        elif b.get("kind") != a.get("kind"):
+            events.append({"path": sl, "event": "modified", "detail": f"{b.get('kind')}->{a.get('kind')}"})
+        elif a.get("kind") == "dir":
+            be, ae = b.get("entries") or {}, a.get("entries") or {}
+            changed = [k for k in sorted(set(be) | set(ae)) if be.get(k) != ae.get(k)]
+            if changed:
+                events.append({"path": sl, "event": "modified", "detail": ", ".join(redact.redact_secrets(c) for c in changed[:4])})
             elif b.get("mtime_ns") != a.get("mtime_ns"):
-                events.append({"path": safe_label, "event": "modified", "detail": "directory mtime"})
+                events.append({"path": sl, "event": "modified", "detail": "directory mtime"})
         elif b.get("mtime_ns") != a.get("mtime_ns") or b.get("size") != a.get("size"):
-            events.append({"path": safe_label, "event": "modified", "detail": "metadata changed"})
+            events.append({"path": sl, "event": "modified", "detail": "metadata changed"})
     return events
 
 
-def apply_tamper_and_tripwire_comp(
-    comp: dict,
-    base_hashes: dict | None,
-    cur_hashes: dict | None,
-    tripwire_before: dict | None,
-    tripwire_after: dict | None,
-) -> tuple[list[str], list[dict]]:
+def apply_tamper_and_tripwire_comp(comp: dict, base_hashes: dict | None, cur_hashes: dict | None, tripwire_before: dict | None, tripwire_after: dict | None) -> tuple[list[str], list[dict]]:
     """Apply real-workspace tamper detection and external tripwire findings onto comp in place."""
-    tampered_files: list[str] = []
-    if base_hashes and cur_hashes is not None:
-        for rel in sorted(set(base_hashes.keys()) | set(cur_hashes.keys())):
-            if base_hashes.get(rel) != cur_hashes.get(rel):
-                tampered_files.append(redact.redact_secrets(rel))
+    tampered_files = [redact.redact_secrets(r) for r in sorted(set(base_hashes or {}) | set(cur_hashes or {})) if (base_hashes or {}).get(r) != (cur_hashes or {}).get(r)] if (base_hashes and cur_hashes is not None) else []
     if tampered_files:
-        t_list = tampered_files[:50]
-        comp["tamper_detected"] = True
-        comp["tampered_files"] = t_list
-        comp["tamper_warning"] = "Needs attention: worker modified the real workspace"
-        comp["overall"] = CompOverall.NEEDS_ATTENTION
-        comp["summary"] = redact.redact_secrets(
-            f"Needs attention: worker modified the real workspace ({len(t_list)} file(s): {', '.join(t_list[:5])}{'...' if len(t_list) > 5 else ''})"
-        )
-
+        tl = tampered_files[:50]
+        comp.update({"tamper_detected": True, "tampered_files": tl, "tamper_warning": "Needs attention: worker modified the real workspace", "overall": CompOverall.NEEDS_ATTENTION})
+        comp["summary"] = redact.redact_secrets(f"Needs attention: worker modified the real workspace ({len(tl)} file(s): {', '.join(tl[:5])}{'...' if len(tl) > 5 else ''})")
     trip_events = diff_tripwire_snapshots(tripwire_before, tripwire_after)
     if trip_events:
-        t_paths = [e["path"] for e in trip_events[:20]]
-        warn = redact.redact_secrets(f"Needs attention: worker touched {', '.join(t_paths[:5])}")
-        comp["tripwire_detected"] = True
-        comp["tripwire_touched"] = t_paths
-        comp["tripwire_events"] = trip_events[:20]
-        comp["tripwire_warning"] = warn
-        comp["overall"] = CompOverall.NEEDS_ATTENTION
-        if not tampered_files:
-            comp["summary"] = warn
-        else:
-            comp["summary"] = redact.redact_secrets(f"{comp['summary']}; {warn}")
+        tp = [e["path"] for e in trip_events[:20]]
+        warn = redact.redact_secrets(f"Needs attention: worker touched {', '.join(tp[:5])}")
+        comp.update({"tripwire_detected": True, "tripwire_touched": tp, "tripwire_events": trip_events[:20], "tripwire_warning": warn, "overall": CompOverall.NEEDS_ATTENTION})
+        comp["summary"] = warn if not tampered_files else redact.redact_secrets(f"{comp['summary']}; {warn}")
     return tampered_files, trip_events
 
 
@@ -1176,17 +1118,12 @@ def attach_tamper_and_tripwire_report(comp_report: dict, comp: dict) -> None:
     """Propagate tamper and tripwire warnings/risks into comp_report cleanly."""
     risks = list(comp_report.get("risks") or [])
     if comp.get("tamper_detected"):
-        t_list = list(comp.get("tampered_files") or [])
-        comp_report["tamper_detected"] = True
-        comp_report["tamper_warning"] = comp.get("tamper_warning") or "Needs attention: worker modified the real workspace"
-        comp_report["tampered_files"] = t_list
-        risks.insert(0, redact.redact_secrets(f"Needs attention: worker modified the real workspace: {', '.join(t_list[:10])}"))
+        tl = list(comp.get("tampered_files") or [])
+        comp_report.update({"tamper_detected": True, "tamper_warning": comp.get("tamper_warning") or "Needs attention: worker modified the real workspace", "tampered_files": tl})
+        risks.insert(0, redact.redact_secrets(f"Needs attention: worker modified the real workspace: {', '.join(tl[:10])}"))
     if comp.get("tripwire_detected"):
         tp = list(comp.get("tripwire_touched") or [])
-        tw = str(comp.get("tripwire_warning") or "Needs attention: worker touched sensitive path")
-        comp_report["tripwire_detected"] = True
-        comp_report["tripwire_warning"] = tw
-        comp_report["tripwire_touched"] = tp
+        comp_report.update({"tripwire_detected": True, "tripwire_warning": str(comp.get("tripwire_warning") or "Needs attention: worker touched sensitive path"), "tripwire_touched": tp})
         risks.insert(0, redact.redact_secrets(f"Needs attention: worker touched {', '.join(tp[:10])}"))
     if comp.get("tamper_detected") or comp.get("tripwire_detected"):
         comp_report["risks"] = risks[:12]

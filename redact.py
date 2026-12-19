@@ -59,6 +59,26 @@ _ASSIGN_RE = re.compile(
 
 
 _CFG_CACHE: tuple[int, int, tuple[str, ...]] = (-1, -1, DEFAULT_SECRET_ENV_NAMES)
+_RUNTIME_LOCK = threading.Lock()
+_RUNTIME_SECRETS: list[str] = []
+
+
+def register_runtime_secret(secret: str) -> None:
+    """Register an ephemeral per-launch secret (e.g. X-Orch-Token) with redact_secrets."""
+    s = str(secret or "").strip()
+    if len(s) < 8:
+        return
+    with _RUNTIME_LOCK:
+        if s in _RUNTIME_SECRETS:
+            _RUNTIME_SECRETS.remove(s)
+        _RUNTIME_SECRETS.append(s)
+        if len(_RUNTIME_SECRETS) > 64:
+            del _RUNTIME_SECRETS[:-64]
+
+
+def clear_runtime_secrets() -> None:
+    with _RUNTIME_LOCK:
+        _RUNTIME_SECRETS.clear()
 
 
 def _conservative_mask(raw: str) -> str:
@@ -198,6 +218,8 @@ def _mask_with_secrets(text: str | None, secrets: list[str]) -> str:
 
 def _all_secrets(extra_secrets: list[str] | None = None) -> list[str]:
     secrets = _passthrough_env_values()
+    with _RUNTIME_LOCK:
+        secrets.extend(_RUNTIME_SECRETS)
     if extra_secrets:
         secrets.extend(str(s) for s in extra_secrets if s and len(str(s)) > 4)
     return secrets

@@ -12,6 +12,22 @@
   const DEMO_MODE_PARAM = new URLSearchParams(window.location.search).get('mode') || '';
   const IS_DEMO = ['1', 'split', 'race', 'final', 'final_split', 'final_race', 'optimizer', 'optimizer_questions', 'reliability'].includes(DEMO_PARAM);
 
+  let _orchToken = '';
+  (function bootstrapOrchToken() {
+    try {
+      const h = String(window.location.hash || '');
+      const m = h.match(/(?:^#|&)token=([^&]+)/);
+      if (m && m[1]) {
+        _orchToken = decodeURIComponent(m[1]);
+        try { sessionStorage.setItem('orch_api_token', _orchToken); } catch (_) {}
+        const cleanUrl = window.location.pathname + window.location.search;
+        try { window.history.replaceState(null, '', cleanUrl); } catch (_) {}
+      } else {
+        try { _orchToken = sessionStorage.getItem('orch_api_token') || ''; } catch (_) {}
+      }
+    } catch (_) {}
+  })();
+
   const app = {
     state: null,
     outputTab: 'final',
@@ -207,6 +223,9 @@
         method,
         headers: { Accept: 'application/json', 'X-Orch-Tab': getTabId() },
       };
+      if (method !== 'GET' && _orchToken) {
+        init.headers['X-Orch-Token'] = _orchToken;
+      }
       if (payload !== undefined && method !== 'GET') {
         init.headers['Content-Type'] = 'application/json';
         init.body = JSON.stringify(payload || {});

@@ -182,21 +182,87 @@ class AgentOrchContractTests(unittest.TestCase):
                 self.assertEqual(cur_fail["run_state"], "Error")
 
     def test_origin_and_secret_safety(self) -> None:
+        import redact
+        import safety
+
         store = self._new_store()
-        app = ui_server.create_app(str(self.tmp), store=store)
+        tok = "test-launch-token-P13-987654321"
+        app = ui_server.create_app(str(self.tmp), store=store, auth_token=tok)
 
         with mock.patch.dict(os.environ, {"ANTIGRAVITY_CSRF_TOKEN": "secret-token-xyz-999"}):
             st, body = asyncio.run(_asgi_call(app, "GET", "/api/state"))
             self.assertEqual(st, 200)
-            self.assertNotIn("secret-token-xyz-999", json.dumps(body))
+            dump = json.dumps(body)
+            self.assertNotIn("secret-token-xyz-999", dump)
+            self.assertNotIn(tok, dump)
+            self.assertEqual(redact.redact_secrets(f"leak token={tok}"), "leak token=[REDACTED]")
 
-            st_bad, _ = asyncio.run(_asgi_call(app, "POST", "/api/stop", b"{}", {"Origin": "https://evil.test"}))
-            self.assertEqual(st_bad, 403)
+            # server.lock stores token user-only and preserves it on same-PID refresh
+            lock_info = safety.acquire_server_lock(self.tmp, port=7860, token=tok)
+            self.assertEqual(lock_info.get("token"), tok)
+            lock_refresh = safety.acquire_server_lock(self.tmp)
+            self.assertEqual(lock_refresh.get("port"), 7860)
+            self.assertEqual(lock_refresh.get("token"), tok)
+            self.assertNotIn(tok, json.dumps(store.get_state()))
 
-            st_null, _ = asyncio.run(_asgi_call(app, "POST", "/api/stop", b"{}", {"Origin": "null"}))
-            self.assertEqual(st_null, 403)
+            # SSE stream /api/events must not expose token either
+            async def _read_first_sse() -> str:
+                chunks: list[bytes] = []
+                sent = False
+                done_ev = asyncio.Event()
 
-            st_ok, _ = asyncio.run(_asgi_call(app, "POST", "/api/stop", b"{}", {"Origin": "http://127.0.0.1:7860"}))
+                async def _recv():
+                    nonlocal sent
+                    if not sent:
+                        sent = True
+                        return {"type": "http.request", "body": b"", "more_body": False}
+                    await done_ev.wait()
+                    return {"type": "http.disconnect"}
+
+                async def _send(msg):
+                    if msg["type"] == "http.response.body" and msg.get("body"):
+                        chunks.append(msg["body"])
+                        done_ev.set()
+
+                scope = {
+                    "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+                    "method": "GET", "scheme": "http", "path": "/api/events", "raw_path": b"/api/events",
+                    "query_string": b"", "headers": [(b"host", b"127.0.0.1:7860")],
+                    "client": ("127.0.0.1", 12345), "server": ("127.0.0.1", 7860),
+                }
+                task = asyncio.create_task(app(scope, _recv, _send))
+                await asyncio.wait_for(done_ev.wait(), timeout=3.0)
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                return b"".join(chunks).decode("utf-8", "replace")
+
+            sse_first = asyncio.run(_read_first_sse())
+            self.assertIn("run.state", sse_first)
+            self.assertNotIn(tok, sse_first)
+
+            # POST/DELETE require BOTH valid Origin AND valid X-Orch-Token
+            st_bad_org, _ = asyncio.run(_asgi_call(app, "POST", "/api/stop", b"{}", {"Origin": "https://evil.test", "X-Orch-Token": tok}))
+            self.assertEqual(st_bad_org, 403)
+
+            st_null_org, _ = asyncio.run(_asgi_call(app, "POST", "/api/stop", b"{}", {"Origin": "null", "X-Orch-Token": tok}))
+            self.assertEqual(st_null_org, 403)
+
+            st_no_org, _ = asyncio.run(_asgi_call(app, "POST", "/api/stop", b"{}", {"X-Orch-Token": tok}))
+            self.assertEqual(st_no_org, 403)
+
+            st_no_tok, _ = asyncio.run(_asgi_call(app, "POST", "/api/stop", b"{}", {"Origin": "http://127.0.0.1:7860"}))
+            self.assertEqual(st_no_tok, 403)
+
+            st_bad_tok, _ = asyncio.run(_asgi_call(app, "POST", "/api/stop", b"{}", {"Origin": "http://127.0.0.1:7860", "X-Orch-Token": "wrong-token"}))
+            self.assertEqual(st_bad_tok, 403)
+
+            st_del_no_tok, _ = asyncio.run(_asgi_call(app, "DELETE", "/api/agents/agent-1", b"", {"Origin": "http://127.0.0.1:7860"}))
+            self.assertEqual(st_del_no_tok, 403)
+
+            st_ok, _ = asyncio.run(_asgi_call(app, "POST", "/api/stop", b"{}", {"Origin": "http://127.0.0.1:7860", "X-Orch-Token": tok}))
             self.assertEqual(st_ok, 200)
 
     def test_trivial_and_ambiguous_inputs(self) -> None:

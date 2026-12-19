@@ -36,6 +36,11 @@ def _git(args: list[str], cwd: Path) -> subprocess.CompletedProcess:
 def _asgi(app, method: str, path: str, payload: dict | None = None):
     body = json.dumps(payload).encode("utf-8") if payload is not None else b""
     headers = [(b"host", b"127.0.0.1:7860")]
+    if method.upper() in ("POST", "DELETE", "PUT", "PATCH"):
+        headers.append((b"origin", b"http://127.0.0.1:7860"))
+        tok = getattr(getattr(app, "state", None), "orch_token", "")
+        if tok:
+            headers.append((b"x-orch-token", tok.encode("ascii")))
     if body:
         headers.append((b"content-type", b"application/json"))
     scope = {"type": "http", "asgi": {"version": "3.0"}, "method": method, "path": path, "query_string": b"", "headers": headers}

@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 from pathlib import Path
+import secrets
 import shutil
 import socket
 import subprocess
@@ -28,7 +29,7 @@ import session_store
 STATIC_DIR = Path(__file__).resolve().parent / "ui_static"
 
 
-def _check_origin(request: Request) -> JSONResponse | None:
+def _check_origin(request: Request, require_origin: bool = False) -> JSONResponse | None:
     host_hdr = request.headers.get("host")
     if host_hdr:
         hp = urlparse(f"http://{host_hdr}")
@@ -36,7 +37,9 @@ def _check_origin(request: Request) -> JSONResponse | None:
             return JSONResponse({"error": "Host rejected"}, status_code=403)
 
     origin = request.headers.get("origin")
-    if origin is None:
+    if origin is None or not origin.strip():
+        if require_origin:
+            return JSONResponse({"error": "Origin header required"}, status_code=403)
         return None
     p = urlparse(origin)
     host = (p.hostname or "").lower()
@@ -46,6 +49,30 @@ def _check_origin(request: Request) -> JSONResponse | None:
     if p.port and req_port and p.port != req_port:
         return JSONResponse({"error": "Origin port mismatch"}, status_code=403)
     return None
+
+
+class _OriginAndTokenMiddleware:
+    """Enforce localhost Host on all requests and valid Origin + X-Orch-Token on state-changing routes without buffering SSE."""
+
+    def __init__(self, app, auth_token: str) -> None:
+        self.app = app
+        self.auth_token = auth_token
+        self.state = app.state
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            req = Request(scope)
+            is_write = req.method in ("POST", "DELETE", "PUT", "PATCH")
+            if denied := _check_origin(req, require_origin=is_write):
+                await denied(scope, receive, send)
+                return
+            if is_write:
+                tok = req.headers.get("x-orch-token") or ""
+                if not secrets.compare_digest(tok, self.auth_token):
+                    res = JSONResponse({"error": "Missing or invalid X-Orch-Token"}, status_code=403)
+                    await res(scope, receive, send)
+                    return
+        await self.app(scope, receive, send)
 
 
 def _tab_id(request: Request) -> str:
@@ -67,9 +94,11 @@ async def _json_body(request: Request, max_bytes: int = 1048576) -> tuple[dict |
         return None, JSONResponse({"error": "Invalid JSON body"}, status_code=400)
 
 
-def create_app(default_cwd: str = ".", store: session_store.SessionStore | None = None) -> Starlette:
-    """Create Starlette application serving UI, SSE stream, and orchestration API."""
+def create_app(default_cwd: str = ".", store: session_store.SessionStore | None = None, auth_token: str | None = None):
+    """Create Starlette application serving UI, SSE stream, and authenticated localhost API."""
     st = store or session_store.SessionStore(default_cwd)
+    token = (auth_token or "").strip() or secrets.token_urlsafe(32)
+    redact.register_runtime_secret(token)
 
     async def index(request: Request):
         p = STATIC_DIR / "index.html"
@@ -594,7 +623,7 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
-    return Starlette(routes=[
+    inner = Starlette(routes=[
         Route("/", index),
         Route("/favicon.ico", favicon),
         Route("/static/{name}", static_file),
@@ -642,6 +671,8 @@ def create_app(default_cwd: str = ".", store: session_store.SessionStore | None 
         Route("/api/context/clear", post_context_clear, methods=["POST"]),
         Route("/api/context/upload", post_context_upload, methods=["POST"]),
     ])
+    inner.state.orch_token = token
+    return _OriginAndTokenMiddleware(inner, token)
 
 
 def _find_free_port(start_port: int = 7860) -> int:
@@ -675,11 +706,13 @@ def _open_app_window(url: str) -> None:
 def launch_ui(cwd: str = ".", port: int = 7860, open_window: bool = True) -> None:
     target = Path(cwd).expanduser().resolve()
     actual_port = _find_free_port(port)
-    safety.acquire_server_lock(target, port=actual_port)
+    token = secrets.token_urlsafe(32)
+    redact.register_runtime_secret(token)
+    safety.acquire_server_lock(target, port=actual_port, token=token)
     try:
-        app = create_app(str(target))
+        app = create_app(str(target), auth_token=token)
         if open_window:
-            t = threading.Timer(0.8, _open_app_window, args=[f"http://127.0.0.1:{actual_port}"])
+            t = threading.Timer(0.8, _open_app_window, args=[f"http://127.0.0.1:{actual_port}/#token={token}"])
             t.daemon = True
             t.start()
         uvicorn.run(app, host="127.0.0.1", port=actual_port, log_level="warning")

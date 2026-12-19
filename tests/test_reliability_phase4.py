@@ -29,6 +29,13 @@ import ui_server
 async def _asgi(app, method: str, path: str, payload: dict | None = None, headers: dict | None = None):
     body = json.dumps(payload).encode("utf-8") if payload is not None else b""
     hdrs = [(b"content-type", b"application/json")] if payload is not None else []
+    low_keys = {k.lower() for k in (headers or {})}
+    if method.upper() in ("POST", "DELETE", "PUT", "PATCH"):
+        if "origin" not in low_keys:
+            hdrs.append((b"origin", b"http://127.0.0.1:7860"))
+        tok = getattr(getattr(app, "state", None), "orch_token", "")
+        if tok and "x-orch-token" not in low_keys:
+            hdrs.append((b"x-orch-token", tok.encode("ascii")))
     for k, v in (headers or {}).items():
         hdrs.append((k.lower().encode("ascii"), v.encode("ascii")))
     raw_p, qs = (path.split("?", 1) if "?" in path else (path, ""))

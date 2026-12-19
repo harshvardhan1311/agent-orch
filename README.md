@@ -68,7 +68,7 @@ When enabled (`auto` or `always` in `config.yaml` or Brain Settings), an optiona
 
 ## Safety Model
 
-- **Localhost-only UI & API:** Binds to `127.0.0.1` and enforces `Origin` checks on browser requests.
+- **Localhost-only UI & API (`P1-3`):** Binds to `127.0.0.1`, generates a per-launch random `X-Orch-Token` passed to the browser via URL `#token=` fragment (immediately cleared into `sessionStorage`) and written with user-only permissions to `.agent-orch/server.lock` (`0o600` on POSIX, user-only DACL via `icacls` on Windows) for CLI/MCP clients, and requires both a valid `X-Orch-Token` AND a strict `http://127.0.0.1` / `localhost` `Origin` header on every `POST`/`DELETE` route (`GET /api/state` and `/api/events` SSE never include the token; `redact.py` masks it across all sinks). **Honest limit:** Any process already running as the same OS user can read `.agent-orch/server.lock` and issue authenticated localhost mutations.
 - **Path & Secret Protection:** Workspace file browsing/context APIs resolve symlinks inside the project root, block path traversal, and exclude sensitive files (`.env`, `*.pem`, `id_rsa`, etc.) by default. Secrets matching API key / CSRF patterns are redacted before reaching UI state or logs.
 - **No Unconfirmed Writes:** Drag-and-drop context uploads stay under `.orch/attachments/`. Workspace edits from Race or Split integration are applied only after explicit user confirmation.
 

@@ -34,7 +34,12 @@ def _git(cwd: Path, *args: str) -> str:
 
 async def _asgi(app, method: str, path: str, body: dict | None = None, headers: dict | None = None) -> tuple[int, dict]:
     raw_body = json.dumps(body).encode("utf-8") if body is not None else b""
-    hdrs: list[tuple[bytes, bytes]] = [(b"origin", b"http://127.0.0.1:7860")]
+    low_keys = {k.lower() for k in (headers or {})}
+    hdrs: list[tuple[bytes, bytes]] = [(b"origin", b"http://127.0.0.1:7860")] if "origin" not in low_keys else []
+    if method.upper() in ("POST", "DELETE", "PUT", "PATCH"):
+        tok = getattr(getattr(app, "state", None), "orch_token", "")
+        if tok and "x-orch-token" not in low_keys:
+            hdrs.append((b"x-orch-token", tok.encode("ascii")))
     if body is not None:
         hdrs.append((b"content-type", b"application/json"))
     for k, v in (headers or {}).items():

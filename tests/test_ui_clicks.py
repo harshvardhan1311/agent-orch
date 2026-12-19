@@ -198,10 +198,11 @@ class UIClickTests(unittest.TestCase):
 
         self.store = session_store.SessionStore(str(self.ws))
         self.port = _free_port()
-        app = ui_server.create_app(str(self.ws), store=self.store)
+        self.app = ui_server.create_app(str(self.ws), store=self.store)
+        self.auth_token = self.app.state.orch_token
         import uvicorn
 
-        cfg = uvicorn.Config(app, host="127.0.0.1", port=self.port, log_level="error")
+        cfg = uvicorn.Config(self.app, host="127.0.0.1", port=self.port, log_level="error")
         self.srv = uvicorn.Server(cfg)
         self.srv_thread = threading.Thread(target=self.srv.run, daemon=True)
         self.srv_thread.start()
@@ -286,8 +287,11 @@ class UIClickTests(unittest.TestCase):
 
     def test_interactive_ui_flows(self) -> None:
         self.cdp.send("Emulation.setDeviceMetricsOverride", {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False})
-        self.cdp.send("Page.navigate", {"url": f"http://127.0.0.1:{self.port}/"})
+        self.cdp.send("Page.navigate", {"url": f"http://127.0.0.1:{self.port}/#token={self.auth_token}"})
         self.cdp.wait_js("document.body && document.body.dataset.hydrated === 'live'")
+        self.assertEqual(self.cdp.eval_js("window.location.hash || ''"), "")
+        self.assertNotIn(self.auth_token, json.dumps(self.store.get_state()))
+        self.assertNotIn(self.auth_token, self.cdp.eval_js("document.body.innerText || ''"))
 
         # 1. Open and close #dir-modal
         self.cdp.eval_js("(() => { const s = document.getElementById('project-select'); s.value='__add__'; s.dispatchEvent(new Event('change')); })()")
@@ -427,7 +431,7 @@ class UIClickTests(unittest.TestCase):
 
     def test_optimizer_ui_flows(self) -> None:
         self.cdp.send("Emulation.setDeviceMetricsOverride", {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False})
-        self.cdp.send("Page.navigate", {"url": f"http://127.0.0.1:{self.port}/"})
+        self.cdp.send("Page.navigate", {"url": f"http://127.0.0.1:{self.port}/#token={self.auth_token}"})
         self.cdp.wait_js("document.body && document.body.dataset.hydrated === 'live'")
 
         # 1. Settings popover Optimizer mode toggle persists across page reload
@@ -496,7 +500,7 @@ class UIClickTests(unittest.TestCase):
 
     def test_reliability_phase5_clicks_and_xss(self) -> None:
         self.cdp.send("Emulation.setDeviceMetricsOverride", {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False})
-        self.cdp.send("Page.navigate", {"url": f"http://127.0.0.1:{self.port}/"})
+        self.cdp.send("Page.navigate", {"url": f"http://127.0.0.1:{self.port}/#token={self.auth_token}"})
         self.cdp.wait_js("document.body && document.body.dataset.hydrated === 'live'")
 
         # 1. Settings popover timeouts & resume_partial persist across reload
@@ -715,7 +719,7 @@ class UIClickTests(unittest.TestCase):
                 self.store._persist()
 
             self.cdp.send("Emulation.setDeviceMetricsOverride", {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False})
-            self.cdp.send("Page.navigate", {"url": f"http://127.0.0.1:{self.port}/"})
+            self.cdp.send("Page.navigate", {"url": f"http://127.0.0.1:{self.port}/#token={self.auth_token}"})
             self.cdp.wait_js("document.body && document.body.dataset.hydrated === 'live'")
 
             # (1) Switch project via top-bar dropdown -> cwd and agent count match ws2
