@@ -309,37 +309,8 @@ class StandaloneBrainAdapter(BrainAdapter):
         note = ""
         fallback_reason = ""
         used_llm = False
-        is_fake = active_prompt_fn is None and os.environ.get("ORCH_FAKE") == "1"
 
-        if is_fake:
-            used_llm = True
-            # Deterministic multi-section plan for E2E & local fake mode
-            target_a = [ctx_paths[0]] if ctx_paths else [files[0] if files else "app.py"]
-            target_b = [ctx_paths[1]] if len(ctx_paths) > 1 else (["tests/test_app.py"] if len(agents) > 1 else target_a)
-            fake_specs = [
-                ("Core Implementation", "Core", "fast", prompt, target_a, f'"{venv_py}" -m compileall -q .', []),
-                ("Verification & Checks", "Verifier", "fast", f"Verify and test: {prompt}", target_b, f'"{venv_py}" -m compileall -q .', [0]),
-            ]
-            for idx, (title, role, sec_tier, sub, tfiles, vcmd, dep_idxs) in enumerate(fake_specs[: len(agents)]):
-                a = agents[idx]
-                chosen = a.get("model") or "Auto"
-                eff = model_config.resolve_auto_model(role, sub, idx, reasoning_depth=r_depth, suggested_sections=s_secs, section_tier=sec_tier) if chosen == "Auto" else chosen
-                deps = [agents[d]["id"] for d in dep_idxs if d < idx]
-                parsed_rows.append({
-                    "id": a["id"],
-                    "title": title,
-                    "role": role,
-                    "tier": sec_tier,
-                    "agent_id": a["id"],
-                    "model": chosen,
-                    "resolved_model": eff,
-                    "subtask": sub + (f"\nContext: {', '.join(ctx_paths)}" if ctx_paths else ""),
-                    "target_files": list(a.get("target_files") or tfiles),
-                    "context_files": ctx_paths,
-                    "verify_cmd": vcmd,
-                    "depends_on": deps,
-                })
-        elif brain_model:
+        if brain_model:
             spec_prompt = (
                 "Split this coding goal into 2-3 scoped subtasks forming a dependency DAG.\n"
                 f"Workspace files:\n{chr(10).join(files) or '(empty)'}\n"
@@ -409,7 +380,7 @@ class StandaloneBrainAdapter(BrainAdapter):
             except Exception as exc:
                 fallback_reason = redact_secrets(str(exc)[:160]) or "Planner request failed."
                 note = f" (local planner fallback after error: {fallback_reason[:100]})"
-        elif not is_fake:
+        else:
             fallback_reason = "No Brain model configured."
 
         is_fallback = False

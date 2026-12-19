@@ -474,6 +474,80 @@ def _poll_proc(
         time.sleep(0.1)
 
 
+def _parse_planner_spec_prompt(prompt: str) -> tuple[str, list[str], list[str]] | None:
+    """Parse `(goal, workspace_files, attached_paths)` when prompt came from `StandaloneBrainAdapter.plan_prompt`."""
+    if not prompt.startswith("Split this coding goal into ") or "\nGoal: " not in prompt:
+        return None
+    header, tail = prompt.split("\nGoal: ", 1)
+    goal = tail.rsplit("\nOS: Windows.", 1)[0].strip() if "\nOS: Windows." in tail else tail.strip()
+    files_section = header.split("Workspace files:\n", 1)[1] if "Workspace files:\n" in header else ""
+    ctx_section = ""
+    if "\nAttached context:\n" in files_section:
+        files_section, ctx_section = files_section.split("\nAttached context:\n", 1)
+    ws_files = [
+        ln.strip()
+        for ln in files_section.splitlines()
+        if ln.strip() and ln.strip() != "(empty)"
+    ]
+    ctx_paths: list[str] = []
+    for ln in ctx_section.splitlines():
+        m = re.match(r"^---\s+(.+?)\s+---$", ln.strip())
+        if m:
+            cand = m.group(1).strip()
+            if cand and cand not in ctx_paths:
+                ctx_paths.append(cand)
+    return goal, ws_files, ctx_paths
+
+
+def fake_prompt_fn(
+    prompt: str,
+    cwd: str | Path = ".",
+    model: str = "",
+    timeout: int = 90,
+    cancel_event: threading.Event | None = None,
+    idle_timeout_sec: int = 120,
+) -> str:
+    """Deterministic `prompt_fn` double injected at `runner.run_prompt` when `ORCH_FAKE=1`."""
+    if cancel_event and cancel_event.is_set():
+        raise RuntimeError("Cancelled by user")
+    if lim := _match_fake_limit(model, prompt):
+        _, msg = _fake_limit_error_text(model, lim)
+        raise RuntimeError(msg)
+    if os.environ.get("ORCH_FAKE_PROMPT_FAIL") == "1":
+        raise RuntimeError("Fake OpenCode prompt failure")
+    if prompt.strip().startswith("Reply with OK"):
+        return "OK"
+    parsed = _parse_planner_spec_prompt(prompt)
+    if parsed is not None:
+        goal, ws_files, ctx_paths = parsed
+    else:
+        goal = prompt
+        ws_files = ["app.py"]
+        ctx_paths = []
+    target_a = [ctx_paths[0]] if ctx_paths else [ws_files[0] if ws_files else "app.py"]
+    target_b = [ctx_paths[1]] if len(ctx_paths) > 1 else ["tests/test_app.py"]
+    return json.dumps([
+        {
+            "title": "Core Implementation",
+            "role": "Core",
+            "tier": "fast",
+            "subtask": goal,
+            "target_files": target_a,
+            "verify_cmd": "python -m compileall -q .",
+            "depends_on": [],
+        },
+        {
+            "title": "Verification & Checks",
+            "role": "Verifier",
+            "tier": "fast",
+            "subtask": f"Verify and test: {goal}",
+            "target_files": target_b,
+            "verify_cmd": "python -m compileall -q .",
+            "depends_on": [0],
+        },
+    ])
+
+
 def run_prompt(
     prompt: str,
     cwd: str,
@@ -486,31 +560,14 @@ def run_prompt(
     if cancel_event and cancel_event.is_set():
         raise RuntimeError("Cancelled by user")
     if os.environ.get("ORCH_FAKE") == "1":
-        if lim := _match_fake_limit(model, prompt):
-            _, msg = _fake_limit_error_text(model, lim)
-            raise RuntimeError(msg)
-        if os.environ.get("ORCH_FAKE_PROMPT_FAIL") == "1":
-            raise RuntimeError("Fake OpenCode prompt failure")
-        return json.dumps([
-            {
-                "title": "Core Implementation",
-                "role": "Core",
-                "tier": "fast",
-                "subtask": f"Implement primary changes for: {prompt}",
-                "target_files": ["app.py"],
-                "verify_cmd": "python -m compileall -q .",
-                "depends_on": [],
-            },
-            {
-                "title": "Verification & Tests",
-                "role": "Verifier",
-                "tier": "fast",
-                "subtask": f"Verify changes for: {prompt}",
-                "target_files": ["tests/test_app.py"],
-                "verify_cmd": "python -m compileall -q .",
-                "depends_on": [0],
-            },
-        ])
+        return fake_prompt_fn(
+            prompt,
+            cwd=cwd,
+            model=model,
+            timeout=timeout,
+            cancel_event=cancel_event,
+            idle_timeout_sec=idle_timeout_sec,
+        )
     cfg = load_config()
     binary = shutil.which(cfg.get("opencode_bin", "opencode") or "opencode")
     if not binary or not model:

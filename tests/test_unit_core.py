@@ -775,6 +775,67 @@ class CoreUnitTests(unittest.TestCase):
         self.assertGreaterEqual(cur_p["degraded_count"], 1)
         self.assertTrue(any(d["source"] == "plan_engine" for d in cur_p["degraded"]))
 
+    def test_f_fake_planner_runs_real_pipeline_and_matches_injected_prompt_fn(self) -> None:
+        """Phase F (P2-6): ORCH_FAKE delegates at runner.run_prompt so fake mode matches injected prompt_fn cleanly."""
+        import brain_adapter
+        import failover
+
+        ws = self.tmp / "fake_planner_ws"
+        ws.mkdir()
+        (ws / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+        (ws / "notes.md").write_text("Spec details\n", encoding="utf-8")
+        agents = [
+            {"id": "agent-1", "slot": 1, "name": "Agent 1", "model": "Auto"},
+            {"id": "agent-2", "slot": 2, "name": "Agent 2", "model": "Auto"},
+        ]
+        ctx = [{"path": "notes.md", "name": "notes.md", "kind": "file", "size": 13}]
+        cfg = {
+            "tiers": {"brain": "m/primary", "fast": "google/gemini-3.5-flash-lite", "reasoning": "opencode/big-pickle"},
+            "chains": {"brain": ["m/primary", "m/backup"]},
+            "paid_providers": ["anthropic", "openai"],
+            "paid_provider_confirm": True,
+            "timeouts": {"brain": 15, "fast": 15, "reasoning": 15, "optimizer": 15},
+        }
+        try:
+            with unittest.mock.patch("runner.load_config", return_value=cfg):
+                with unittest.mock.patch.dict(os.environ, {"ORCH_FAKE": "1"}, clear=False):
+                    plan_fake = brain_adapter.StandaloneBrainAdapter().plan_prompt(
+                        "Build helper module in app.py", str(ws), "split", agents, "m/primary", context_items=ctx
+                    )
+                with unittest.mock.patch.dict(os.environ, {"ORCH_FAKE": "0"}, clear=False):
+                    plan_inj = brain_adapter.StandaloneBrainAdapter(prompt_fn=runner.fake_prompt_fn).plan_prompt(
+                        "Build helper module in app.py", str(ws), "split", agents, "m/primary", context_items=ctx
+                    )
+                self.assertEqual(plan_fake, plan_inj)
+                self.assertFalse(plan_fake["is_fallback"])
+                self.assertEqual(plan_fake["engine"], "Brain (model m/primary)")
+                self.assertEqual(len(plan_fake["rows"]), 2)
+                self.assertEqual(plan_fake["rows"][0]["target_files"], ["notes.md"])
+                self.assertEqual(plan_fake["rows"][1]["depends_on"], ["agent-1"])
+
+                # Real failover executes even under ORCH_FAKE=1
+                with unittest.mock.patch.dict(os.environ, {"ORCH_FAKE": "1"}, clear=False):
+                    plan_failover = brain_adapter.StandaloneBrainAdapter().plan_prompt(
+                        "Update app.py [FAKE_LIMIT=m/primary:rate_limit]",
+                        str(ws),
+                        "split",
+                        agents,
+                        "m/primary",
+                    )
+                self.assertFalse(plan_failover["is_fallback"])
+                self.assertEqual(plan_failover["engine"], "Brain (model m/backup)")
+
+                # Real fallback executes when ORCH_FAKE_PROMPT_FAIL=1 under ORCH_FAKE=1
+                with unittest.mock.patch.dict(os.environ, {"ORCH_FAKE": "1", "ORCH_FAKE_PROMPT_FAIL": "1"}, clear=False):
+                    plan_fb = brain_adapter.StandaloneBrainAdapter().plan_prompt(
+                        "Implement feature cleanly", str(ws), "split", agents, "m/primary"
+                    )
+                self.assertTrue(plan_fb["is_fallback"])
+                self.assertEqual(plan_fb["engine"], "local fallback")
+                self.assertEqual(len(plan_fb["rows"]), 1)
+        finally:
+            failover.clear_cooldowns()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
