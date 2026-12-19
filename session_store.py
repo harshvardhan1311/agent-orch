@@ -195,6 +195,7 @@ class SessionStore:
         self._closed = False
         self._threads: set[threading.Thread] = set()
         self._seen_cb_errors: set[str] = set()
+        self._seq_floor = 0
         sandbox.warn_if_home_git_repo(_LOG)
         if not _ATEXIT_REGISTERED:
             atexit.register(safety.release_all_held_locks)
@@ -407,6 +408,8 @@ class SessionStore:
                         if "running" in str(data["brain"].get("review_status") or "").lower() or "optimiz" in str(data["brain"].get("review_status") or "").lower() or "review" in str(data["brain"].get("review_status") or "").lower():
                             data["brain"]["review_status"] = "Interrupted by restart"
                     data["is_git_repo"] = fs_utils.validate_directory(str(self.cwd)).get("is_git_repo", False)
+                    self._seq_floor = max(int(getattr(self, "_seq_floor", 0) or 0), int(data.get("state_seq") or 0))
+                    data["state_seq"] = self._seq_floor
                     return data
             except (OSError, ValueError, TypeError):
                 pass
@@ -415,7 +418,9 @@ class SessionStore:
     def _persist(self) -> None:
         if self._closed or not self.cwd.is_dir():
             return
-        self._state["state_seq"] = int(self._state.get("state_seq") or 0) + 1
+        next_seq = max(int(self._state.get("state_seq") or 0), int(getattr(self, "_seq_floor", 0) or 0)) + 1
+        self._state["state_seq"] = next_seq
+        self._seq_floor = next_seq
         fp = self._state_file()
         fp.parent.mkdir(parents=True, exist_ok=True)
         tmp = fp.with_suffix(f".{uuid.uuid4().hex[:6]}.tmp")
@@ -864,7 +869,7 @@ class SessionStore:
             "run_id": "demo0001",
             "project_name": self.cwd.name,
             "cwd": str(self.cwd),
-            "is_git_repo": True,
+            "is_git_repo": True, "state_seq": 1,
             "run_state": run_state,
             "run_started_at": time.time() - 42,
             "limits": safety.runtime_limits(runner.load_config()),

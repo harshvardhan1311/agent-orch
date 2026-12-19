@@ -47,15 +47,29 @@
     try { window.localStorage.setItem(key, val); } catch (_) {}
   }
 
-  function adoptPostState(nextState) {
-    if (!nextState) return;
+  function isValidStateObj(obj, requireSeq = true) {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+    if (typeof obj.cwd !== 'string' || !Array.isArray(obj.agents)) return false;
+    if (!obj.brain || typeof obj.brain !== 'object' || !obj.output || typeof obj.output !== 'object') return false;
+    if (requireSeq && typeof obj.state_seq !== 'number') return false;
+    return true;
+  }
+
+  function adoptPostState(nextState, opts = {}) {
+    if (!isValidStateObj(nextState, !opts.allowReset)) return false;
     const cur = app.state;
-    if (cur && cur.cwd === nextState.cwd && cur.run_id === nextState.run_id) {
-      const curSeq = Number(cur.state_seq || 0);
-      const nextSeq = Number(nextState.state_seq || 0);
-      if (nextSeq > 0 && curSeq > nextSeq) return;
+    if (!opts.allowReset && cur && typeof cur.state_seq === 'number' && typeof nextState.state_seq === 'number') {
+      const curSeq = Number(cur.state_seq);
+      const nextSeq = Number(nextState.state_seq);
+      if (nextSeq < curSeq) return false;
+      if (cur.cwd === nextState.cwd && cur.run_id === nextState.run_id && nextSeq === curSeq) return false;
     }
     app.state = nextState;
+    return true;
+  }
+
+  function isStaleSse(d) {
+    return Boolean(app.state && d && typeof d.state_seq === 'number' && Number(d.state_seq) < Number(app.state.state_seq || 0));
   }
 
   function noteSseSeq(d) {
@@ -159,7 +173,34 @@
     scheduleTimer(remaining);
   }
 
-  async function apiJson(method, url, payload, triggerBtn) {
+  function _routeStateMode(url, payload) {
+    const clean = String(url || '').split('?')[0];
+    if (
+      clean === '/api/project/init-git'
+      || clean === '/api/context/upload'
+      || /^\/api\/agents\/[^/]+\/restore$/.test(clean)
+      || /^\/api\/agents\/[^/]+$/.test(clean)
+      || clean === '/api/agents/restore'
+    ) {
+      return 'wrapped';
+    }
+    if (
+      clean === '/api/models'
+      || clean.startsWith('/api/fs/')
+      || clean === '/api/project/remove-recent'
+      || clean.startsWith('/api/output/apply')
+      || clean === '/api/output/save'
+      || clean === '/api/agent/add'
+      || /^\/api\/agent\/[^/]+\/(rename|model|scope|subtask|timeout|verify-cmd)$/.test(clean)
+      || (clean === '/api/brain/config' && payload && payload.action === 'handoff')
+    ) {
+      return 'none';
+    }
+    if (clean.startsWith('/api/')) return 'direct';
+    return 'none';
+  }
+
+  async function apiJson(method, url, payload, triggerBtn, opts = {}) {
     if (triggerBtn) triggerBtn.disabled = true;
     try {
       const init = {
@@ -171,9 +212,38 @@
         init.body = JSON.stringify(payload || {});
       }
       const res = await fetch(url, init);
-      const data = await res.json().catch(() => ({}));
+      const rawTxt = await res.text();
+      let data = null;
+      if (rawTxt) {
+        try {
+          data = JSON.parse(rawTxt);
+        } catch (_) {
+          if (!res.ok) {
+            throw Object.assign(new Error(`Request failed (${res.status})`), { status: res.status, data: {} });
+          }
+          throw Object.assign(new Error('Malformed server response (invalid JSON)'), { status: res.status, data: null });
+        }
+      } else {
+        data = res.ok ? null : {};
+      }
       if (!res.ok) {
-        throw Object.assign(new Error(redactText(data.error || `Request failed (${res.status})`)), { status: res.status, data });
+        const errObj = (data && typeof data === 'object' && !Array.isArray(data)) ? data : {};
+        throw Object.assign(new Error(redactText(errObj.error || `Request failed (${res.status})`)), { status: res.status, data: errObj });
+      }
+      if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        throw new Error('Malformed server response');
+      }
+      const stateMode = opts.stateMode || _routeStateMode(url, payload);
+      if (stateMode === 'direct') {
+        if (!isValidStateObj(data, !opts.allowReset)) {
+          throw new Error('Malformed state response from server');
+        }
+        adoptPostState(data, opts);
+      } else if (stateMode === 'wrapped') {
+        if (!isValidStateObj(data.state, !opts.allowReset)) {
+          throw new Error('Malformed state response from server');
+        }
+        adoptPostState(data.state, opts);
       }
       return data;
     } finally {
@@ -181,9 +251,9 @@
     }
   }
 
-  const postJson = (url, payload, btn) => apiJson('POST', url, payload, btn);
-  const deleteJson = (url, btn) => apiJson('DELETE', url, undefined, btn);
-  const getJson = (url) => apiJson('GET', url);
+  const postJson = (url, payload, btn, opts) => apiJson('POST', url, payload, btn, opts);
+  const deleteJson = (url, btn, opts) => apiJson('DELETE', url, undefined, btn, opts);
+  const getJson = (url, opts) => apiJson('GET', url, undefined, undefined, opts);
 
   function showError(msg, nextAction) {
     const safeMsg = redactText(msg);
@@ -398,15 +468,19 @@
           statusRow.appendChild(C.makeStatusChip('fail', data.error || 'Invalid directory'));
           openBtn.disabled = true;
         } else {
-          openBtn.disabled = false;
-          statusRow.appendChild(C.makeStatusChip(data.is_git_repo ? 'ok' : 'warn', data.is_git_repo ? 'Git repo' : 'Not a git repo (copy sandbox)'));
-          if (!data.is_git_repo) {
+          openBtn.disabled = Boolean(data.is_home);
+          if (data.is_home) {
+            statusRow.appendChild(C.makeStatusChip('warn', 'Home folder (choose a subfolder)'));
+          } else {
+            statusRow.appendChild(C.makeStatusChip(data.is_git_repo ? 'ok' : 'warn', data.is_git_repo ? 'Git repo' : 'Not a git repo (copy sandbox)'));
+          }
+          if (!data.is_git_repo && !data.is_home) {
             const initBtn = C.make('button', 'btn btn-xs btn-primary', 'Initialize git');
             initBtn.type = 'button';
             initBtn.addEventListener('click', async () => {
               try {
-                const res = await postJson('/api/project/init-git', { cwd: data.path }, initBtn);
-                if (res.state) { app.state = res.state; renderAll(); }
+                await postJson('/api/project/init-git', { cwd: data.path }, initBtn);
+                renderAll();
                 toast('Initialized git repository');
                 loadDir(data.path);
               } catch (err) {
@@ -504,10 +578,10 @@
 
     async function switchProject(targetPath, btn) {
       try {
-        app.state = await postJson('/api/project', { cwd: targetPath }, btn);
+        await postJson('/api/project', { cwd: targetPath }, btn);
         closeDirModal();
         renderAll();
-        toast(`Switched project to ${app.state.project_name}`);
+        toast(`Switched project to ${app.state?.project_name || ''}`);
       } catch (err) {
         showError(err.message, 'Check path permissions');
       }
@@ -1033,7 +1107,7 @@
           if (!txt) { showError('Edited prompt cannot be empty'); return; }
           try {
             app.optimizerEditing = false;
-            adoptPostState(await postJson('/api/optimizer/replan', { prompt: txt }, saveBtn));
+            await postJson('/api/optimizer/replan', { prompt: txt }, saveBtn);
             renderAll();
             toast('Re-planning from edited prompt...');
           } catch (err) { showError(err.message); }
@@ -1057,7 +1131,7 @@
         useOrigBtn.title = 'Re-run Brain planner with the raw unmodified prompt';
         useOrigBtn.addEventListener('click', async () => {
           try {
-            adoptPostState(await postJson('/api/optimizer/replan', { use_original: true }, useOrigBtn));
+            await postJson('/api/optimizer/replan', { use_original: true }, useOrigBtn);
             renderAll();
             toast('Re-planning from original prompt...');
           } catch (err) { showError(err.message); }
@@ -1335,7 +1409,7 @@
         hBtn.title = `Click to switch comparison mode to ${modeLbl} (advisory hint only)`;
         hBtn.addEventListener('click', async () => {
           try {
-            app.state = await postJson('/api/comp/mode', { mode: sugMode }, hBtn);
+            await postJson('/api/comp/mode', { mode: sugMode }, hBtn);
             renderTopbar();
             renderOutput();
             toast(`Switched mode to ${modeLbl}`);
@@ -1408,7 +1482,7 @@
             if (String(v || '').trim()) payloadAns[k] = v;
           });
           try {
-            adoptPostState(await postJson('/api/optimizer/answer', { answers: payloadAns }, submitBtn));
+            await postJson('/api/optimizer/answer', { answers: payloadAns }, submitBtn);
             app.optimizerAnswers = {};
             renderAll();
           } catch (err) { showError(err.message); }
@@ -1420,7 +1494,7 @@
         assumpBtn.title = assumpList.length ? `Assumptions: ${assumpList.join('; ')}` : 'Proceed using default assumptions';
         assumpBtn.addEventListener('click', async () => {
           try {
-            adoptPostState(await postJson('/api/optimizer/answer', { proceed_with_assumptions: true }, assumpBtn));
+            await postJson('/api/optimizer/answer', { proceed_with_assumptions: true }, assumpBtn);
             app.optimizerAnswers = {};
             renderAll();
           } catch (err) { showError(err.message); }
@@ -1466,7 +1540,7 @@
             rpBtn.disabled = lockedOther;
             rpBtn.addEventListener('click', async () => {
               try {
-                adoptPostState(await postJson('/api/plan/retry', {}, rpBtn));
+                await postJson('/api/plan/retry', {}, rpBtn);
                 renderAll();
                 toast('Retrying Brain planner...');
               } catch (err) { showError(err.message); }
@@ -1483,7 +1557,7 @@
             editBtn.type = 'button';
             editBtn.addEventListener('click', async () => {
               try {
-                app.state = await postJson('/api/plan/edit', {}, editBtn);
+                await postJson('/api/plan/edit', {}, editBtn);
                 renderAll();
               } catch (err) { showError(err.message); }
             });
@@ -1524,7 +1598,7 @@
               seqBtn.type = 'button';
               seqBtn.addEventListener('click', async () => {
                 try {
-                  app.state = await postJson('/api/plan/fix-overlap', { kind: 'sequence', agent_a: ov.agent_a, agent_b: ov.agent_b }, seqBtn);
+                  await postJson('/api/plan/fix-overlap', { kind: 'sequence', agent_a: ov.agent_a, agent_b: ov.agent_b }, seqBtn);
                   renderAll();
                   toast('Updated plan dependency order');
                 } catch (err) { showError(err.message); }
@@ -1533,7 +1607,7 @@
               mergeBtn.type = 'button';
               mergeBtn.addEventListener('click', async () => {
                 try {
-                  app.state = await postJson('/api/plan/fix-overlap', { kind: 'merge', agent_a: ov.agent_a, agent_b: ov.agent_b }, mergeBtn);
+                  await postJson('/api/plan/fix-overlap', { kind: 'merge', agent_a: ov.agent_a, agent_b: ov.agent_b }, mergeBtn);
                   renderAll();
                   toast('Merged overlapping plan sections');
                 } catch (err) { showError(err.message); }
@@ -1603,7 +1677,7 @@
               apvBtn.type = 'button';
               apvBtn.addEventListener('click', async () => {
                 try {
-                  app.state = await postJson('/api/verify/approve', { command: row.verify_cmd }, apvBtn);
+                  await postJson('/api/verify/approve', { command: row.verify_cmd }, apvBtn);
                   renderAll();
                   toast('Approved command for project');
                 } catch (err) { showError(err.message); }
@@ -1626,8 +1700,7 @@
           else if (hasUnapprovedVerify) appBtn.title = 'Approve custom verify command(s) first';
           appBtn.addEventListener('click', async () => {
             const doApprove = async (confirmPaid) => {
-              const nextState = await postJson('/api/plan/approve', { rows: editedRows, auto_approve: st.auto_approve, confirm_paid: Boolean(confirmPaid) }, appBtn);
-              adoptPostState(nextState);
+              await postJson('/api/plan/approve', { rows: editedRows, auto_approve: st.auto_approve, confirm_paid: Boolean(confirmPaid) }, appBtn);
               renderAll();
             };
             try {
@@ -1691,7 +1764,7 @@
       del.setAttribute('aria-label', `Remove context ${item.path}`);
       del.addEventListener('click', async () => {
         try {
-          app.state = await postJson('/api/context/detach', { path: item.path }, del);
+          await postJson('/api/context/detach', { path: item.path }, del);
           renderContextTray();
         } catch (err) { showError(err.message); }
       });
@@ -2220,16 +2293,14 @@
   async function handleRemoveAgent(agent, btn) {
     const execRemove = async () => {
       try {
-        const res = await deleteJson(`/api/agents/${encodeURIComponent(agent.id)}`, btn);
-        app.state = res.state || app.state;
+        await deleteJson(`/api/agents/${encodeURIComponent(agent.id)}`, btn);
         if (app.maximizedAgentId === agent.id) app.maximizedAgentId = null;
         if (app.swappedIntoA3 === agent.id) app.swappedIntoA3 = null;
         renderAll();
         toast(`Removed ${agent.name}`, {
           duration: 8000,
           onUndo: async () => {
-            const u = await postJson(`/api/agents/${encodeURIComponent(agent.id)}/restore`, {});
-            if (u.state) app.state = u.state;
+            await postJson(`/api/agents/${encodeURIComponent(agent.id)}/restore`, {});
             renderAll();
             toast(`Restored ${agent.name}`);
           },
@@ -2416,7 +2487,7 @@
       onRetryAgent: (aid, fb, btn, opts) => retrySingleAgent(aid, fb, btn, opts),
       onSelectWinner: async (aid, btn) => {
         try {
-          app.state = await postJson('/api/comp/mode', { mode: 'race', select_winner: aid }, btn);
+          await postJson('/api/comp/mode', { mode: 'race', select_winner: aid }, btn);
           renderAll();
           toast('Selected Race winner and sent to Brain; click Apply to workspace when ready.');
         } catch (err) {
@@ -2425,7 +2496,7 @@
       },
       onResolveConflict: async (path, choice, btn) => {
         try {
-          app.state = await postJson('/api/comp/resolve', { path, choice }, btn);
+          await postJson('/api/comp/resolve', { path, choice }, btn);
           renderAll();
           toast(`Resolved ${path} (${choice})`);
         } catch (err) {
@@ -2475,9 +2546,8 @@
       app.state.brain.original_prompt = text;
     }
     try {
-      const res = await postJson('/api/task', { prompt: text, auto_approve: app.state?.auto_approve }, btn);
+      await postJson('/api/task', { prompt: text, auto_approve: app.state?.auto_approve }, btn);
       if (explicitPrompt === undefined && input) input.value = '';
-      adoptPostState(res);
       renderAll();
     } catch (err) {
       showError(err.message, 'Edit prompt and resend');
@@ -2490,8 +2560,7 @@
     if (!agentId) return;
     const payload = Object.assign({ feedback: feedback || '' }, extraOpts || {});
     const execRetry = async () => {
-      const res = await postJson(`/api/agent/${encodeURIComponent(agentId)}/retry`, payload, triggerBtn);
-      adoptPostState(res);
+      await postJson(`/api/agent/${encodeURIComponent(agentId)}/retry`, payload, triggerBtn);
       renderAll();
       toast(`Retrying ${agentId}...`);
     };
@@ -2550,7 +2619,7 @@
     hideAtMenu();
     input.focus();
     try {
-      app.state = await postJson('/api/context/attach', { paths: [relPath] });
+      await postJson('/api/context/attach', { paths: [relPath] });
       renderContextTray();
     } catch (err) {
       showError(err.message);
@@ -2662,9 +2731,7 @@
     }
     if (refreshLink) params.push('refresh=1');
     const qs = params.length ? `?${params.join('&')}` : '';
-    const res = await fetch(`/api/state${qs}`, { headers: { Accept: 'application/json' } });
-    if (!res.ok) throw new Error(`Failed to load state (${res.status})`);
-    app.state = await res.json();
+    await getJson(`/api/state${qs}`, { allowReset: IS_DEMO || !app.state });
     if (app.state.output && app.state.output.active_tab) {
       app.outputTab = app.state.output.active_tab;
     }
@@ -2713,7 +2780,7 @@
 
     es.addEventListener('run.state', (ev) => {
       const d = JSON.parse(ev.data || '{}');
-      if (!app.state) return;
+      if (!app.state || isStaleSse(d)) return;
       noteSseSeq(d);
       app.state.run_state = d.run_state || app.state.run_state;
       if (d.run_started_at !== undefined) app.state.run_started_at = d.run_started_at;
@@ -2927,8 +2994,7 @@
           try {
             const buf = await f.arrayBuffer();
             const b64 = arrayBufferToBase64(buf);
-            const res = await postJson('/api/context/upload', { filename: f.name, content_b64: b64 });
-            if (res.state) app.state = res.state;
+            await postJson('/api/context/upload', { filename: f.name, content_b64: b64 });
             renderContextTray();
             toast(`Attached ${f.name} to Context`);
           } catch (err) {
@@ -2940,7 +3006,7 @@
 
     $('context-clear-btn')?.addEventListener('click', async () => {
       try {
-        app.state = await postJson('/api/context/clear', {}, $('context-clear-btn'));
+        await postJson('/api/context/clear', {}, $('context-clear-btn'));
         renderContextTray();
         toast('Cleared attached context');
       } catch (err) { showError(err.message); }
@@ -2957,9 +3023,9 @@
             const existing = new Set(cur);
             const toAdd = paths.filter((p) => !existing.has(p));
             const toRemove = cur.filter((p) => !paths.includes(p));
-            if (toAdd.length) app.state = await postJson('/api/context/attach', { paths: toAdd }, btn);
+            if (toAdd.length) await postJson('/api/context/attach', { paths: toAdd }, btn);
             for (const rem of toRemove) {
-              app.state = await postJson('/api/context/detach', { path: rem }, btn);
+              await postJson('/api/context/detach', { path: rem }, btn);
             }
             renderContextTray();
           } catch (err) { showError(err.message); }
@@ -2976,10 +3042,11 @@
       }
       if (!val) return;
       try {
-        app.state = await postJson('/api/project', { cwd: val });
+        await postJson('/api/project', { cwd: val });
         renderAll();
-        toast(`Switched project to ${app.state.project_name}`);
+        toast(`Switched project to ${app.state?.project_name || ''}`);
       } catch (err) {
+        renderAll();
         showError(err.message, 'Choose another directory');
       }
     });
@@ -2987,7 +3054,7 @@
     qa('[data-comp]').forEach((btn) => btn.addEventListener('click', async () => {
       const mode = btn.getAttribute('data-comp');
       try {
-        app.state = await postJson('/api/comp/mode', { mode }, btn);
+        await postJson('/api/comp/mode', { mode }, btn);
         renderTopbar();
         renderOutput();
       } catch (err) {
@@ -2998,7 +3065,7 @@
     $('add-agent-btn')?.addEventListener('click', async () => {
       try {
         const res = await postJson('/api/agent/add', {}, $('add-agent-btn'));
-        if (res.agent) app.state.agents.push(res.agent);
+        if (res.agent && !app.state.agents.some((a) => a.id === res.agent.id)) app.state.agents.push(res.agent);
         renderAgents();
         toast(`${res.agent?.name || 'Agent'} added`);
       } catch (err) {
@@ -3007,7 +3074,7 @@
     });
 
     $('stop-all-btn')?.addEventListener('click', () => {
-      postJson('/api/stop', {}, $('stop-all-btn')).then((st) => { app.state = st; renderAll(); toast('Stopped active tasks'); }).catch((e) => showError(e.message));
+      postJson('/api/stop', {}, $('stop-all-btn')).then(() => { renderAll(); toast('Stopped active tasks'); }).catch((e) => showError(e.message));
     });
 
     $('theme-toggle')?.addEventListener('click', () => {
@@ -3021,19 +3088,21 @@
 
     $('brain-mode-select')?.addEventListener('change', async (e) => {
       try {
-        app.state = await postJson('/api/brain/config', { mode: e.target.value });
+        await postJson('/api/brain/config', { mode: e.target.value });
         renderAll();
       } catch (err) {
+        renderAll();
         showError(err.message, 'Retry Brain mode change');
       }
     });
 
     $('brain-model-select')?.addEventListener('change', async (e) => {
       try {
-        app.state = await postJson('/api/brain/config', { model: e.target.value });
+        await postJson('/api/brain/config', { model: e.target.value });
         renderBrainPane();
-        toast(`Brain model set to ${e.target.value}`);
+        toast(`Brain model set to ${app.state?.brain?.model || e.target.value}`);
       } catch (err) {
+        renderBrainPane();
         showError(err.message, 'Retry model change');
       }
     });
@@ -3068,7 +3137,7 @@
     $('auto-approve-switch')?.addEventListener('click', async () => {
       try {
         const next = !app.state?.auto_approve;
-        app.state = await postJson('/api/brain/config', { auto_approve: next }, $('auto-approve-switch'));
+        await postJson('/api/brain/config', { auto_approve: next }, $('auto-approve-switch'));
         renderBrainPane();
       } catch (err) { showError(err.message); }
     });
@@ -3076,7 +3145,7 @@
     $('auto-retry-switch')?.addEventListener('click', async () => {
       try {
         const next = !app.state?.auto_retry;
-        app.state = await postJson('/api/brain/config', { auto_retry: next }, $('auto-retry-switch'));
+        await postJson('/api/brain/config', { auto_retry: next }, $('auto-retry-switch'));
         renderBrainPane();
       } catch (err) { showError(err.message); }
     });
@@ -3086,7 +3155,7 @@
         const mode = btn.getAttribute('data-opt-mode');
         if (!mode) return;
         try {
-          app.state = await postJson('/api/brain/config', { optimizer_mode: mode }, btn);
+          await postJson('/api/brain/config', { optimizer_mode: mode }, btn);
           renderBrainPane();
           toast(`Optimizer mode: ${mode}`);
         } catch (err) { showError(err.message, 'Retry optimizer setting'); }
@@ -3098,7 +3167,7 @@
         const num = Number(e.target.value);
         try {
           const body = isIdle ? { idle_timeout_sec: num } : { timeouts: { [key]: num } };
-          app.state = await postJson('/api/brain/config', body, $(id));
+          await postJson('/api/brain/config', body, $(id));
           renderBrainPane();
           toast(`Updated timeout setting`);
         } catch (err) { showError(err.message); }
@@ -3109,7 +3178,7 @@
     bindTimeoutSel('set-timeout-idle', 'idle_timeout_sec', true);
     $('set-resume-partial')?.addEventListener('change', async (e) => {
       try {
-        app.state = await postJson('/api/brain/config', { resume_partial: e.target.value }, $('set-resume-partial'));
+        await postJson('/api/brain/config', { resume_partial: e.target.value }, $('set-resume-partial'));
         renderBrainPane();
         toast(`Partial work policy: ${e.target.value}`);
       } catch (err) { showError(err.message); }
@@ -3133,7 +3202,7 @@
 
     $('brain-resend-btn')?.addEventListener('click', async () => {
       try {
-        adoptPostState(await postJson('/api/brain/resend', {}, $('brain-resend-btn')));
+        await postJson('/api/brain/resend', {}, $('brain-resend-btn'));
         renderBrainPane();
         toast('Resent verdict to Brain...');
       } catch (err) { showError(err.message); }
@@ -3141,7 +3210,7 @@
 
     $('brain-recheck-btn')?.addEventListener('click', async () => {
       try {
-        app.state = await postJson('/api/brain/config', { mode: 'auto', simulate_unlink: false }, $('brain-recheck-btn'));
+        await postJson('/api/brain/config', { mode: 'auto', simulate_unlink: false }, $('brain-recheck-btn'));
         renderAll();
       } catch (err) {
         showError(err.message, 'Antigravity still unavailable');

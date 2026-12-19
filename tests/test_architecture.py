@@ -85,6 +85,12 @@ class ArchitectureGuardTests(unittest.TestCase):
         cli_top_imps = _imported_modules(ROOT / "cli.py", top_level_only=True)
         self.assertNotIn("ui_server", cli_top_imps, "cli.py must lazy-import ui_server so `orch workers` works lightly")
 
+    def test_ui_state_single_monotonic_assignment(self) -> None:
+        import re
+        js_txt = (ROOT / "ui_static" / "app.js").read_text(encoding="utf-8")
+        hits = re.findall(r"\bapp\.state\s*=(?!=)", js_txt)
+        self.assertEqual(len(hits), 1, f"Expected exactly 1 app.state assignment (inside adoptPostState), found {len(hits)}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

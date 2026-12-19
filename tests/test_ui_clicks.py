@@ -145,6 +145,34 @@ class _CDP:
             time.sleep(0.05)
         raise AssertionError(f"Timed out waiting for JS condition: {expr}")
 
+    def pump_events(self, wait_sec: float = 0.05) -> None:
+        self.sock.settimeout(wait_sec)
+        try:
+            while True:
+                _, payload = self._recv_frame()
+                self.events.append(json.loads(payload.decode("utf-8")))
+        except (TimeoutError, socket.timeout, OSError):
+            pass
+        finally:
+            self.sock.settimeout(15)
+
+    def wait_event(self, method: str, timeout: float = 8.0) -> dict:
+        deadline = time.monotonic() + timeout
+        idx = 0
+        while time.monotonic() < deadline:
+            while idx < len(self.events):
+                ev = self.events[idx]
+                idx += 1
+                if ev.get("method") == method:
+                    return ev
+            self.pump_events(0.05)
+        raise AssertionError(f"Timed out waiting for CDP event: {method}")
+
+    def screenshot(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        res = self.send("Page.captureScreenshot", {"format": "png"})
+        path.write_bytes(base64.b64decode(res["data"]))
+
     def close(self) -> None:
         try:
             self.sock.close()
@@ -655,6 +683,144 @@ class UIClickTests(unittest.TestCase):
         self.store.stop()
         time.sleep(0.35)
         self._assert_no_console_errors()
+
+    def test_d_ui_state_project_switch_race_and_malformed(self) -> None:
+        import fs_utils
+
+        shot_dir = ROOT / "docs" / "audit_logs" / "ui_state"
+        ws2 = Path(tempfile.mkdtemp(prefix="orch_click_ws2_")).resolve()
+        app_root = session_store.APP_ROOT
+        old_recent = [item["path"] for item in fs_utils.load_recent_projects(app_root)]
+        ov_file = session_store.runner.overrides_path()
+        ov_existed = ov_file.exists()
+        ov_bytes = ov_file.read_bytes() if ov_existed else None
+        try:
+            subprocess.run(["git", "init"], cwd=ws2, capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.name", "ClickTest"], cwd=ws2, capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.email", "click@local"], cwd=ws2, capture_output=True, check=True)
+            (ws2 / "proj2.py").write_text("P2 = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=ws2, capture_output=True, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=ws2, capture_output=True, check=True)
+
+            # Seed ws2 with 2 agents (distinct from ws's 3 agents) then switch back to ws
+            st2 = session_store.SessionStore(str(ws2))
+            try:
+                st2.remove_agent("agent-3")
+            finally:
+                st2.close()
+            fs_utils.add_recent_project(app_root, str(self.ws))
+            fs_utils.add_recent_project(app_root, str(ws2))
+            with self.store._lock:
+                self.store._state["projects"] = session_store._discover_projects(self.cwd_or_ws if hasattr(self, "cwd_or_ws") else self.ws)
+                self.store._persist()
+
+            self.cdp.send("Emulation.setDeviceMetricsOverride", {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+            self.cdp.send("Page.navigate", {"url": f"http://127.0.0.1:{self.port}/"})
+            self.cdp.wait_js("document.body && document.body.dataset.hydrated === 'live'")
+
+            # (1) Switch project via top-bar dropdown -> cwd and agent count match ws2
+            self.cdp.wait_js(f"[...document.getElementById('project-select').options].some(o => o.value === {json.dumps(str(ws2))})")
+            self.cdp.eval_js(f"""(() => {{
+              const s = document.getElementById('project-select');
+              s.value = {json.dumps(str(ws2))};
+              s.dispatchEvent(new Event('change'));
+            }})()""")
+            self.cdp.wait_js(f"""(() => {{
+              const s = document.getElementById('project-select');
+              const cards = document.querySelectorAll('[data-agent-id]').length;
+              const ghost = Boolean(document.querySelector('#slot-a3 .ghost-card'));
+              return s && s.value === {json.dumps(str(ws2))} && cards === 2 && ghost;
+            }})()""")
+            cur_st = self.store.get_state()
+            self.assertEqual(cur_st["cwd"], str(ws2))
+            self.assertEqual(len(cur_st["agents"]), 2)
+            self.cdp.screenshot(shot_dir / "01_project_switch_dropdown.png")
+
+            # (2) Switch project back to self.ws, immediately change Brain model with FIRST response delayed via CDP Fetch
+            self.cdp.send("Fetch.enable", {"patterns": [{"urlPattern": "*/api/project", "requestStage": "Response"}]})
+            self.cdp.events.clear()
+            self.cdp.eval_js(f"""(() => {{
+              const s = document.getElementById('project-select');
+              s.value = {json.dumps(str(self.ws))};
+              s.dispatchEvent(new Event('change'));
+            }})()""")
+            paused_ev = self.cdp.wait_event("Fetch.requestPaused", timeout=8.0)
+            req_id_proj = paused_ev["params"]["requestId"]
+            resp_code = paused_ev["params"].get("responseStatusCode", 200)
+            resp_hdrs = paused_ev["params"].get("responseHeaders") or []
+            body_res = self.cdp.send("Fetch.getResponseBody", {"requestId": req_id_proj})
+
+            # Immediately change Brain model BEFORE /api/project response is delivered to the browser
+            pick_model = self.cdp.eval_js("""(() => {
+              const ms = document.getElementById('brain-model-select');
+              const cur = ms.value;
+              const alt = [...ms.options].find(o => o.value && o.value !== cur);
+              ms.value = alt.value;
+              ms.dispatchEvent(new Event('change'));
+              return alt.value;
+            })()""")
+            self.assertTrue(pick_model)
+            # Wait until the SECOND request's HTTP response has actually completed and rendered
+            self.cdp.wait_js(f"""(() => {{
+              const t = document.getElementById('toast-container')?.textContent || '';
+              return t.includes('Brain model set to') && t.includes({json.dumps(pick_model)});
+            }})()""")
+
+            # Release delayed FIRST response (stale state_seq from /api/project)
+            self.cdp.send("Fetch.fulfillRequest", {
+                "requestId": req_id_proj,
+                "responseCode": resp_code,
+                "responseHeaders": resp_hdrs,
+                "body": body_res["body"],
+            })
+            self.cdp.send("Fetch.disable")
+            time.sleep(0.35)
+            # Later state (model change with newer state_seq) MUST win!
+            final_model_ui = self.cdp.eval_js("document.getElementById('brain-model-select').value")
+            final_cwd_ui = self.cdp.eval_js("document.getElementById('project-select').value")
+            final_cards_ui = self.cdp.eval_js("document.querySelectorAll('[data-agent-id]').length")
+            self.assertEqual(final_model_ui, pick_model)
+            self.assertEqual(final_cwd_ui, str(self.ws))
+            self.assertEqual(final_cards_ui, 3)
+            self.cdp.screenshot(shot_dir / "02_delayed_first_later_wins.png")
+
+            # (3) Malformed response shows toast and leaves state unchanged
+            before_srv = self.store.get_state()
+            self.cdp.send("Fetch.enable", {"patterns": [{"urlPattern": "*/api/brain/config", "requestStage": "Response"}]})
+            self.cdp.events.clear()
+            self.cdp.eval_js("""(() => {
+              const ms = document.getElementById('brain-model-select');
+              const alt = [...ms.options].find(o => o.value && o.value !== ms.value);
+              ms.value = alt.value;
+              ms.dispatchEvent(new Event('change'));
+            })()""")
+            bad_ev = self.cdp.wait_event("Fetch.requestPaused", timeout=8.0)
+            self.cdp.send("Fetch.fulfillRequest", {
+                "requestId": bad_ev["params"]["requestId"],
+                "responseCode": 200,
+                "responseHeaders": [{"name": "Content-Type", "value": "application/json"}],
+                "body": base64.b64encode(b"{invalid_json").decode("ascii"),
+            })
+            self.cdp.send("Fetch.disable")
+            self.cdp.wait_js("(document.getElementById('toast-container')?.textContent || '').includes('Malformed')")
+            self.assertEqual(self.cdp.eval_js("document.getElementById('brain-model-select').value"), pick_model)
+            self.assertEqual(self.cdp.eval_js("document.getElementById('project-select').value"), str(self.ws))
+            self.assertEqual(self.cdp.eval_js("document.querySelectorAll('[data-agent-id]').length"), 3)
+            self.cdp.screenshot(shot_dir / "03_malformed_response_toast.png")
+            self._assert_no_console_errors()
+        finally:
+            try:
+                self.cdp.send("Fetch.disable")
+            except Exception:
+                pass
+            if self.store._owns_lock:
+                self.store.set_project(str(self.ws))
+            fs_utils.save_recent_projects(app_root, old_recent)
+            if ov_existed and ov_bytes is not None:
+                ov_file.write_bytes(ov_bytes)
+            elif ov_file.exists():
+                ov_file.unlink()
+            sandbox._rmtree_win(ws2)
 
 
 if __name__ == "__main__":
